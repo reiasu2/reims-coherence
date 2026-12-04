@@ -74,7 +74,8 @@ final class GuestInput {
         }
         let deadline = (DispatchTime.now() + .milliseconds(500)).uptimeNanoseconds
         while true {
-            guard let windows = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] else {
+            guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                    as? [[String: Any]] else {
                 throw AgentFailure("window_list_failed", "Could not verify whether window \(window.id) closed.")
             }
             if !windows.contains(where: { ($0[kCGWindowNumber as String] as? UInt32) == window.id }) { return }

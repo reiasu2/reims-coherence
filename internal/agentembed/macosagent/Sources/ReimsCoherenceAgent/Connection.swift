@@ -331,7 +331,7 @@ final class AgentConnection {
         }) : [:]
         retries = retries.filter { tracked[$0.key] != nil }
 
-        let obsolete = captures.filter { starting[$0.key] == nil && desired[$0.key] != $0.value.spec }
+        let obsolete = captures.filter { starting[$0.key] == nil && desired[$0.key]?.pid != $0.value.spec.pid }
         for id in obsolete.keys {
             captures.removeValue(forKey: id)
         }
@@ -344,7 +344,7 @@ final class AgentConnection {
         for (window, rule) in subscribed {
             try Task.checkCancellation()
             let id = window.id
-            guard let spec = desired[id], captures[id] == nil, starting[id] == nil,
+            guard let spec = desired[id], captures[id]?.spec != spec, starting[id] == nil,
                   permissions.screenRecording, subscription(for: window)?.maxFPS == rule.maxFPS else { continue }
             if let retry = retries[id] {
                 guard let next = retry.nextAttempt, next <= DispatchTime.now() else { continue }
@@ -363,8 +363,20 @@ final class AgentConnection {
         let task = Task {
             defer { starting.removeValue(forKey: id) }
             try checkSubscriptionDeadline(subscription?.deadline)
+            if let existing = captures[id], existing.spec != spec, existing.spec.windowID == id,
+               existing.spec.pid == spec.pid, CGPreflightScreenCaptureAccess() {
+                do {
+                    try await existing.stream.updateConfiguration(spec.configuration)
+                    if let failure = existing.startupFailure { throw failure.error }
+                    existing.output.updateSpec(spec)
+                } catch {
+                    logAgentError("Could not update capture for window \(id): \(error.localizedDescription)")
+                }
+            }
             if captures[id]?.spec != spec || !CGPreflightScreenCaptureAccess() {
-                if let previous = captures.removeValue(forKey: id) { await stop(previous) }
+                if let previous = captures.removeValue(forKey: id), previous.startupFailure?.stopped != true {
+                    await stop(previous)
+                }
                 do {
                     try await openCapture(spec, deadline: subscription?.deadline)
                 } catch let error as AgentFailure {
@@ -408,7 +420,7 @@ final class AgentConnection {
         }
         let filter = SCContentFilter(desktopIndependentWindow: source)
         let stream = SCStream(filter: filter, configuration: spec.configuration, delegate: output)
-        let capture = WindowCapture(spec: spec, output: output, stream: stream)
+        let capture = WindowCapture(output: output, stream: stream)
         captures[id] = capture
         do {
             try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: output.queue)
@@ -432,9 +444,10 @@ final class AgentConnection {
                 do {
                     try await Task.sleep(nanoseconds: 250_000_000)
                     guard self?.captures[id]?.output === output, !output.hasFrame else { return }
-                    let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: spec.configuration)
+                    let screenshotSpec = output.currentSpec
+                    let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: screenshotSpec.configuration)
                     guard self?.captures[id]?.output === output else { return }
-                    output.deliverStaticImage(image)
+                    output.deliverStaticImage(image, spec: screenshotSpec)
                 } catch {
                     logAgentError("Fallback screenshot for window \(id) failed: \(error.localizedDescription)")
                 }
@@ -461,9 +474,8 @@ final class AgentConnection {
 
     private func sendFrames(from output: CaptureOutput, spec: CaptureSpec) async {
         let id = spec.windowID
-        let interval = 1_000_000_000 / UInt64(spec.maxFPS)
         for await frame in output.frames {
-            guard captures[id]?.output === output else { return }
+            guard let capture = captures[id], capture.output === output else { return }
             guard tracked[id] == spec.pid else { continue }
             let started = DispatchTime.now().uptimeNanoseconds
             do {
@@ -476,6 +488,7 @@ final class AgentConnection {
                 return
             }
             if captures[id]?.output === output { retries.removeValue(forKey: id) }
+            let interval = 1_000_000_000 / UInt64(capture.spec.maxFPS)
             let elapsed = DispatchTime.now().uptimeNanoseconds - started
             if elapsed < interval {
                 do { try await Task.sleep(nanoseconds: interval - elapsed) }
