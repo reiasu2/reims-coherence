@@ -29,6 +29,11 @@
     "qmp:write"
   ],
   "settings": {
+    "title": {
+      "en-US": "macOS Coherence",
+      "zh-CN": "macOS 应用融合"
+    },
+    "x-group": "collaboration",
     "x-order": ["allow_ai_access"],
     "properties": {
       "allow_ai_access": {
@@ -42,7 +47,8 @@
           "zh-CN": "允许 macOS 应用融合将一键安装命令自动键入到该运行中虚拟机的当前窗口。"
         },
         "default": false,
-        "x-scope": "vm"
+        "x-scope": "vm",
+        "x-effect": "immediate"
       }
     }
   },
