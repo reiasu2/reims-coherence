@@ -235,6 +235,10 @@ function createMockDocument() {
   make('install-gateway-badge', 'span');
   make('install-command-code', 'code');
   make('btn-copy-install', 'button');
+  make('btn-type-install', 'button');
+  make('install-vm-picker', 'div');
+  make('select-install-vm', 'select');
+  make('install-vm-auth-hint', 'div');
   make('copy-fallback-hint', 'div');
 
   make('tab-apps', 'button', 'tabApps');
@@ -1482,6 +1486,215 @@ test('#6 launchApp with launched:true and popOutError shows clear pop-out failur
   assert.equal(launchCount, 2);
   assert.equal(ctrl.getState().error, '');
   assert.match(doc.getElementById('feedback-banner-text').textContent, /Launched "Safari", but pop-out failed: screen recording permission denied/);
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('install-type auto-types into a single running authorized VM and shows bilingual success feedback', async () => {
+  const doc = createMockDocument();
+  const typeCalls = [];
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command, args }) => {
+      if (command === 'status') {
+        return Object.assign(sampleDisconnectedStatus(), {
+          vms: [
+            { vm: 'vm-rei', name: 'Rei', driverId: 'qemu', state: 'running', authorized: true },
+            { vm: 'vm-27', name: 'macos-27', driverId: 'qemu', state: 'stopped', authorized: true },
+          ],
+        });
+      }
+      if (command === 'install-type') {
+        typeCalls.push(args);
+        return { typed: true, vm: args.vm, characters: 58 };
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+
+  const typeBtn = doc.getElementById('btn-type-install');
+  assert.equal(typeBtn.disabled, false);
+  assert.match(typeBtn.title, /Rei/);
+  // Only 1 running VM -> selector stays hidden, auth hint hidden
+  assert.equal(doc.getElementById('install-vm-picker').classList.contains('is-hidden'), true);
+  assert.equal(doc.getElementById('install-vm-auth-hint').classList.contains('is-hidden'), true);
+  assert.equal(ctrl.getState().selectedVm, 'vm-rei');
+
+  // Click keyboard button -> invokes install-type with { vm: 'vm-rei' }
+  typeBtn.dispatchEvent('click');
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(typeCalls, [{ vm: 'vm-rei' }]);
+  assert.equal(doc.getElementById('feedback-banner').classList.contains('is-hidden'), false);
+  assert.equal(
+    doc.getElementById('feedback-banner-text').textContent,
+    '已将安装命令键入到虚拟机 Rei，请在 macOS 终端按回车执行',
+  );
+
+  // Switch to en-US and invoke again -> English success message
+  host.dispatchFromHost({
+    type: 'reims:event',
+    event: 'locale.changed',
+    data: { locale: 'en-US', dir: 'ltr' },
+  });
+  await ctrl.typeInstallCommand();
+  assert.match(
+    doc.getElementById('feedback-banner-text').textContent,
+    /Typed install command into VM Rei.*Press Return/i,
+  );
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('install-type shows target VM selector when multiple VMs are running and respects selection change', async () => {
+  const doc = createMockDocument();
+  const typeCalls = [];
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command, args }) => {
+      if (command === 'status') {
+        return Object.assign(sampleDisconnectedStatus(), {
+          vms: [
+            { vm: 'vm-alpha', name: 'macOS Sequoia', driverId: 'qemu', state: 'running', authorized: true },
+            { vm: 'vm-beta', name: 'macOS Tahoe', driverId: 'qemu', state: 'running', authorized: true },
+            { vm: 'vm-off', name: 'Stopped VM', driverId: 'qemu', state: 'stopped', authorized: true },
+          ],
+        });
+      }
+      if (command === 'install-type') {
+        typeCalls.push(args);
+        return { typed: true, vm: args.vm, characters: 58 };
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+
+  const picker = doc.getElementById('install-vm-picker');
+  const selectEl = doc.getElementById('select-install-vm');
+  assert.equal(picker.classList.contains('is-hidden'), false);
+  assert.equal(selectEl.children.length, 2);
+  assert.equal(selectEl.value, 'vm-alpha');
+
+  // Switch target VM via selector change event
+  selectEl.value = 'vm-beta';
+  selectEl.dispatchEvent('change', { target: selectEl });
+  assert.equal(ctrl.getState().selectedVm, 'vm-beta');
+
+  await ctrl.typeInstallCommand();
+  assert.deepEqual(typeCalls, [{ vm: 'vm-beta' }]);
+  assert.match(doc.getElementById('feedback-banner-text').textContent, /macOS Tahoe/);
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('install-type keyboard button is disabled with clear tooltip when no VM is running', async () => {
+  const doc = createMockDocument();
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command }) => {
+      if (command === 'status') {
+        return Object.assign(sampleDisconnectedStatus(), {
+          vms: [
+            { vm: 'vm-27', name: 'macos-27', driverId: 'qemu', state: 'stopped', authorized: true },
+          ],
+        });
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+
+  const typeBtn = doc.getElementById('btn-type-install');
+  assert.equal(typeBtn.disabled, true);
+  assert.equal(typeBtn.title, '先启动一台 macOS 虚拟机后即可自动键入');
+  assert.equal(doc.getElementById('install-vm-picker').classList.contains('is-hidden'), true);
+
+  // Switch to en-US and verify tooltip updates
+  host.dispatchFromHost({
+    type: 'reims:event',
+    event: 'locale.changed',
+    data: { locale: 'en-US', dir: 'ltr' },
+  });
+  assert.equal(typeBtn.disabled, true);
+  assert.match(typeBtn.title, /Start a macOS VM first/i);
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('install-type shows bilingual authorization guidance when VM is unauthorized or returns vm_access_disabled', async () => {
+  const doc = createMockDocument();
+  let typeAttempts = 0;
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command }) => {
+      if (command === 'status') {
+        return Object.assign(sampleDisconnectedStatus(), {
+          vms: [
+            { vm: 'vm-rei', name: 'Rei', driverId: 'qemu', state: 'running', authorized: false },
+          ],
+        });
+      }
+      if (command === 'install-type') {
+        typeAttempts += 1;
+        throw new Error('vm_access_disabled: VM typing permission is not enabled');
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+
+  // Button remains clickable so user can retry immediately after enabling, while soft hint is visible
+  const typeBtn = doc.getElementById('btn-type-install');
+  const authHint = doc.getElementById('install-vm-auth-hint');
+  assert.equal(typeBtn.disabled, false);
+  assert.equal(authHint.classList.contains('is-hidden'), false);
+  assert.equal(
+    authHint.textContent,
+    '请在 Reims-Go 插件设置中为「Rei」开启「允许向此虚拟机自动键入命令」后重试',
+  );
+
+  // Clicking when backend returns vm_access_disabled shows clear zh-CN guidance in error banner
+  await ctrl.typeInstallCommand();
+  assert.equal(typeAttempts, 1);
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), false);
+  assert.equal(
+    doc.getElementById('error-banner-text').textContent,
+    '请在 Reims-Go 插件设置中为「Rei」开启「允许向此虚拟机自动键入命令」后重试',
+  );
+
+  // Switch to en-US and verify both inline hint and error guidance are in English
+  host.dispatchFromHost({
+    type: 'reims:event',
+    event: 'locale.changed',
+    data: { locale: 'en-US', dir: 'ltr' },
+  });
+  assert.match(authHint.textContent, /Allow auto-typing commands into this VM.*"Rei"/i);
+  await ctrl.typeInstallCommand();
+  assert.equal(typeAttempts, 2);
+  assert.match(doc.getElementById('error-banner-text').textContent, /Allow auto-typing commands into this VM.*"Rei"/i);
 
   ctrl.destroy();
   host.bridge.destroy();

@@ -47,6 +47,14 @@
       copyInstallCmd: '复制安装命令',
       copiedInstallCmd: '已复制安装命令',
       copyFallbackHint: '自动复制不可用，已选中上方命令，请按 Ctrl+C 手动复制。',
+      typeInstallCmd: '自动键入到虚拟机',
+      typeInstallCmdTarget: '自动键入到虚拟机「{name}」',
+      typeInstallBusy: '正在键入到虚拟机…',
+      typeInstallNoVmTitle: '先启动一台 macOS 虚拟机后即可自动键入',
+      typeInstallNoRunningVm: '先启动一台 macOS 虚拟机后即可自动键入。',
+      typeInstallSuccess: '已将安装命令键入到虚拟机 {name}，请在 macOS 终端按回车执行',
+      typeInstallTargetLabel: '目标虚拟机',
+      typeInstallUnauthorized: '请在 Reims-Go 插件设置中为「{name}」开启「允许向此虚拟机自动键入命令」后重试',
       installStep1: '在 macOS 终端中粘贴并运行上方安装命令',
       installStep2: '授予「屏幕录制」与「辅助功能」系统权限',
       installStep3: '助手将自动连接本面板，随后即可启动并弹出应用窗口',
@@ -156,6 +164,14 @@
       copyInstallCmd: 'Copy Install Command',
       copiedInstallCmd: 'Install command copied',
       copyFallbackHint: 'Automatic copy is unavailable. The command above is selected—press Ctrl+C to copy.',
+      typeInstallCmd: 'Auto-type into VM',
+      typeInstallCmdTarget: 'Auto-type into VM "{name}"',
+      typeInstallBusy: 'Typing into VM…',
+      typeInstallNoVmTitle: 'Start a macOS VM first to auto-type the install command',
+      typeInstallNoRunningVm: 'Start a macOS VM first to auto-type the install command.',
+      typeInstallSuccess: 'Typed install command into VM {name}. Press Return in macOS Terminal to run it.',
+      typeInstallTargetLabel: 'Target VM',
+      typeInstallUnauthorized: 'Enable "Allow auto-typing commands into this VM" for "{name}" in Reims-Go plugin settings, then try again.',
       installStep1: 'Paste and run the install command in macOS Terminal',
       installStep2: 'Grant Screen Recording and Accessibility permissions',
       installStep3: 'The agent connects automatically so you can launch and pop out apps',
@@ -413,6 +429,49 @@
     return false;
   }
 
+  function normalizeVms(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const vm = String(item.vm || '').trim();
+      if (!vm) continue;
+      out.push({
+        vm,
+        name: String(item.name || '').trim() || vm,
+        driverId: String(item.driverId || '').trim(),
+        state: String(item.state || '').trim(),
+        authorized: item.authorized !== false,
+      });
+    }
+    return out;
+  }
+
+  function getRunningVms(vms) {
+    if (!Array.isArray(vms)) return [];
+    return vms.filter((v) => v && typeof v === 'object' && String(v.state || '').toLowerCase() === 'running');
+  }
+
+  function matchErrorPattern(value, pattern) {
+    if (!value) return false;
+    if (typeof value === 'string') {
+      return pattern.test(value);
+    }
+    if (typeof value === 'object') {
+      const fields = [value.code, value.error, value.message, value.detail];
+      return fields.some((f) => typeof f === 'string' && pattern.test(f));
+    }
+    return false;
+  }
+
+  function isVmAccessDisabledError(value) {
+    return matchErrorPattern(value, /vm_access_disabled/i);
+  }
+
+  function isNoRunningVmError(value) {
+    return matchErrorPattern(value, /no_running_vm/i);
+  }
+
   function validateCustomAppInput(input) {
     const name = String(input && input.name ? input.name : '').trim();
     const bundleId = String(input && input.bundleId ? input.bundleId : '').trim();
@@ -632,6 +691,8 @@
       error: '',
       feedback: '',
       copyFallback: false,
+      copiedInstall: false,
+      typingInstall: false,
       installExpanded: true,
       installToggledByUser: false,
 
@@ -644,6 +705,8 @@
         installCommand: '',
         connectedSince: '',
       },
+      vms: [],
+      selectedVm: '',
       pinnedBundleIds: [],
       customApps: [],
       openWindowIds: [],
@@ -674,6 +737,7 @@
 
     let pollTimer = null;
     let keepAliveTimer = null;
+    let copyResetTimer = null;
     let destroyed = false;
     let lastFailedAction = null;
     const unsubs = [];
@@ -805,6 +869,16 @@
       });
     }
 
+    function applyVms(rawVms) {
+      state.vms = normalizeVms(rawVms);
+      const running = getRunningVms(state.vms);
+      if (running.length === 0) {
+        state.selectedVm = '';
+      } else if (!running.some((v) => v.vm === state.selectedVm)) {
+        state.selectedVm = running[0].vm;
+      }
+    }
+
     function applyStatusSnapshot(res, gens) {
       const prevConnected = state.connected;
       const nextConnected = Boolean(res && res.connected);
@@ -817,6 +891,9 @@
         installCommand: '',
         connectedSince: '',
       }, (res && res.gateway && typeof res.gateway === 'object') ? res.gateway : {});
+      if (Array.isArray(res && res.vms)) {
+        applyVms(res.vms);
+      }
       if (!gens || gens.pinnedGen === pinnedGen) {
         if (Array.isArray(res && res.pinnedBundleIds)) {
           state.pinnedBundleIds = res.pinnedBundleIds.slice();
@@ -1014,11 +1091,27 @@
       try {
         await bridge.call('ui.copy', { text: cmd });
         if (destroyed) return { ok: true, fallback: false };
+        state.copiedInstall = true;
+        if (copyResetTimer !== null) {
+          clearTimeout(copyResetTimer);
+          copyResetTimer = null;
+        }
+        copyResetTimer = setTimeout(() => {
+          copyResetTimer = null;
+          if (!destroyed && state.copiedInstall) {
+            state.copiedInstall = false;
+            notify();
+          }
+        }, 2000);
+        if (copyResetTimer && typeof copyResetTimer.unref === 'function') {
+          copyResetTimer.unref();
+        }
         setFeedback(t('copiedInstallCmd'));
         notify();
         return { ok: true, fallback: false };
       } catch {
         if (destroyed) return { ok: false, fallback: true };
+        state.copiedInstall = false;
         state.copyFallback = true;
         if (doc && win && typeof win.getSelection === 'function' && typeof doc.createRange === 'function') {
           const codeEl = doc.getElementById('install-command-code');
@@ -1038,6 +1131,77 @@
         }
         notify();
         return { ok: false, fallback: true };
+      }
+    }
+
+    async function refreshVms() {
+      try {
+        const res = await invokeCommand('vms-list', {});
+        if (destroyed) return null;
+        if (Array.isArray(res && res.vms)) {
+          applyVms(res.vms);
+        }
+        notify();
+        return res;
+      } catch (err) {
+        if (destroyed) return null;
+        setError(err, () => refreshVms());
+        notify();
+        return null;
+      }
+    }
+
+    function setSelectedVm(vm) {
+      state.selectedVm = String(vm || '');
+      notify();
+    }
+
+    async function typeInstallCommand(explicitVm) {
+      if (state.typingInstall) return null;
+      const cmd = String(state.gateway && state.gateway.installCommand ? state.gateway.installCommand : '').trim();
+      if (!cmd) return null;
+
+      const running = getRunningVms(state.vms);
+      const targetId = (typeof explicitVm === 'string' && explicitVm.trim())
+        ? explicitVm.trim()
+        : (state.selectedVm || (running[0] ? running[0].vm : ''));
+      const targetVm = running.find((v) => v.vm === targetId)
+        || state.vms.find((v) => v.vm === targetId)
+        || null;
+      const vmDisplayName = (targetVm && (targetVm.name || targetVm.vm)) || targetId || 'macOS';
+
+      if (!targetId) {
+        setError(new Error(t('typeInstallNoRunningVm')));
+        notify();
+        return null;
+      }
+
+      state.typingInstall = true;
+      state.error = '';
+      notify();
+      try {
+        const res = await invokeCommand('install-type', { vm: targetId });
+        if (destroyed) return null;
+        const resolvedId = (res && typeof res.vm === 'string' && res.vm.trim()) ? res.vm.trim() : targetId;
+        const resolvedVm = state.vms.find((v) => v.vm === resolvedId) || targetVm;
+        const finalName = (resolvedVm && (resolvedVm.name || resolvedVm.vm)) || resolvedId || vmDisplayName;
+        setFeedback(t('typeInstallSuccess', { name: finalName }));
+        return res;
+      } catch (err) {
+        if (destroyed) return null;
+        if (isVmAccessDisabledError(err)) {
+          setError(new Error(t('typeInstallUnauthorized', { name: vmDisplayName })), () => typeInstallCommand(targetId));
+        } else if (isNoRunningVmError(err)) {
+          setError(new Error(t('typeInstallNoRunningVm')), () => typeInstallCommand(targetId));
+        } else {
+          setError(err, () => typeInstallCommand(targetId));
+        }
+        return null;
+      } finally {
+        if (!destroyed) {
+          state.typingInstall = false;
+          notify();
+        }
       }
     }
 
@@ -1665,10 +1829,67 @@
       );
       const gwPort = state.gateway && state.gateway.port ? state.gateway.port : 0;
       setText(el('install-gateway-badge'), gwPort ? t('gatewayBadge', { port: gwPort }) : t('gatewayPending'));
+      const hasInstallCmd = Boolean(state.gateway && state.gateway.installCommand);
       const installCmd = (state.gateway && state.gateway.installCommand) || t('installCommandPending');
       setText(el('install-command-code'), installCmd);
       const copyBtn = el('btn-copy-install');
-      if (copyBtn) copyBtn.disabled = !(state.gateway && state.gateway.installCommand);
+      if (copyBtn) {
+        copyBtn.disabled = !hasInstallCmd;
+        const copyLabel = t(state.copiedInstall ? 'copiedInstallCmd' : 'copyInstallCmd');
+        copyBtn.title = copyLabel;
+        if (typeof copyBtn.setAttribute === 'function') {
+          copyBtn.setAttribute('aria-label', copyLabel);
+        }
+        if (copyBtn.classList) {
+          copyBtn.classList.toggle('is-copied', Boolean(state.copiedInstall));
+        }
+      }
+
+      const runningVms = getRunningVms(state.vms);
+      const activeVm = runningVms.find((v) => v.vm === state.selectedVm) || runningVms[0] || null;
+      const typeBtn = el('btn-type-install');
+      if (typeBtn) {
+        typeBtn.disabled = !hasInstallCmd || !activeVm || state.typingInstall;
+        let typeLabel;
+        if (state.typingInstall) {
+          typeLabel = t('typeInstallBusy');
+        } else if (!activeVm) {
+          typeLabel = t('typeInstallNoVmTitle');
+        } else {
+          typeLabel = t('typeInstallCmdTarget', { name: activeVm.name || activeVm.vm });
+        }
+        typeBtn.title = typeLabel;
+        if (typeof typeBtn.setAttribute === 'function') {
+          typeBtn.setAttribute('aria-label', typeLabel);
+        }
+        if (typeBtn.classList) {
+          typeBtn.classList.toggle('is-busy', Boolean(state.typingInstall));
+        }
+      }
+
+      const vmPicker = el('install-vm-picker');
+      const vmSelect = el('select-install-vm');
+      setHidden(vmPicker, runningVms.length <= 1);
+      if (vmSelect) {
+        vmSelect.textContent = '';
+        for (const item of runningVms) {
+          const opt = doc.createElement('option');
+          opt.value = item.vm;
+          opt.textContent = item.name || item.vm;
+          vmSelect.appendChild(opt);
+        }
+        vmSelect.value = activeVm ? activeVm.vm : '';
+        vmSelect.disabled = state.typingInstall;
+      }
+
+      const vmAuthHint = el('install-vm-auth-hint');
+      const showAuthHint = Boolean(activeVm && activeVm.authorized === false);
+      setHidden(vmAuthHint, !showAuthHint);
+      setText(
+        vmAuthHint,
+        showAuthHint ? t('typeInstallUnauthorized', { name: activeVm.name || activeVm.vm }) : '',
+      );
+
       setHidden(el('copy-fallback-hint'), !state.copyFallback);
       setText(el('copy-fallback-hint'), state.copyFallback ? t('copyFallbackHint') : '');
 
@@ -1857,6 +2078,10 @@
       on('btn-feedback-dismiss', 'click', () => { clearFeedback(); });
       on('btn-request-permissions', 'click', () => { void requestPermissions(); });
       on('btn-copy-install', 'click', () => { void copyInstallCommand(); });
+      on('btn-type-install', 'click', () => { void typeInstallCommand(); });
+      on('select-install-vm', 'change', (e) => {
+        setSelectedVm(e && e.target ? e.target.value : '');
+      });
 
       const installDetails = el('install-details');
       if (installDetails && typeof installDetails.addEventListener === 'function') {
@@ -1939,6 +2164,9 @@
       clearFeedback,
       requestPermissions,
       copyInstallCommand,
+      refreshVms,
+      setSelectedVm,
+      typeInstallCommand,
       setActiveTab,
       setSearchQuery,
       setCustomFormOpen,
@@ -1955,6 +2183,10 @@
         destroyed = true;
         stopPolling();
         stopKeepAlive();
+        if (copyResetTimer !== null) {
+          clearTimeout(copyResetTimer);
+          copyResetTimer = null;
+        }
         for (const u of unsubs) u();
         unsubs.length = 0;
         listeners.clear();
@@ -1994,6 +2226,10 @@
     getMissingPermissions,
     partitionApps,
     filterNormalWindows,
+    normalizeVms,
+    getRunningVms,
+    isVmAccessDisabledError,
+    isNoRunningVmError,
     validateCustomAppInput,
     applyThemeToDocument,
     createBridgeClient,

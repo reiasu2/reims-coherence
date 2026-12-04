@@ -23,7 +23,7 @@ func main() {
 		if err != nil {
 			return fmt.Errorf("open Coherence store: %w", err)
 		}
-		plugin, err = controller.StartContext(ctx, data, winhost.NewManager)
+		plugin, err = controller.StartContextWithOptions(ctx, data, winhost.NewManager, controller.Options{Host: server})
 		if err != nil {
 			return fmt.Errorf("start Coherence: %w", err)
 		}

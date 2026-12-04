@@ -25,8 +25,27 @@
   },
   "permissions": [
     "ui:slot",
-    "vm:read"
+    "vm:read",
+    "qmp:write"
   ],
+  "settings": {
+    "x-order": ["allow_ai_access"],
+    "properties": {
+      "allow_ai_access": {
+        "type": "boolean",
+        "title": {
+          "en-US": "Allow typing commands into this VM",
+          "zh-CN": "允许向此虚拟机自动键入命令"
+        },
+        "description": {
+          "en-US": "Allow macOS Coherence to type the one-line installer command into the active window of this running VM.",
+          "zh-CN": "允许 macOS 应用融合将一键安装命令自动键入到该运行中虚拟机的当前窗口。"
+        },
+        "default": false,
+        "x-scope": "vm"
+      }
+    }
+  },
   "contributes": {
     "views": [
       {
@@ -45,6 +64,20 @@
         "title": {
           "en-US": "Coherence status",
           "zh-CN": "应用融合状态"
+        }
+      },
+      {
+        "id": "vms-list",
+        "title": {
+          "en-US": "List host VMs",
+          "zh-CN": "列出宿主机虚拟机"
+        }
+      },
+      {
+        "id": "install-type",
+        "title": {
+          "en-US": "Type install command into VM",
+          "zh-CN": "自动键入安装命令到虚拟机"
         }
       },
       {

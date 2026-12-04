@@ -462,7 +462,7 @@ html, body {
 
 .coh-code-box {
   display: flex;
-  align-items: stretch;
+  align-items: center;
   gap: 8px;
   background: var(--surface-code);
   border: 1px solid var(--border);
@@ -483,9 +483,89 @@ html, body {
   user-select: all;
 }
 
-.coh-copy-btn {
-  align-self: center;
+.coh-code-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   flex-shrink: 0;
+}
+
+.coh-code-icon-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--r-sm);
+  color: var(--text-2);
+  border: 1px solid transparent;
+  background: transparent;
+}
+
+.coh-code-icon-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.coh-code-icon-btn:active:not(:disabled) {
+  background: var(--surface-active);
+}
+
+.coh-code-icon-btn.is-copied {
+  color: var(--ok-text);
+}
+
+.coh-code-icon-btn .coh-icon {
+  width: 15px;
+  height: 15px;
+}
+
+.coh-install-vm-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.coh-install-vm-label {
+  font-size: 12px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.coh-select {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  color: var(--text);
+  background: var(--surface-input);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  padding: 4px 8px;
+  height: 28px;
+  min-width: 160px;
+  max-width: 100%;
+  outline: none;
+  cursor: pointer;
+  transition: border-color 130ms ease, box-shadow 130ms ease;
+}
+
+.coh-select:focus {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+
+.coh-select:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.coh-install-vm-hint {
+  font-size: 12px;
+  color: var(--warn-text);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  border-radius: var(--r-sm);
+  padding: 6px 10px;
+  line-height: 1.45;
 }
 
 .coh-copy-fallback {
@@ -612,7 +692,7 @@ html, body {
 
 .coh-search-icon {
   position: absolute;
-  left: 9px;
+  left: 10px;
   top: 50%;
   transform: translateY(-50%);
   width: 14px;
@@ -621,10 +701,10 @@ html, body {
   pointer-events: none;
 }
 
-.coh-search-input {
+.coh-input.coh-search-input {
   width: 100%;
-  padding-left: 30px;
-  padding-right: 26px;
+  padding-left: 34px;
+  padding-right: 28px;
 }
 
 .coh-search-clear {

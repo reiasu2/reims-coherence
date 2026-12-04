@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -31,7 +30,19 @@ func decodeArgs[T any](raw json.RawMessage) (T, error) {
 func (c *Controller) Invoke(ctx context.Context, command string, raw json.RawMessage) (any, error) {
 	switch command {
 	case "status":
-		return c.status()
+		return c.status(ctx)
+	case "vms-list":
+		vms, err := c.hostVMs(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return fields{"vms": vms}, nil
+	case "install-type":
+		args, err := decodeArgs[installTypeArgs](raw)
+		if err != nil {
+			return nil, err
+		}
+		return c.installType(ctx, args)
 	case "apps-list", "windows-list":
 		args, err := decodeArgs[struct{ Refresh bool }](raw)
 		if err != nil {
@@ -93,10 +104,20 @@ func (c *Controller) Invoke(ctx context.Context, command string, raw json.RawMes
 	}
 }
 
-func (c *Controller) status() (fields, error) {
+func (c *Controller) status(ctx context.Context) (fields, error) {
 	state, err := c.store.LoadState()
 	if err != nil {
 		return nil, err
+	}
+	vms := []HostVM{}
+	if c.hostRPC != nil {
+		listCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		defer cancel()
+		if listed, err := c.hostVMs(listCtx); err != nil {
+			report(err)
+		} else {
+			vms = listed
+		}
 	}
 	token := c.store.Config().Token
 	port := c.gateway.Port()
@@ -110,13 +131,13 @@ func (c *Controller) status() (fields, error) {
 		"connected": c.session != nil, "agent": c.agent,
 		"gateway": fields{
 			"port": port, "hostForGuest": bridge.HostForGuest,
-			"tokenMasked": token[:4] + "…" + token[len(token)-4:],
-			"installCommand": fmt.Sprintf("curl -fsSL \"http://%s:%d/install?token=%s\" | sh",
-				bridge.HostForGuest, port, url.QueryEscape(token)),
+			"tokenMasked":    token[:4] + "…" + token[len(token)-4:],
+			"installCommand": installCommand(port, token),
 			"connectedSince": since,
 		},
 		"pinnedBundleIds": state.PinnedBundleIDs, "customApps": state.CustomApps,
 		"openWindowIds": c.openIDs(), "preferences": state.Preferences,
+		"vms": vms,
 	}, nil
 }
 

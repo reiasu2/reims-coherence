@@ -22,6 +22,7 @@ type Controller struct {
 	store   *store.Store
 	gateway *bridge.Gateway
 	host    winhost.Manager
+	hostRPC HostCaller
 
 	closeOnce sync.Once
 	closeErr  error
@@ -54,25 +55,38 @@ type openWindow struct {
 	root    bool
 }
 
+type HostCaller interface {
+	Call(ctx context.Context, method string, params, result any) error
+}
+
+type Options struct {
+	Host HostCaller
+}
+
 func Start(data *store.Store, newManager func(winhost.Callbacks) winhost.Manager) (*Controller, error) {
 	return start(data, data.Config().Port, newManager)
 }
 
 func StartContext(ctx context.Context, data *store.Store, newManager func(winhost.Callbacks) winhost.Manager) (*Controller, error) {
-	return startContext(ctx, data, data.Config().Port, newManager)
+	return StartContextWithOptions(ctx, data, newManager, Options{})
+}
+
+func StartContextWithOptions(ctx context.Context, data *store.Store, newManager func(winhost.Callbacks) winhost.Manager, opts Options) (*Controller, error) {
+	return startContext(ctx, data, data.Config().Port, newManager, opts)
 }
 
 func start(data *store.Store, port int, newManager func(winhost.Callbacks) winhost.Manager) (*Controller, error) {
-	return startContext(context.Background(), data, port, newManager)
+	return startContext(context.Background(), data, port, newManager, Options{})
 }
 
-func startContext(ctx context.Context, data *store.Store, port int, newManager func(winhost.Callbacks) winhost.Manager) (*Controller, error) {
+func startContext(ctx context.Context, data *store.Store, port int, newManager func(winhost.Callbacks) winhost.Manager, opts Options) (*Controller, error) {
 	state, err := data.LoadState()
 	if err != nil {
 		return nil, err
 	}
 	c := &Controller{
-		store: data, open: make(map[uint32]openWindow), dismissed: make(map[uint32]int32),
+		hostRPC: opts.Host,
+		store:   data, open: make(map[uint32]openWindow), dismissed: make(map[uint32]int32),
 		pendingOpen: make(map[uint32]struct{}), pendingFrames: make(map[uint32]protocol.FramePacket),
 		focusBlocked: make(map[uint32]uint64),
 		preferences:  state.Preferences, changed: make(chan struct{}),
