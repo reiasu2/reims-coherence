@@ -8,6 +8,7 @@ type WindowSpec struct {
 	OwnerWindowID uint32
 	Title         string
 	AppName       string
+	IconPNGBase64 string
 	// Width and Height are logical units. OffsetX/OffsetY are logical offsets relative to owner client origin for popups.
 	Width       int
 	Height      int

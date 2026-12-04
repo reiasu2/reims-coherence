@@ -11,13 +11,15 @@ import (
 )
 
 type nativeWindow struct {
-	manager *windowsManager
-	spec    WindowSpec
-	owner   *nativeWindow
-	hwnd    uintptr
-	dpi     int
-	client  winRect
-	frame   bitmap
+	manager   *windowsManager
+	spec      WindowSpec
+	owner     *nativeWindow
+	hwnd      uintptr
+	dpi       int
+	client    winRect
+	frame     bitmap
+	bigIcon   uintptr
+	smallIcon uintptr
 
 	updating    bool
 	pendingUTF  uint16
@@ -115,6 +117,9 @@ func (m *windowsManager) create(spec WindowSpec) error {
 			return errors.Join(err, w.destroy())
 		}
 	}
+	if spec.IconPNGBase64 != "" {
+		w.updateIcons(spec.IconPNGBase64)
+	}
 	showPopup := spec.IsPopup
 	if owner != nil {
 		iconic, _, _ := isIconic.Call(owner.hwnd)
@@ -204,6 +209,9 @@ func (w *nativeWindow) update(spec WindowSpec) error {
 		w.owner = owner
 	}
 	w.spec = spec
+	if spec.IconPNGBase64 != old.IconPNGBase64 {
+		w.updateIcons(spec.IconPNGBase64)
+	}
 	if !spec.Borderless || spec.IsPopup {
 		w.cancelPendingDrag()
 	}
@@ -349,6 +357,7 @@ func (w *nativeWindow) destroy() error {
 		return fmt.Errorf("destroy window %d: %w", w.spec.WindowID, err)
 	}
 	windows.Delete(w.hwnd)
+	w.releaseIcons()
 	return nil
 }
 

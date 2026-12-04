@@ -65,6 +65,9 @@ var (
 	setBrushOrgEx    = gdi32.NewProc("SetBrushOrgEx")
 	stretchDIBits    = gdi32.NewProc("StretchDIBits")
 	associateIME     = imm32.NewProc("ImmAssociateContextEx")
+
+	createIconFromResourceEx = user32.NewProc("CreateIconFromResourceEx")
+	destroyIcon              = user32.NewProc("DestroyIcon")
 )
 
 const (
@@ -102,6 +105,8 @@ const (
 	wmClose          = 0x0010
 	wmErase          = 0x0014
 	wmMouseActivate  = 0x0021
+	wmGetIcon        = 0x007f
+	wmSetIcon        = 0x0080
 	wmNCCalcSize     = 0x0083
 	wmNCHitTest      = 0x0084
 	wmNCPaint        = 0x0085
@@ -132,6 +137,9 @@ const (
 	wmRun            = 0x8001
 
 	htCaption = 2
+
+	iconSmall = 0
+	iconBig   = 1
 )
 
 type winClass struct {

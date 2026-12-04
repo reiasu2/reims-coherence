@@ -28,6 +28,7 @@ type memoryHost struct {
 	preferences   protocol.Preferences
 	frames        []protocol.FramePacket
 	framePushed   chan struct{}
+	windowUpdated chan winhost.WindowSpec
 	beforePush    func(protocol.FramePacket)
 	framesAtClose int
 }
@@ -46,6 +47,9 @@ func (m *memoryHost) UpdateWindow(spec winhost.WindowSpec) error {
 		return fmt.Errorf("window %d is not open", spec.WindowID)
 	}
 	m.windows[spec.WindowID] = spec
+	if m.windowUpdated != nil {
+		m.windowUpdated <- spec
+	}
 	return nil
 }
 
@@ -290,6 +294,40 @@ func (f *fixture) openWindowForTest(id uint32, pid int32) fields {
 	result := f.begin("windows-open", fmt.Sprintf(`{"windowId":%d,"pid":%d}`, id, pid))
 	equal(f.t, f.acceptSubscribe().WindowID, id)
 	return f.finish(result)
+}
+
+func TestLateAppsSnapshotUpdatesWindowIcons(t *testing.T) {
+	f := newFixture(t)
+	updates := make(chan winhost.WindowSpec, 2)
+	f.host.mu.Lock()
+	f.host.windowUpdated = updates
+	f.host.mu.Unlock()
+	f.connect()
+	f.snapshot(1,
+		protocol.GuestWindow{ID: 10, PID: 1, BundleID: "COM.EXAMPLE.FIRST", AppName: "Browser", Width: 260, Height: 180},
+		protocol.GuestWindow{ID: 20, PID: 2, BundleID: "com.example.second", AppName: "EDITOR", Width: 260, Height: 180},
+	)
+	f.openWindowForTest(10, 1)
+	f.openWindowForTest(20, 2)
+	equal(t, f.host.spec(10).IconPNGBase64, "")
+	equal(t, f.host.spec(20).IconPNGBase64, "")
+
+	f.send(protocol.AppsSnapshot{Apps: []protocol.GuestApp{
+		{BundleID: "com.example.other", Name: "Browser", IconPNGBase64: "name-match"},
+		{BundleID: "com.example.first", Name: "Different name", IconPNGBase64: "bundle-match"},
+		{BundleID: "com.example.second", Name: "Without icon"},
+		{Name: "Editor", IconPNGBase64: "fallback"},
+	}})
+	got := make(map[uint32]string)
+	for range 2 {
+		select {
+		case spec := <-updates:
+			got[spec.WindowID] = spec.IconPNGBase64
+		case <-f.ctx.Done():
+			t.Fatalf("timed out waiting for window icon updates, got %v", got)
+		}
+	}
+	equal(t, got, map[uint32]string{10: "bundle-match", 20: "fallback"})
 }
 
 func (f *fixture) waitForHost(ready func() bool) {

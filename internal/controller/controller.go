@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/reiasu2/reims-coherence/internal/agentembed"
@@ -180,6 +181,7 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 				c.agent = &msg.AgentInfo
 			case *protocol.AppsSnapshot:
 				c.apps = msg.Apps
+				c.signalWindows()
 			case *protocol.WindowsSnapshot:
 				c.windows, c.activePID = slices.Clone(msg.Windows), msg.ActivePID
 				c.signalWindows()
@@ -520,6 +522,18 @@ func (c *Controller) windowSpec(w, owner protocol.GuestWindow) winhost.WindowSpe
 		Width: int(w.Width), Height: int(w.Height), X: int(w.X), Y: int(w.Y), HasPosition: true,
 		IsPopup: w.IsPopup, Borderless: c.preferences.WindowStyle == "borderless",
 		InputMode: c.preferences.InputMode, CtrlToCmd: c.preferences.CtrlToCmd,
+	}
+	for _, app := range c.apps {
+		if app.IconPNGBase64 == "" {
+			continue
+		}
+		if w.BundleID != "" && strings.EqualFold(w.BundleID, app.BundleID) {
+			spec.IconPNGBase64 = app.IconPNGBase64
+			break
+		}
+		if spec.IconPNGBase64 == "" && w.AppName != "" && strings.EqualFold(w.AppName, app.Name) {
+			spec.IconPNGBase64 = app.IconPNGBase64
+		}
 	}
 	if w.IsPopup && owner.ID != 0 {
 		spec.OwnerWindowID = owner.ID

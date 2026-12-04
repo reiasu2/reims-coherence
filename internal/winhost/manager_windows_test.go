@@ -4,6 +4,7 @@ package winhost
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"math"
@@ -17,6 +18,75 @@ import (
 
 	"github.com/reiasu2/reims-coherence/internal/protocol"
 )
+
+func TestWindowsWindowIcons(t *testing.T) {
+	m := NewManager(Callbacks{}).(*windowsManager)
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	spec := WindowSpec{
+		WindowID: 1, Title: "Coherence icon test", Width: 260, Height: 180,
+		IconPNGBase64: base64.StdEncoding.EncodeToString(testIconPNG(t, 48, 48, 255)),
+	}
+	if err := m.OpenWindow(spec); err != nil {
+		t.Fatal(err)
+	}
+	readIcons := func() [2]uintptr {
+		t.Helper()
+		var icons [2]uintptr
+		if err := m.submit(func() error {
+			w := m.open[spec.WindowID]
+			icons[0], _, _ = sendMessage.Call(w.hwnd, wmGetIcon, iconBig, 0)
+			icons[1], _, _ = sendMessage.Call(w.hwnd, wmGetIcon, iconSmall, 0)
+			if icons != [2]uintptr{w.bigIcon, w.smallIcon} {
+				return fmt.Errorf("WM_GETICON returned %v, owned handles are [%#x %#x]", icons, w.bigIcon, w.smallIcon)
+			}
+			return nil
+		}, false); err != nil {
+			t.Fatal(err)
+		}
+		return icons
+	}
+	first := readIcons()
+	if first[0] == 0 || first[1] == 0 || first[0] == first[1] {
+		t.Fatalf("expected distinct Win32 icon handles, got %v", first)
+	}
+	spec.Title = "Renamed"
+	if err := m.UpdateWindow(spec); err != nil {
+		t.Fatal(err)
+	}
+	if got := readIcons(); got != first {
+		t.Fatalf("title update changed icons from %v to %v", first, got)
+	}
+	replacement := base64.StdEncoding.EncodeToString(testIconPNG(t, 48, 48, 0))
+	spec.IconPNGBase64 = replacement
+	if err := m.UpdateWindow(spec); err != nil {
+		t.Fatal(err)
+	}
+	second := readIcons()
+	if second[0] == 0 || second[1] == 0 || second[0] == first[0] || second[1] == first[1] {
+		t.Fatalf("expected replacement icons, got %v after %v", second, first)
+	}
+	spec.IconPNGBase64 = ""
+	if err := m.UpdateWindow(spec); err != nil {
+		t.Fatal(err)
+	}
+	if got := readIcons(); got != [2]uintptr{} {
+		t.Fatalf("expected cleared icons, got %v", got)
+	}
+	spec.IconPNGBase64 = replacement
+	if err := m.UpdateWindow(spec); err != nil {
+		t.Fatal(err)
+	}
+	if got := readIcons(); got[0] == 0 || got[1] == 0 {
+		t.Fatalf("expected icons to be mounted before closing, got %v", got)
+	}
+	if err := m.CloseWindow(spec.WindowID); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestWindowsManagerLifecycle(t *testing.T) {
 	type closedWindow struct {
