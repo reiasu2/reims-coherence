@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Carbon
+import Dispatch
 
 @MainActor
 final class GuestInput {
@@ -11,14 +12,23 @@ final class GuestInput {
     }
 
     func focus(_ window: GuestWindow) async throws {
-        guard let app = NSRunningApplication(processIdentifier: window.pid) else {
-            throw AgentFailure("focus_failed", "Could not activate process \(window.pid).")
+        guard let app = NSRunningApplication(processIdentifier: window.pid),
+              app.isActive || app.activate(options: [.activateIgnoringOtherApps]) else {
+            throw AgentFailure("focus_failed", "Could not activate the application for window \(window.id).")
         }
-        try await WindowAccessibility.control(window) { element in
-            try check(AXUIElementPerformAction(element, kAXRaiseAction as CFString), operation: "raise", window: window)
-        }
-        guard app.isActive || app.activate(options: [.activateIgnoringOtherApps]) else {
-            throw AgentFailure("focus_failed", "Could not activate process \(window.pid).")
+        do {
+            try await WindowAccessibility.control(window) { element in
+                try check(AXUIElementPerformAction(element, kAXRaiseAction as CFString), operation: "raise", window: window)
+                let application = AXUIElementCreateApplication(window.pid)
+                AXUIElementSetMessagingTimeout(application, 0.1)
+                var focused: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(application, kAXFocusedWindowAttribute as CFString, &focused) == .success,
+                      let focused, CFEqual(focused, element) else {
+                    throw AgentFailure("focus_failed", "Accessibility did not confirm keyboard focus.")
+                }
+            }
+        } catch {
+            throw AgentFailure("focus_failed", "Could not focus window \(window.id): \(error.localizedDescription)")
         }
     }
 
@@ -41,6 +51,18 @@ final class GuestInput {
                 throw AgentFailure("close_failed", "Window \(window.id) has no accessible close button.")
             }
             try check(AXUIElementPerformAction(button, kAXPressAction as CFString), operation: "close", window: window)
+        }
+        let deadline = (DispatchTime.now() + .milliseconds(500)).uptimeNanoseconds
+        while true {
+            guard let windows = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] else {
+                throw AgentFailure("window_list_failed", "Could not verify whether window \(window.id) closed.")
+            }
+            if !windows.contains(where: { ($0[kCGWindowNumber as String] as? UInt32) == window.id }) { return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline else {
+                throw AgentFailure("window_still_open", "Window remained open and may require confirmation in macOS.")
+            }
+            try await Task.sleep(nanoseconds: min(50_000_000, deadline - now))
         }
     }
 

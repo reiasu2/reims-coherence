@@ -1214,3 +1214,230 @@ test('#1 hidden panel keeps low-frequency status keepalive when windows are popp
   ctrl.destroy();
   host.bridge.destroy();
 });
+
+test('#11 independent write generations preserve out-of-order pin and custom app updates and survive newer write failures', async () => {
+  const doc = createMockDocument();
+  let pinnedBundleIds = [];
+  let customApps = [
+    { id: 'custom-1', name: 'WeChat', bundleId: 'com.tencent.xinWeChat', path: '/Applications/WeChat.app', args: [] },
+    { id: 'custom-2', name: 'iTerm2', bundleId: 'com.googlecode.iterm2', path: '/Applications/iTerm.app', args: [] },
+  ];
+  const pendingPins = [];
+  const pendingDeletes = [];
+  let releaseAppsList = null;
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command, args }) => {
+      if (command === 'status') {
+        return sampleConnectedStatus({
+          pinnedBundleIds: pinnedBundleIds.slice(),
+          customApps: customApps.slice(),
+        });
+      }
+      if (command === 'apps-list') {
+        if (releaseAppsList === 'arm') {
+          const snapshot = {
+            connected: true,
+            apps: [
+              ...sampleApps(),
+              { bundleId: 'com.apple.Terminal', name: 'Terminal', path: '/System/Applications/Utilities/Terminal.app', iconPngBase64: '' },
+            ],
+            pinnedBundleIds: ['stale-bundle-id'],
+            customApps: [{ id: 'custom-from-poll', name: 'PolledApp', bundleId: 'com.example.polled', path: '', args: [] }],
+          };
+          return new Promise((resolve) => {
+            releaseAppsList = () => resolve(snapshot);
+          });
+        }
+        return {
+          connected: true,
+          apps: sampleApps(),
+          pinnedBundleIds: pinnedBundleIds.slice(),
+          customApps: customApps.slice(),
+        };
+      }
+      if (command === 'windows-list') {
+        return { connected: true, activePid: 2001, windows: sampleWindows(), openWindowIds: [101] };
+      }
+      if (command === 'apps-pin') {
+        return new Promise((resolve, reject) => {
+          pendingPins.push({ args, resolve, reject });
+        });
+      }
+      if (command === 'apps-custom-delete') {
+        return new Promise((resolve, reject) => {
+          pendingDeletes.push({ args, resolve, reject });
+        });
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+
+  // 1. Start pin Notes, then start delete custom-1; deliver delete FIRST, then pin SECOND
+  const pinPromise = ctrl.togglePinApp('com.apple.Notes', true);
+  const delPromise = ctrl.deleteCustomApp('custom-1', 'WeChat');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(pendingPins.length, 1);
+  assert.equal(pendingDeletes.length, 1);
+
+  customApps = customApps.filter((c) => c.id !== 'custom-1');
+  pendingDeletes.shift().resolve({ customApps: customApps.slice() });
+  await delPromise;
+  assert.deepEqual(ctrl.getState().customApps.map((c) => c.id), ['custom-2']);
+
+  pinnedBundleIds = ['com.apple.Notes'];
+  pendingPins.shift().resolve({ pinnedBundleIds: pinnedBundleIds.slice() });
+  await pinPromise;
+
+  // Both fields must keep their latest successful states
+  assert.deepEqual(ctrl.getState().pinnedBundleIds, ['com.apple.Notes']);
+  assert.deepEqual(ctrl.getState().customApps.map((c) => c.id), ['custom-2']);
+
+  // 2. Newer write failure on same field must not swallow an earlier successful write
+  const earlierPinPromise = ctrl.togglePinApp('com.apple.Safari', true);
+  const newerFailedPinPromise = ctrl.togglePinApp('com.microsoft.VSCode', true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(pendingPins.length, 2);
+
+  // Newer pin fails first
+  pendingPins[1].reject(new Error('temporary pin error'));
+  await newerFailedPinPromise;
+
+  // Earlier pin succeeds after newer failure -> must still apply
+  pinnedBundleIds = ['com.apple.Notes', 'com.apple.Safari'];
+  pendingPins[0].resolve({ pinnedBundleIds: pinnedBundleIds.slice() });
+  pendingPins.length = 0;
+  await earlierPinPromise;
+  assert.deepEqual(ctrl.getState().pinnedBundleIds, ['com.apple.Notes', 'com.apple.Safari']);
+
+  // 3. Field-level snapshot merge: stale pinnedBundleIds is ignored while fresh apps and customApps still merge
+  releaseAppsList = 'arm';
+  const appsListPromise = ctrl.refreshApps({ refresh: true });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(typeof releaseAppsList, 'function');
+
+  const pinDuringPoll = ctrl.togglePinApp('com.microsoft.VSCode', true);
+  await new Promise((r) => setImmediate(r));
+  pinnedBundleIds = ['com.apple.Notes', 'com.apple.Safari', 'com.microsoft.VSCode'];
+  pendingPins.shift().resolve({ pinnedBundleIds: pinnedBundleIds.slice() });
+  await pinDuringPoll;
+
+  releaseAppsList();
+  await appsListPromise;
+  assert.equal(ctrl.getState().apps.some((a) => a.bundleId === 'com.apple.Terminal'), true);
+  assert.deepEqual(ctrl.getState().pinnedBundleIds, ['com.apple.Notes', 'com.apple.Safari', 'com.microsoft.VSCode']);
+  assert.deepEqual(ctrl.getState().customApps.map((c) => c.id), ['custom-from-poll']);
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('#4 closeInGuest with window_still_open preserves row and shows bilingual confirmation hint', async () => {
+  const doc = createMockDocument();
+  let mode = 'reject';
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command }) => {
+      if (command === 'status') return sampleConnectedStatus({ openWindowIds: [101] });
+      if (command === 'apps-list') return { connected: true, apps: sampleApps(), pinnedBundleIds: [], customApps: [] };
+      if (command === 'windows-list') {
+        return { connected: true, activePid: 2001, windows: sampleWindows(), openWindowIds: [101] };
+      }
+      if (command === 'windows-close') {
+        if (mode === 'reject') {
+          throw new Error('window_still_open: macOS window remained open after close');
+        }
+        return { closed: false, error: 'window_still_open' };
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+  ctrl.setActiveTab('windows');
+
+  // Case 1: RPC error containing window_still_open in zh-CN
+  const resZh = await ctrl.closeWindow({ id: 103, pid: 2002, appName: 'Notes', title: 'Daily Notes' }, true);
+  assert.equal(resZh, null);
+  assert.equal(ctrl.getState().windows.some((w) => w.id === 103), true);
+  assert.equal(doc.getElementById('windows-list').children.length, 2);
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), false);
+  assert.match(doc.getElementById('error-banner-text').textContent, /Daily Notes/);
+  assert.match(doc.getElementById('error-banner-text').textContent, /等待确认|保存对话框/);
+
+  // Case 2: { closed: false, error: 'window_still_open' } in en-US
+  host.dispatchFromHost({
+    type: 'reims:event',
+    event: 'locale.changed',
+    data: { locale: 'en-US', dir: 'ltr' },
+  });
+  mode = 'false';
+  const resEn = await ctrl.closeWindow({ id: 103, pid: 2002, appName: 'Notes', title: 'Daily Notes' }, true);
+  assert.equal(resEn, null);
+  assert.equal(ctrl.getState().windows.some((w) => w.id === 103), true);
+  assert.equal(doc.getElementById('windows-list').children.length, 2);
+  assert.match(doc.getElementById('error-banner-text').textContent, /still open/i);
+  assert.match(doc.getElementById('error-banner-text').textContent, /save dialog|confirmation/i);
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('#6 launchApp with launched:true and popOutError shows clear pop-out failure hint without marking launch as failed retry', async () => {
+  const doc = createMockDocument();
+  let launchCount = 0;
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command }) => {
+      if (command === 'status') return sampleConnectedStatus({ openWindowIds: [101] });
+      if (command === 'apps-list') return { connected: true, apps: sampleApps(), pinnedBundleIds: [], customApps: [] };
+      if (command === 'windows-list') {
+        return { connected: true, activePid: 2001, windows: sampleWindows(), openWindowIds: [101] };
+      }
+      if (command === 'apps-launch') {
+        launchCount += 1;
+        return { launched: true, popOutError: 'screen recording permission denied' };
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+
+  const resZh = await ctrl.launchApp({ name: 'Safari', bundleId: 'com.apple.Safari' });
+  assert.deepEqual(resZh, { launched: true, popOutError: 'screen recording permission denied' });
+  assert.equal(launchCount, 1);
+  assert.equal(ctrl.getState().error, '');
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), true);
+  assert.equal(doc.getElementById('feedback-banner').classList.contains('is-hidden'), false);
+  assert.match(doc.getElementById('feedback-banner-text').textContent, /已启动，但弹出失败：screen recording permission denied/);
+
+  // Retrying last action must NOT re-launch the app (launch itself succeeded)
+  await ctrl.retryLastAction();
+  assert.equal(launchCount, 1);
+
+  // Verify English message as well
+  host.dispatchFromHost({
+    type: 'reims:event',
+    event: 'locale.changed',
+    data: { locale: 'en-US', dir: 'ltr' },
+  });
+  await ctrl.launchApp({ name: 'Safari', bundleId: 'com.apple.Safari' });
+  assert.equal(launchCount, 2);
+  assert.equal(ctrl.getState().error, '');
+  assert.match(doc.getElementById('feedback-banner-text').textContent, /Launched "Safari", but pop-out failed: screen recording permission denied/);
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});

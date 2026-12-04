@@ -112,6 +112,9 @@ func TestHTTPAuthorizationAndContent(t *testing.T) {
 }
 
 func TestOccupiedPort(t *testing.T) {
+	if got := (Options{}).bindRetryTimeout(); got != 7*time.Second {
+		t.Fatalf("default bind retry timeout = %v, want 7s", got)
+	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -122,7 +125,10 @@ func TestOccupiedPort(t *testing.T) {
 		}
 	})
 	port := listener.Addr().(*net.TCPAddr).Port
-	g, err := Start(agentembed.InstallOptions{Token: testToken, Port: port}, Callbacks{})
+	g, err := StartWithOptions(t.Context(), Options{
+		InstallOptions:   agentembed.InstallOptions{Token: testToken, Port: port},
+		BindRetryTimeout: 100 * time.Millisecond,
+	}, Callbacks{})
 	if g != nil {
 		t.Cleanup(func() { _ = g.Close() })
 	}
@@ -141,7 +147,7 @@ func TestGatewayTakesOverReleasedLoopbackPort(t *testing.T) {
 	}
 	port := listener.Addr().(*net.TCPAddr).Port
 	released := make(chan error, 1)
-	time.AfterFunc(125*time.Millisecond, func() { released <- listener.Close() })
+	time.AfterFunc(time.Second, func() { released <- listener.Close() })
 	g, err := Start(agentembed.InstallOptions{Port: port}, Callbacks{})
 	if closeErr := <-released; closeErr != nil {
 		t.Fatal(closeErr)

@@ -214,7 +214,12 @@ func (s *Session) UnsubscribeWindow(ctx context.Context, id uint32) error {
 }
 
 func (s *Session) FocusWindow(ctx context.Context, id uint32, pid int32) error {
-	return s.send(ctx, protocol.FocusWindow{WindowID: id, PID: pid})
+	requestID := s.requestID()
+	_, err := s.command(ctx, requestID, struct {
+		protocol.FocusWindow
+		RequestID string `json:"requestId"`
+	}{FocusWindow: protocol.FocusWindow{WindowID: id, PID: pid}, RequestID: requestID})
+	return err
 }
 
 func (s *Session) ResizeWindow(ctx context.Context, id uint32, pid int32, width, height int) error {

@@ -83,6 +83,7 @@
       appLaunched: '应用「{name}」已启动，但暂未检测到可弹出窗口（可切到「运行中窗口」手动弹出）。',
       appLaunchedNoWindow: '应用「{name}」已启动，但暂未检测到可弹出窗口（可切到「运行中窗口」手动弹出）。',
       appLaunchedNoWindowReason: '应用「{name}」已启动，但暂未检测到可弹出窗口（{reason}；可切到「运行中窗口」手动弹出）。',
+      appLaunchedPopOutFailed: '应用「{name}」已启动，但弹出失败：{reason}（可切到「运行中窗口」手动弹出）。',
       appLaunchedWithWindow: '已启动「{name}」并弹出窗口 #{id}。',
       appsDisconnectedTitle: '尚未连接到 macOS 助手',
       appsDisconnectedDesc: '请先在 macOS 虚拟机中运行上方安装命令并授予权限，连接成功后将自动加载已安装应用。',
@@ -107,6 +108,7 @@
       windowRetractedFeedback: '已收回窗口「{title}」到 macOS。',
       windowClosedFeedback: '已关闭 macOS 应用窗口「{title}」。',
       windowCloseFailed: '关闭窗口「{title}」失败。',
+      windowCloseStillOpen: '窗口「{title}」仍在 macOS 中打开，可能正在等待确认（例如保存对话框），请先在窗口内处理后再关闭。',
       settingsWindowGroup: '窗口与输入偏好',
       settingWindowStyle: '窗口外观',
       settingWindowStyleDesc: '选择弹出到 Windows 桌面的 macOS 窗口边框样式。',
@@ -190,6 +192,7 @@
       appLaunched: 'Launched "{name}", but no pop-out window was detected (switch to "Windows" to pop it out manually).',
       appLaunchedNoWindow: 'Launched "{name}", but no pop-out window was detected (switch to "Windows" to pop it out manually).',
       appLaunchedNoWindowReason: 'Launched "{name}", but no pop-out window was detected ({reason}; switch to "Windows" to pop it out manually).',
+      appLaunchedPopOutFailed: 'Launched "{name}", but pop-out failed: {reason} (switch to "Windows" to pop it out manually).',
       appLaunchedWithWindow: 'Launched "{name}" and popped out window #{id}.',
       appsDisconnectedTitle: 'Not Connected to macOS Agent',
       appsDisconnectedDesc: 'Run the install command in your macOS VM and grant permissions. Installed apps will appear automatically.',
@@ -214,6 +217,7 @@
       windowRetractedFeedback: 'Retracted "{title}" back to macOS.',
       windowClosedFeedback: 'Closed "{title}" in macOS.',
       windowCloseFailed: 'Failed to close "{title}".',
+      windowCloseStillOpen: 'Window "{title}" is still open in macOS and may be waiting for confirmation (such as a save dialog). Handle the prompt in the window first.',
       settingsWindowGroup: 'Window & Input Preferences',
       settingWindowStyle: 'Window Appearance',
       settingWindowStyleDesc: 'Choose the frame style for popped-out macOS windows on Windows.',
@@ -395,6 +399,18 @@
   function filterNormalWindows(windows) {
     if (!Array.isArray(windows)) return [];
     return windows.filter((w) => w && typeof w === 'object' && !w.isPopup);
+  }
+
+  function isWindowStillOpenError(value) {
+    if (!value) return false;
+    if (typeof value === 'string') {
+      return /window_still_open/i.test(value);
+    }
+    if (typeof value === 'object') {
+      const fields = [value.code, value.error, value.message, value.detail];
+      return fields.some((f) => typeof f === 'string' && /window_still_open/i.test(f));
+    }
+    return false;
   }
 
   function validateCustomAppInput(input) {
@@ -646,15 +662,21 @@
     let lastFailedAction = null;
     const unsubs = [];
 
-    // Request generation counters prevent stale polls/snapshots from rolling back newer writes (#16).
-    let appsGen = 0;
+    // Request generation counters prevent stale polls/snapshots and out-of-order
+    // writes from rolling back newer updates (#16, #11).
+    let pinnedGen = 0;
+    let customAppsGen = 0;
+    let appsListGen = 0;
     let windowsGen = 0;
     let prefsGen = 0;
-    let appsWriteGen = 0;
+    let pinnedWriteGen = 0;
+    let pinnedAppliedGen = 0;
+    let customAppsWriteGen = 0;
+    let customAppsAppliedGen = 0;
     let windowsWriteGen = 0;
+    let windowsAppliedGen = 0;
     let prefsWriteGen = 0;
     let statusSeq = 0;
-    let appsListSeq = 0;
     let windowsListSeq = 0;
 
     function t(key, vars) {
@@ -779,10 +801,12 @@
         installCommand: '',
         connectedSince: '',
       }, (res && res.gateway && typeof res.gateway === 'object') ? res.gateway : {});
-      if (!gens || gens.appsGen === appsGen) {
+      if (!gens || gens.pinnedGen === pinnedGen) {
         if (Array.isArray(res && res.pinnedBundleIds)) {
           state.pinnedBundleIds = res.pinnedBundleIds.slice();
         }
+      }
+      if (!gens || gens.customAppsGen === customAppsGen) {
         if (Array.isArray(res && res.customApps)) {
           state.customApps = res.customApps.slice();
         }
@@ -809,7 +833,7 @@
 
     async function refreshStatus() {
       const reqStatusSeq = ++statusSeq;
-      const gens = { appsGen, windowsGen, prefsGen };
+      const gens = { pinnedGen, customAppsGen, windowsGen, prefsGen };
       const res = await invokeCommand('status', {});
       if (destroyed || reqStatusSeq !== statusSeq) return null;
       applyStatusSnapshot(res, gens);
@@ -818,12 +842,13 @@
 
     async function refreshApps(opts) {
       const refresh = Boolean(opts && opts.refresh);
-      const reqAppsListSeq = ++appsListSeq;
-      const reqAppsGen = appsGen;
+      const reqAppsListGen = ++appsListGen;
+      const reqPinnedGen = pinnedGen;
+      const reqCustomAppsGen = customAppsGen;
       try {
         const res = await invokeCommand('apps-list', { refresh });
         if (destroyed) return null;
-        if (reqAppsListSeq !== appsListSeq || reqAppsGen !== appsGen) {
+        if (reqAppsListGen !== appsListGen) {
           return res;
         }
         if (res && typeof res.connected === 'boolean') {
@@ -832,10 +857,10 @@
         if (Array.isArray(res && res.apps)) {
           state.apps = res.apps.slice();
         }
-        if (Array.isArray(res && res.pinnedBundleIds)) {
+        if (reqPinnedGen === pinnedGen && Array.isArray(res && res.pinnedBundleIds)) {
           state.pinnedBundleIds = res.pinnedBundleIds.slice();
         }
-        if (Array.isArray(res && res.customApps)) {
+        if (reqCustomAppsGen === customAppsGen && Array.isArray(res && res.customApps)) {
           state.customApps = res.customApps.slice();
         }
         state.error = '';
@@ -895,8 +920,9 @@
         const statusRes = await refreshStatus();
         if (destroyed) return;
         if (state.connected) {
-          const reqAppsListSeq = ++appsListSeq;
-          const reqAppsGen = appsGen;
+          const reqAppsListGen = ++appsListGen;
+          const reqPinnedGen = pinnedGen;
+          const reqCustomAppsGen = customAppsGen;
           const reqWindowsListSeq = ++windowsListSeq;
           const reqWindowsGen = windowsGen;
           const [appsRes, winRes] = await Promise.all([
@@ -904,10 +930,14 @@
             invokeCommand('windows-list', { refresh: refreshGuest }),
           ]);
           if (destroyed) return;
-          if (appsRes && reqAppsListSeq === appsListSeq && reqAppsGen === appsGen) {
+          if (appsRes && reqAppsListGen === appsListGen) {
             if (Array.isArray(appsRes.apps)) state.apps = appsRes.apps.slice();
-            if (Array.isArray(appsRes.pinnedBundleIds)) state.pinnedBundleIds = appsRes.pinnedBundleIds.slice();
-            if (Array.isArray(appsRes.customApps)) state.customApps = appsRes.customApps.slice();
+            if (reqPinnedGen === pinnedGen && Array.isArray(appsRes.pinnedBundleIds)) {
+              state.pinnedBundleIds = appsRes.pinnedBundleIds.slice();
+            }
+            if (reqCustomAppsGen === customAppsGen && Array.isArray(appsRes.customApps)) {
+              state.customApps = appsRes.customApps.slice();
+            }
           }
           if (winRes && reqWindowsListSeq === windowsListSeq && reqWindowsGen === windowsGen) {
             if (typeof winRes.activePid === 'number') state.activePid = winRes.activePid;
@@ -1034,13 +1064,14 @@
       state.customForm.errorKey = '';
       state.error = '';
       notify();
-      appsGen += 1;
-      const myWriteGen = ++appsWriteGen;
+      customAppsGen += 1;
+      const myWriteGen = ++customAppsWriteGen;
       try {
         const res = await invokeCommand('apps-custom-save', check.payload);
         if (destroyed) return null;
-        appsGen += 1;
-        if (myWriteGen === appsWriteGen && Array.isArray(res && res.customApps)) {
+        if (myWriteGen > customAppsAppliedGen && Array.isArray(res && res.customApps)) {
+          customAppsAppliedGen = myWriteGen;
+          customAppsGen += 1;
           state.customApps = res.customApps.slice();
         }
         setFeedback(t('customAppSaved', { name: check.payload.name }));
@@ -1067,13 +1098,14 @@
     async function deleteCustomApp(id, name) {
       if (!id) return null;
       state.error = '';
-      appsGen += 1;
-      const myWriteGen = ++appsWriteGen;
+      customAppsGen += 1;
+      const myWriteGen = ++customAppsWriteGen;
       try {
         const res = await invokeCommand('apps-custom-delete', { id });
         if (destroyed) return null;
-        appsGen += 1;
-        if (myWriteGen === appsWriteGen && Array.isArray(res && res.customApps)) {
+        if (myWriteGen > customAppsAppliedGen && Array.isArray(res && res.customApps)) {
+          customAppsAppliedGen = myWriteGen;
+          customAppsGen += 1;
           state.customApps = res.customApps.slice();
         }
         setFeedback(t('customAppDeleted', { name: name || id }));
@@ -1093,13 +1125,14 @@
         ? Boolean(nextPinned)
         : !state.pinnedBundleIds.includes(bundleId);
       state.error = '';
-      appsGen += 1;
-      const myWriteGen = ++appsWriteGen;
+      pinnedGen += 1;
+      const myWriteGen = ++pinnedWriteGen;
       try {
         const res = await invokeCommand('apps-pin', { bundleId, pinned });
         if (destroyed) return null;
-        appsGen += 1;
-        if (myWriteGen === appsWriteGen && Array.isArray(res && res.pinnedBundleIds)) {
+        if (myWriteGen > pinnedAppliedGen && Array.isArray(res && res.pinnedBundleIds)) {
+          pinnedAppliedGen = myWriteGen;
+          pinnedGen += 1;
           state.pinnedBundleIds = res.pinnedBundleIds.slice();
         }
         notify();
@@ -1126,11 +1159,14 @@
       try {
         const res = await invokeCommand('apps-launch', args);
         if (destroyed) return null;
+        lastFailedAction = null;
         const appName = app.name || app.bundleId || app.path || '';
         if (res && res.poppedWindowId) {
           setFeedback(t('appLaunchedWithWindow', { name: appName, id: res.poppedWindowId }));
+        } else if (res && typeof res.popOutError === 'string' && res.popOutError.trim()) {
+          setFeedback(t('appLaunchedPopOutFailed', { name: appName, reason: res.popOutError.trim() }));
         } else {
-          const reason = res && (res.reason || res.message || res.popOutReason || res.popOutError);
+          const reason = res && (res.reason || res.message || res.popOutReason);
           if (typeof reason === 'string' && reason.trim()) {
             setFeedback(t('appLaunchedNoWindowReason', { name: appName, reason: reason.trim() }));
           } else {
@@ -1166,8 +1202,9 @@
           pid: winItem.pid,
         });
         if (destroyed) return null;
-        windowsGen += 1;
-        if (myWriteGen === windowsWriteGen && Array.isArray(res && res.openWindowIds)) {
+        if (myWriteGen > windowsAppliedGen && Array.isArray(res && res.openWindowIds)) {
+          windowsAppliedGen = myWriteGen;
+          windowsGen += 1;
           state.openWindowIds = res.openWindowIds.slice();
         }
         syncPolling();
@@ -1201,13 +1238,16 @@
           closeInGuest: inGuest,
         });
         if (destroyed) return null;
-        windowsGen += 1;
         if (res && res.closed === false) {
-          const reason = res.message || res.error || t('windowCloseFailed', { title });
+          const reason = (inGuest && isWindowStillOpenError(res))
+            ? t('windowCloseStillOpen', { title })
+            : (res.message || res.error || t('windowCloseFailed', { title }));
           setError(new Error(reason), () => closeWindow(winItem, inGuest));
           return null;
         }
-        if (myWriteGen === windowsWriteGen && Array.isArray(res && res.openWindowIds)) {
+        if (myWriteGen > windowsAppliedGen && Array.isArray(res && res.openWindowIds)) {
+          windowsAppliedGen = myWriteGen;
+          windowsGen += 1;
           state.openWindowIds = res.openWindowIds.slice();
         }
         syncPolling();
@@ -1218,7 +1258,10 @@
         return res;
       } catch (err) {
         if (destroyed) return null;
-        setError(err, () => closeWindow(winItem, inGuest));
+        const displayErr = (inGuest && isWindowStillOpenError(err))
+          ? new Error(t('windowCloseStillOpen', { title }))
+          : err;
+        setError(displayErr, () => closeWindow(winItem, inGuest));
         return null;
       } finally {
         if (!destroyed) {

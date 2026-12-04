@@ -136,6 +136,9 @@ func (f *fixture) connect() {
 	f.agent = agent
 	stop := context.AfterFunc(f.ctx, func() { _ = agent.Close() })
 	f.t.Cleanup(func() { stop(); _ = agent.Close() })
+	f.waitForHost(func() bool {
+		return f.invoke("status", "{}")["connected"] == true
+	})
 }
 
 func (f *fixture) send(msg protocol.Message) {
@@ -151,11 +154,7 @@ func (f *fixture) send(msg protocol.Message) {
 
 func expect[T protocol.Message](f *fixture) T {
 	f.t.Helper()
-	op, raw, err := f.agent.ReadMessage()
-	if err != nil || op != ws.Text {
-		f.t.Fatalf("read host command: opcode %d, error %v", op, err)
-	}
-	msg, err := protocol.DecodeMessage(raw)
+	msg, _, err := readHostMessage(f.agent)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -164,6 +163,40 @@ func expect[T protocol.Message](f *fixture) T {
 		f.t.Fatalf("unexpected host command %T, want %T", msg, result)
 	}
 	return result
+}
+
+func readHostMessage(agent *ws.Conn) (protocol.Message, []byte, error) {
+	op, raw, err := agent.ReadMessage()
+	if err != nil {
+		return nil, nil, fmt.Errorf("read host command: %w", err)
+	}
+	if op != ws.Text {
+		return nil, nil, fmt.Errorf("read host command: opcode %d", op)
+	}
+	msg, err := protocol.DecodeMessage(raw)
+	return msg, raw, err
+}
+
+func (f *fixture) expectFocus() (protocol.FocusWindow, string) {
+	f.t.Helper()
+	msg, raw, err := readHostMessage(f.agent)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if _, ok := msg.(*protocol.FocusWindow); !ok {
+		f.t.Fatalf("unexpected host command %T, want focus_window", msg)
+	}
+	var req struct {
+		protocol.FocusWindow
+		RequestID string `json:"requestId"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		f.t.Fatal(err)
+	}
+	if req.RequestID == "" {
+		f.t.Fatal("focus_window has no requestId")
+	}
+	return req.FocusWindow, req.RequestID
 }
 
 func (f *fixture) waitFor(ready func(*Controller) bool) {
@@ -346,6 +379,7 @@ func TestSidecarCommands(t *testing.T) {
 	closeReq := expect[*protocol.CloseWindow](f)
 	equal(t, closeReq, &protocol.CloseWindow{RequestID: closeReq.RequestID, WindowID: 40, PID: 7})
 	f.send(protocol.CommandAckMessage{RequestID: closeReq.RequestID, OK: true, PID: 7, WindowID: 40})
+	f.send(protocol.WindowClosed{WindowID: 40})
 	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, uint32(40))
 	equal(t, f.finish(closed)["openWindowIds"], []uint32{})
 
@@ -397,8 +431,15 @@ func TestWindowFollowingCallbacksAndDisconnect(t *testing.T) {
 	f.host.mu.Unlock()
 	equal(t, frames, []protocol.FramePacket{frame})
 
-	f.host.callbacks.OnFocus(main.ID, main.PID)
-	equal(t, expect[*protocol.FocusWindow](f).WindowID, main.ID)
+	focused := make(chan struct{})
+	go func() {
+		f.host.callbacks.OnFocus(main.ID, main.PID)
+		close(focused)
+	}()
+	focus, requestID := f.expectFocus()
+	equal(t, focus.WindowID, main.ID)
+	f.send(protocol.CommandAckMessage{RequestID: requestID, OK: true, WindowID: main.ID})
+	<-focused
 	f.host.callbacks.OnResize(main.ID, main.PID, 800, 500)
 	equal(t, expect[*protocol.ResizeWindow](f).Width, 800)
 	mouse := protocol.MouseEvent{WindowID: main.ID, PID: main.PID, Kind: "down", Button: "left", X: 2}
@@ -429,6 +470,7 @@ func TestWindowFollowingCallbacksAndDisconnect(t *testing.T) {
 	f.openWindowForTest(main.ID, main.PID)
 	f.snapshot(6, main, popup, other)
 	equal(t, f.acceptSubscribe().WindowID, popup.ID)
+	f.waitFor(func(c *Controller) bool { return len(c.open) == 2 })
 	if err := f.host.CloseWindow(main.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -440,14 +482,18 @@ func TestWindowFollowingCallbacksAndDisconnect(t *testing.T) {
 	closeReq := expect[*protocol.CloseWindow](f)
 	equal(t, closeReq.WindowID, main.ID)
 	f.send(protocol.CommandAckMessage{RequestID: closeReq.RequestID, OK: true, PID: main.PID, WindowID: main.ID})
-	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, main.ID)
-	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, popup.ID)
+	f.snapshot(7, other)
+	unsubscribed := []uint32{expect[*protocol.UnsubscribeWindow](f).WindowID, expect[*protocol.UnsubscribeWindow](f).WindowID}
+	slices.Sort(unsubscribed)
+	equal(t, unsubscribed, []uint32{main.ID, popup.ID})
 	<-nativeClose
 	equal(t, f.host.OpenWindowIDs(), []uint32{})
 
+	f.snapshot(8, main, other)
 	f.openWindowForTest(main.ID, main.PID)
-	f.snapshot(7, main, popup, other)
+	f.snapshot(9, main, popup, other)
 	equal(t, f.acceptSubscribe().WindowID, popup.ID)
+	f.waitFor(func(c *Controller) bool { return len(c.open) == 2 })
 	if err := f.agent.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -457,7 +503,7 @@ func TestWindowFollowingCallbacksAndDisconnect(t *testing.T) {
 	equal(t, f.invoke("windows-list", "{}")["windows"], []protocol.GuestWindow{})
 
 	f.connect()
-	f.snapshot(8, main, popup)
+	f.snapshot(10, main, popup)
 	equal(t, f.host.OpenWindowIDs(), []uint32{})
 }
 
@@ -489,20 +535,51 @@ func TestWindowCommandsRespectGuestRejectionAndDisappearance(t *testing.T) {
 	closeInGuest := f.begin("windows-close", `{"windowId":1,"closeInGuest":true}`)
 	closeReq := expect[*protocol.CloseWindow](f)
 	equal(t, f.finish(f.begin("status", "{}"))["openWindowIds"], []uint32{1})
-	f.send(protocol.CommandAckMessage{
-		RequestID: closeReq.RequestID, Code: "ambiguous_window", Message: "Cannot identify the window",
+	f.send(protocol.Error{
+		RequestID: closeReq.RequestID, Code: "window_still_open", Message: "Window is awaiting confirmation",
 	})
 	outcome := <-closeInGuest
-	if outcome.err == nil || !strings.Contains(outcome.err.Error(), "ambiguous_window") {
+	if outcome.err == nil || !strings.Contains(outcome.err.Error(), "window_still_open") {
 		t.Fatalf("close result: %+v", outcome)
 	}
 	equal(t, f.host.HasWindow(w.ID), true)
 
 	closeInGuest = f.begin("windows-close", `{"windowId":1,"closeInGuest":true}`)
-	_ = expect[*protocol.CloseWindow](f)
-	f.snapshot(2)
+	closeReq = expect[*protocol.CloseWindow](f)
+	f.send(protocol.CommandAckMessage{RequestID: closeReq.RequestID, OK: true, WindowID: w.ID})
+	f.snapshot(2, w)
+	select {
+	case outcome := <-closeInGuest:
+		t.Fatalf("close returned while guest window still exists: %+v", outcome)
+	default:
+	}
+	equal(t, f.host.HasWindow(w.ID), true)
+	f.snapshot(3)
 	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, w.ID)
 	equal(t, f.finish(closeInGuest), fields{"closed": true, "openWindowIds": []uint32{}})
+}
+
+func TestCloseAckWithoutDisappearanceLeavesWindowOpen(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	w := protocol.GuestWindow{ID: 1, PID: 12, IsMain: true}
+	f.snapshot(1, w)
+	f.openWindowForTest(w.ID, w.PID)
+
+	ctx, cancel := context.WithTimeout(f.ctx, 500*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.Invoke(ctx, "windows-close", json.RawMessage(`{"windowId":1,"closeInGuest":true}`))
+		done <- err
+	}()
+	req := expect[*protocol.CloseWindow](f)
+	f.send(protocol.CommandAckMessage{RequestID: req.RequestID, OK: true, WindowID: w.ID})
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "window_still_open") {
+		t.Fatalf("close result: %v", err)
+	}
+	equal(t, f.invoke("status", "{}")["openWindowIds"], []uint32{w.ID})
+	equal(t, f.host.OpenWindowIDs(), []uint32{w.ID})
 }
 
 func TestPopupsFollowTheirOwnMainWindow(t *testing.T) {
@@ -544,12 +621,192 @@ func TestLaunchPopsOutReusedMainWindowForAcknowledgedPID(t *testing.T) {
 		{ID: 11, PID: 13, BundleID: "target.app", IsMain: true},
 	}
 	launch := f.begin("apps-launch", `{"bundleId":"wrong.app","path":"/Applications/Target.app","autoPopOut":true}`)
-	baseline := expect[*protocol.ListWindows](f)
+	type received struct {
+		msg protocol.Message
+		err error
+	}
+	first := make(chan received, 1)
+	go func() {
+		msg, _, err := readHostMessage(f.agent)
+		first <- received{msg, err}
+	}()
+	var baseline *protocol.ListWindows
+	select {
+	case got := <-first:
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		var ok bool
+		baseline, ok = got.msg.(*protocol.ListWindows)
+		if !ok {
+			t.Fatalf("first host command: got %T, want list_windows", got.msg)
+		}
+	case got := <-launch:
+		t.Fatalf("launch returned before list_windows: %+v", got)
+	case <-f.ctx.Done():
+		t.Fatal(f.ctx.Err())
+	}
 	f.send(protocol.WindowsSnapshot{RequestID: baseline.RequestID, Windows: windows})
 	request := expect[*protocol.LaunchApp](f)
 	f.send(protocol.CommandAckMessage{RequestID: request.RequestID, OK: true, PID: 13})
 	equal(t, f.acceptSubscribe().WindowID, uint32(11))
 	equal(t, f.finish(launch), fields{"launched": true, "poppedWindowId": uint32(11)})
+}
+
+func TestLaunchKeepsSuccessWhenSubscriptionIsRejected(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	launch := f.begin("apps-launch", `{"bundleId":"target.app","autoPopOut":true}`)
+	baseline := expect[*protocol.ListWindows](f)
+	f.send(protocol.WindowsSnapshot{RequestID: baseline.RequestID})
+	request := expect[*protocol.LaunchApp](f)
+	f.send(protocol.CommandAckMessage{RequestID: request.RequestID, OK: true, PID: 13})
+	f.snapshot(1, protocol.GuestWindow{ID: 11, PID: 13, BundleID: "target.app", IsMain: true})
+	subscribe := expect[*protocol.SubscribeWindow](f)
+	f.send(protocol.Error{RequestID: subscribe.RequestID, Code: "screen_recording_denied", Message: "Allow Screen Recording"})
+	equal(t, f.finish(launch), fields{
+		"launched": true, "popOutError": "macOS agent screen_recording_denied: Allow Screen Recording",
+	})
+	equal(t, f.host.OpenWindowIDs(), []uint32{})
+}
+
+func TestSubscriptionDeliversFirstFrameBeforeOpenRegistration(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	w := protocol.GuestWindow{ID: 1, PID: 12, IsMain: true}
+	f.snapshot(1, w)
+	frame := protocol.FramePacket{WindowID: w.ID, Width: 1, Height: 1, Format: protocol.FrameFormatPNG, Payload: []byte{1}}
+
+	for index, accept := range []bool{false, true} {
+		opened := f.begin("windows-open", `{"windowId":1,"pid":12}`)
+		req := expect[*protocol.SubscribeWindow](f)
+		func() {
+			f.frameMu.Lock()
+			defer f.frameMu.Unlock()
+			if accept {
+				f.send(protocol.CommandAckMessage{RequestID: req.RequestID, OK: true, WindowID: w.ID})
+			}
+			for _, payload := range []byte{0, 1} {
+				packet := frame
+				packet.Payload = []byte{payload}
+				if err := f.agent.WriteMessage(ws.Binary, protocol.EncodeFrame(packet)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.snapshot(int32(index+2), w)
+			f.mu.Lock()
+			buffered, registered := f.pendingFrames[w.ID], len(f.open)
+			f.mu.Unlock()
+			equal(t, registered, 0)
+			equal(t, buffered, frame)
+			if !accept {
+				f.send(protocol.Error{RequestID: req.RequestID, Code: "screen_recording_denied"})
+			}
+		}()
+		outcome := <-opened
+		equal(t, outcome.err == nil, accept)
+		f.mu.Lock()
+		pending := len(f.pendingOpen) + len(f.pendingFrames)
+		f.mu.Unlock()
+		equal(t, pending, 0)
+		f.host.mu.Lock()
+		frames := slices.Clone(f.host.frames)
+		f.host.mu.Unlock()
+		if accept {
+			equal(t, frames, []protocol.FramePacket{frame})
+		} else {
+			equal(t, len(frames), 0)
+		}
+	}
+}
+
+func TestNativeCloseRejectionRestoresOwnedPopups(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	main := protocol.GuestWindow{ID: 1, PID: 12, IsMain: true}
+	popup := protocol.GuestWindow{ID: 2, PID: 12, IsPopup: true, OwnerWindowID: 1}
+	gone := protocol.GuestWindow{ID: 3, PID: 12, IsPopup: true, OwnerWindowID: 1}
+	f.snapshot(1, main)
+	f.openWindowForTest(main.ID, main.PID)
+	f.snapshot(2, main, popup, gone)
+	equal(t, f.acceptSubscribe().WindowID, popup.ID)
+	equal(t, f.acceptSubscribe().WindowID, gone.ID)
+	f.waitFor(func(c *Controller) bool { return len(c.open) == 3 })
+
+	for _, w := range []protocol.GuestWindow{popup, gone, main} {
+		if err := f.host.CloseWindow(w.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		f.host.callbacks.OnClose(popup.ID, popup.PID, false)
+		f.host.callbacks.OnClose(gone.ID, gone.PID, false)
+		f.host.callbacks.OnClose(main.ID, main.PID, true)
+		close(done)
+	}()
+	req := expect[*protocol.CloseWindow](f)
+	f.snapshot(3, main, popup)
+	f.send(protocol.Error{RequestID: req.RequestID, Code: "window_still_open"})
+
+	for {
+		msg, _, err := readHostMessage(f.agent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if unsubscribed, ok := msg.(*protocol.UnsubscribeWindow); ok {
+			equal(t, unsubscribed.WindowID, gone.ID)
+			continue
+		}
+		subscribe, ok := msg.(*protocol.SubscribeWindow)
+		if !ok {
+			t.Fatalf("unexpected host command %T", msg)
+		}
+		equal(t, subscribe.WindowID, main.ID)
+		f.send(protocol.CommandAckMessage{RequestID: subscribe.RequestID, OK: true, WindowID: main.ID})
+		break
+	}
+	equal(t, f.acceptSubscribe().WindowID, popup.ID)
+	<-done
+	f.waitFor(func(c *Controller) bool { return slices.Equal(c.openIDs(), []uint32{main.ID, popup.ID}) })
+	equal(t, f.host.OpenWindowIDs(), []uint32{main.ID, popup.ID})
+	equal(t, f.host.spec(popup.ID).OwnerWindowID, main.ID)
+}
+
+func TestFocusRejectionBlocksKeyboardUntilConfirmed(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	w := protocol.GuestWindow{ID: 1, PID: 12, IsMain: true}
+	f.snapshot(1, w)
+	f.openWindowForTest(w.ID, w.PID)
+	key := protocol.KeyEvent{WindowID: w.ID, PID: w.PID, Kind: "down", VKCode: 'C'}
+	in := protocol.TextEvent{WindowID: w.ID, PID: w.PID, Text: "你好"}
+
+	for _, accept := range []bool{false, true} {
+		done := make(chan struct{})
+		go func() {
+			f.host.callbacks.OnFocus(w.ID, w.PID)
+			close(done)
+		}()
+		focus, id := f.expectFocus()
+		equal(t, focus.WindowID, w.ID)
+		f.host.callbacks.OnKey(key)
+		f.host.callbacks.OnText(in)
+		if accept {
+			f.send(protocol.CommandAckMessage{RequestID: id, OK: true, WindowID: w.ID})
+		} else {
+			f.send(protocol.Error{RequestID: id, Code: "focus_failed"})
+		}
+		<-done
+		f.host.callbacks.OnKey(key)
+		f.host.callbacks.OnText(in)
+		if accept {
+			equal(t, expect[*protocol.InputKey](f).KeyEvent, key)
+			equal(t, expect[*protocol.InputText](f).TextEvent, in)
+		}
+		f.host.callbacks.OnResize(w.ID, w.PID, 100, 100)
+		equal(t, expect[*protocol.ResizeWindow](f).WindowID, w.ID)
+	}
 }
 
 func TestAppsListDropsOnlyUnpinnedIconsAboveBudget(t *testing.T) {

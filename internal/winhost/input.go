@@ -42,6 +42,19 @@ func isModifierKey(vk uint32) bool {
 	return false
 }
 
+func isCtrlToCmdMappedKey(vk uint32) bool {
+	if vk >= 'A' && vk <= 'Z' || vk >= '0' && vk <= '9' {
+		return true
+	}
+	switch vk {
+	case 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xc0, 0xdb, 0xdc, 0xdd, 0xde, 0xdf: // OEM punctuation
+		return true
+	case 0x08, 0x09, 0x0d, 0x20, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2e: // Editing and navigation
+		return true
+	}
+	return false
+}
+
 func textInput(inputMode string, unit uint16, pending *uint16) string {
 	if inputMode != "host_ime" {
 		return ""

@@ -99,7 +99,7 @@ func (w *nativeWindow) emitKey(key physicalKey, kind string, mods keyModifiers) 
 	if cb := w.manager.cb.OnKey; cb != nil {
 		ev := protocol.KeyEvent{
 			WindowID: w.spec.WindowID, PID: w.spec.PID, Kind: kind, VKCode: key.vk,
-			ScanCode: key.scanCode, Extended: key.extended, Modifiers: mods.names(w.spec.CtrlToCmd && !isModifierKey(key.vk)),
+			ScanCode: key.scanCode, Extended: key.extended, Modifiers: mods.names(w.spec.CtrlToCmd && isCtrlToCmdMappedKey(key.vk)),
 		}
 		w.manager.notify(func() { cb(ev) })
 	}

@@ -23,6 +23,8 @@ import (
 
 const HostForGuest = "10.0.2.2"
 
+const defaultBindRetryTimeout = 7 * time.Second
+
 const wsaAddressInUse = syscall.Errno(10048)
 
 var ErrDisconnected = errors.New("macOS agent disconnected")
@@ -36,7 +38,15 @@ type Callbacks struct {
 
 type Options struct {
 	agentembed.InstallOptions
-	ListenHost string
+	ListenHost       string
+	BindRetryTimeout time.Duration
+}
+
+func (opts Options) bindRetryTimeout() time.Duration {
+	if opts.BindRetryTimeout == 0 {
+		return defaultBindRetryTimeout
+	}
+	return opts.BindRetryTimeout
 }
 
 type Gateway struct {
@@ -67,7 +77,7 @@ func StartWithOptions(ctx context.Context, opts Options, cb Callbacks) (*Gateway
 		opts.ListenHost = "127.0.0.1"
 	}
 	address := net.JoinHostPort(opts.ListenHost, strconv.Itoa(opts.Port))
-	listenCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	listenCtx, cancel := context.WithTimeout(ctx, opts.bindRetryTimeout())
 	defer cancel()
 	listener, err := listenGateway(listenCtx, address)
 	if err != nil {

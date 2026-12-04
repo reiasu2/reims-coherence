@@ -73,3 +73,22 @@ func TestModifierMapping(t *testing.T) {
 		}
 	}
 }
+
+func TestCtrlToCmdMappedKeys(t *testing.T) {
+	mods := keyModifiers{ctrl: true}
+	for _, vk := range []uint32{'A', 'C', 'Z', '0', '9', 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xc0, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0x08, 0x09, 0x0d, 0x20, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2e} {
+		if got := mods.names(isCtrlToCmdMappedKey(vk)); !slices.Equal(got, []string{"cmd"}) {
+			t.Errorf("Ctrl+VK %#x: got %v, want cmd", vk, got)
+		}
+	}
+	for _, vk := range []uint32{0x11, 0x21, 0x60, 0x74, 0xe2} {
+		if got := mods.names(isCtrlToCmdMappedKey(vk)); !slices.Equal(got, []string{"ctrl"}) {
+			t.Errorf("Ctrl+VK %#x: got %v, want ctrl", vk, got)
+		}
+	}
+	for vk := uint32(0x70); vk <= 0x87; vk++ {
+		if isCtrlToCmdMappedKey(vk) {
+			t.Errorf("function key VK %#x is mapped", vk)
+		}
+	}
+}

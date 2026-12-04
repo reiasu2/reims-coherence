@@ -268,7 +268,7 @@ func (c *Controller) closeWindow(ctx context.Context, id uint32, closeInGuest bo
 }
 
 func (c *Controller) closeWindowInGuest(ctx context.Context, s *bridge.Session, id uint32, pid int32) error {
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	reply := make(chan error, 1)
 	go func() {
@@ -276,7 +276,6 @@ func (c *Controller) closeWindowInGuest(ctx context.Context, s *bridge.Session, 
 		reply <- err
 	}()
 
-	var closeErr error
 	for {
 		c.mu.Lock()
 		current, changed := !c.closed && c.session == s, c.changed
@@ -287,17 +286,16 @@ func (c *Controller) closeWindowInGuest(ctx context.Context, s *bridge.Session, 
 			return bridge.ErrDisconnected
 		case !exists:
 			return nil
-		case closeErr != nil:
-			return closeErr
 		}
 		select {
-		case closeErr = <-reply:
-			if closeErr == nil {
-				return nil
+		case err := <-reply:
+			if err != nil {
+				return err
 			}
+			reply = nil
 		case <-changed:
 		case <-ctx.Done():
-			closeErr = ctx.Err()
+			return fmt.Errorf("window_still_open: window %d: %w", id, ctx.Err())
 		}
 	}
 }
@@ -419,7 +417,8 @@ func (c *Controller) launch(ctx context.Context, args launchArgs) (fields, error
 		}
 		if candidate.ID != 0 {
 			if err := c.openWindow(ctx, s, candidate.ID, candidate.PID); err != nil {
-				return nil, err
+				result["popOutError"] = err.Error()
+				return result, nil
 			}
 			result["poppedWindowId"] = candidate.ID
 			return result, nil

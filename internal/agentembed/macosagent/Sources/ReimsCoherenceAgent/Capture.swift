@@ -6,6 +6,9 @@ import ImageIO
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 
+private let maxFrameDim = 8192
+private let maxFramePixels = 4096 * 2160
+
 struct CaptureSpec: Equatable {
     let windowID: UInt32
     let pid: Int32
@@ -32,9 +35,13 @@ struct CaptureSpec: Equatable {
     }
 
     var configuration: SCStreamConfiguration {
+        let rawW = ceil(size.width * scale)
+        let rawH = ceil(size.height * scale)
+        let fit = min(1, CGFloat(maxFrameDim) / rawW, CGFloat(maxFrameDim) / rawH,
+                      sqrt(CGFloat(maxFramePixels) / (rawW * rawH)))
         let settings = SCStreamConfiguration()
-        settings.width = Int(ceil(size.width * scale))
-        settings.height = Int(ceil(size.height * scale))
+        settings.width = max(1, Int((rawW * fit).rounded(.down)))
+        settings.height = max(1, Int((rawH * fit).rounded(.down)))
         settings.minimumFrameInterval = CMTime(value: 1, timescale: maxFPS)
         settings.pixelFormat = kCVPixelFormatType_32BGRA
         settings.showsCursor = false
@@ -54,8 +61,10 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private let context = CIContext()
     private let spec: CaptureSpec
     private let failure: @Sendable (AgentFailure, CaptureOutput, Bool) -> Void
-    // ScreenCaptureKit calls the sample handler on queue. It alone mutates these fields.
+    private let packetLock = NSLock()
+    private var lastPacket: Data?
     private var lastFrame: Data?
+    // Only the sample handler mutates this field, on queue.
     private var encodingFailed = false
 
     init(spec: CaptureSpec, failure: @escaping @Sendable (AgentFailure, CaptureOutput, Bool) -> Void) {
@@ -68,6 +77,13 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         failure(captureError(error, code: "capture_failed"), self, true)
+    }
+
+    func replayLatestPacket() {
+        packetLock.lock()
+        defer { packetLock.unlock() }
+        lastFrame = nil
+        if let lastPacket { continuation.yield(lastPacket) }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -83,7 +99,10 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             failure(AgentFailure("capture_failed", "Could not encode the window frame as PNG."), self, false)
             return
         }
+        packetLock.lock()
+        defer { packetLock.unlock() }
         guard packet != lastFrame else { return }
+        lastPacket = packet
         lastFrame = packet
         continuation.yield(packet)
     }
@@ -109,7 +128,8 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         guard CGImageDestinationFinalize(destination) else { return nil }
 
         var packet = Data("RCFR".utf8)
-        let scaleMilli = UInt32((CGFloat(image.width) * 1000 / spec.size.width).rounded())
+        let effectiveScale = Double(image.width) / Double(spec.size.width)
+        let scaleMilli = UInt32((effectiveScale * 1000).rounded())
         for word in [spec.windowID, UInt32(image.width), UInt32(image.height), 1, scaleMilli, spec.popup ? 1 : 0] {
             var bigEndian = word.bigEndian
             withUnsafeBytes(of: &bigEndian) { packet.append(contentsOf: $0) }
