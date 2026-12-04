@@ -98,6 +98,7 @@ func (m *memoryHost) SetPreferences(prefs protocol.Preferences) {
 	for id, spec := range m.windows {
 		spec.Borderless, spec.InputMode, spec.CtrlToCmd = prefs.WindowStyle == "borderless", prefs.InputMode, prefs.CtrlToCmd
 		spec.WinToCmd = prefs.WinToCmd
+		spec.FileDropEnabled = prefs.FileDropEnabled
 		m.windows[id] = spec
 	}
 }

@@ -97,6 +97,8 @@ final class AgentConnection {
     }
 
     func run() async throws {
+        // A single drop can carry ten 32 MiB files plus Base64 and JSON overhead.
+        socket.maximumMessageSize = 448 * 1024 * 1024
         socket.resume()
         try await send(hello())
         let commands = CommandQueue()
@@ -233,6 +235,18 @@ final class AgentConnection {
         case "list_windows":
             let current = try await WindowCatalog.scan(accessibility: permissions.accessibility)
             return snapshot(current, requestID: command.requestId)
+        case "list_menu_bar", "press_menu_item":
+            guard permissions.accessibility else {
+                throw AgentFailure("permission_required", "Grant Accessibility permission to control the menu bar.")
+            }
+            let requestID = try command.require(command.requestId, "requestId")
+            let pid = try command.require(command.pid, "pid")
+            if command.type == "list_menu_bar" {
+                let menus = try await GuestMenuBar.list(pid: pid)
+                return AgentMessage(type: "menu_bar_snapshot", requestId: requestID, pid: pid, menus: menus)
+            }
+            try await GuestMenuBar.press(pid: pid, path: command.require(command.menuPath, "path"))
+            return CommandAckMessage(requestId: requestID, pid: pid)
         case "subscribe_window":
             let deadline = enqueuedAt + .seconds(5)
             try checkSubscriptionDeadline(deadline)
@@ -257,7 +271,7 @@ final class AgentConnection {
             tracked.removeValue(forKey: id)
             retries.removeValue(forKey: id)
             input.discardWindow(id)
-        case "focus_window", "resize_window", "close_window", "input_mouse", "input_key", "input_text":
+        case "focus_window", "resize_window", "close_window", "input_mouse", "input_key", "input_text", "drop_files":
             guard permissions.accessibility else {
                 throw AgentFailure("permission_required", "Grant Accessibility permission to control windows and send input.")
             }
@@ -287,6 +301,10 @@ final class AgentConnection {
                 let value = try command.require(command.text, "text")
                 try await input.focus(window)
                 try input.text(value)
+            case "drop_files":
+                let requestID = try command.require(command.requestId, "requestId")
+                try await input.dropFiles(command.require(command.files, "files"), window: window)
+                return CommandAckMessage(requestId: requestID, windowId: window.id)
             default: break
             }
         case "request_permissions":

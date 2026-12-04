@@ -282,6 +282,11 @@ function createMockDocument() {
   make('windows-empty-state', 'section');
   make('windows-empty-title', 'div');
   make('windows-empty-desc', 'div');
+  make('menu-bar-card', 'section');
+  make('menu-bar-app-name', 'span', 'menuBarTitle');
+  make('btn-refresh-menu-bar', 'button', 'refreshMenuBar');
+  make('menu-bar-items', 'div');
+  make('menu-bar-dropdown', 'div');
   make('windows-list-card', 'section');
   make('windows-list', 'div');
 
@@ -302,6 +307,7 @@ function createMockDocument() {
   make('pref-win-to-cmd', 'input');
   make('pref-auto-hide-vm', 'input');
   make('pref-desktop-shortcuts', 'input');
+  make('pref-file-drop', 'input');
   make('settings-stage-manager-title', 'span', 'settingsStageManagerTitle');
   make('settings-stage-manager-desc', 'div', 'settingsStageManagerDesc');
 
@@ -2158,6 +2164,263 @@ test('app cards hide desktop shortcut button by default and invoke apps-shortcut
   // Disable desktopShortcutsEnabled -> shortcut buttons disappear again
   await ctrl.updateSettings({ desktopShortcutsEnabled: false });
   assert.equal(findShortcutButtons().length, 0);
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('fileDropEnabled defaults to false, toggles via pref-file-drop, rolls back on error, and retries', async () => {
+  assert.equal(panel.DEFAULT_PREFERENCES.fileDropEnabled, false);
+  assert.equal(
+    panel.normalizePreferences({ windowStyle: 'native', inputMode: 'host_ime', ctrlToCmd: true }).fileDropEnabled,
+    false,
+  );
+  assert.equal(panel.normalizePreferences({ fileDropEnabled: true }).fileDropEnabled, true);
+
+  const doc = createMockDocument();
+  let failNextUpdate = false;
+  let prefs = { windowStyle: 'native', inputMode: 'host_ime', ctrlToCmd: true };
+  const updateCalls = [];
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command, args }) => {
+      if (command === 'status') return sampleConnectedStatus({ preferences: prefs });
+      if (command === 'apps-list') return { connected: true, apps: [], pinnedBundleIds: [], customApps: [] };
+      if (command === 'windows-list') return { connected: true, activePid: 0, windows: [], openWindowIds: [] };
+      if (command === 'settings-update') {
+        updateCalls.push(args);
+        if (failNextUpdate) {
+          failNextUpdate = false;
+          throw new Error('failed to save fileDropEnabled');
+        }
+        prefs = { ...prefs, ...args };
+        return { preferences: prefs };
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+  ctrl.setActiveTab('settings');
+
+  const fileDropToggle = doc.getElementById('pref-file-drop');
+  assert.equal(ctrl.getState().preferences.fileDropEnabled, false);
+  assert.equal(fileDropToggle.checked, false);
+  assert.equal(fileDropToggle.disabled, false);
+
+  // Toggle on -> invokes settings-update with { fileDropEnabled: true }
+  fileDropToggle.checked = true;
+  fileDropToggle.dispatchEvent('change', { target: fileDropToggle });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(updateCalls[0], { fileDropEnabled: true });
+  assert.equal(ctrl.getState().preferences.fileDropEnabled, true);
+  assert.equal(fileDropToggle.checked, true);
+
+  // Toggle off when backend fails -> rolls back to true and shows error banner
+  failNextUpdate = true;
+  fileDropToggle.checked = false;
+  fileDropToggle.dispatchEvent('change', { target: fileDropToggle });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(updateCalls[1], { fileDropEnabled: false });
+  assert.equal(ctrl.getState().preferences.fileDropEnabled, true);
+  assert.equal(fileDropToggle.checked, true);
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), false);
+  assert.equal(doc.getElementById('error-banner-text').textContent, 'failed to save fileDropEnabled');
+
+  // Retry succeeds and persists fileDropEnabled: false
+  await ctrl.retryLastAction();
+  assert.deepEqual(updateCalls[2], { fileDropEnabled: false });
+  assert.equal(ctrl.getState().preferences.fileDropEnabled, false);
+  assert.equal(fileDropToggle.checked, false);
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), true);
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('windows tab loads menu-bar-list on demand, expands dropdown, and triggers menu-bar-press', async () => {
+  const doc = createMockDocument();
+  const menuListCalls = [];
+  const menuPressCalls = [];
+  let activePid = 2001;
+  let failNextPress = false;
+
+  const safariMenus = [
+    {
+      title: '文件',
+      enabled: true,
+      separator: false,
+      shortcut: '',
+      path: ['文件'],
+      children: [
+        { title: '新建窗口', enabled: true, separator: false, shortcut: '⌘N', path: ['文件', '新建窗口'], children: [] },
+        { title: '', enabled: false, separator: true, shortcut: '', path: [], children: [] },
+        { title: '不可用操作', enabled: false, separator: false, shortcut: '⌘⇧K', path: ['文件', '不可用操作'], children: [] },
+        {
+          title: '导出',
+          enabled: true,
+          separator: false,
+          shortcut: '',
+          path: ['文件', '导出'],
+          children: [
+            { title: '导出为 PDF', enabled: true, separator: false, shortcut: '', path: ['文件', '导出', '导出为 PDF'], children: [] },
+          ],
+        },
+      ],
+    },
+    {
+      title: '编辑',
+      enabled: true,
+      separator: false,
+      shortcut: '',
+      path: ['编辑'],
+      children: [
+        { title: '偏好设置…', enabled: true, separator: false, shortcut: '⌘,', path: ['编辑', '偏好设置…'], children: [] },
+      ],
+    },
+  ];
+
+  const notesMenus = [
+    {
+      title: '备忘录',
+      enabled: true,
+      separator: false,
+      shortcut: '',
+      path: ['备忘录'],
+      children: [
+        { title: '新建备忘录', enabled: true, separator: false, shortcut: '⌘N', path: ['备忘录', '新建备忘录'], children: [] },
+      ],
+    },
+  ];
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN', dir: 'ltr' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command, args }) => {
+      if (command === 'status') return sampleConnectedStatus({ openWindowIds: [101] });
+      if (command === 'apps-list') return { connected: true, apps: sampleApps(), pinnedBundleIds: [], customApps: [] };
+      if (command === 'windows-list') {
+        return { connected: true, activePid, windows: sampleWindows(), openWindowIds: [101] };
+      }
+      if (command === 'menu-bar-list') {
+        menuListCalls.push(args);
+        const resolvedPid = args.pid || activePid;
+        if (resolvedPid === 2002) {
+          return { connected: true, pid: 2002, appName: 'Notes', menus: notesMenus };
+        }
+        return { connected: true, pid: 2001, appName: 'Safari', menus: safariMenus };
+      }
+      if (command === 'menu-bar-press') {
+        menuPressCalls.push(args);
+        if (failNextPress) {
+          failNextPress = false;
+          throw new Error('AXMenuItem press failed');
+        }
+        return { pressed: true };
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+
+  // Not called on initial load while on Apps tab
+  assert.equal(menuListCalls.length, 0);
+
+  // Switch to Windows tab -> automatically fetches menu-bar-list
+  ctrl.setActiveTab('windows');
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(menuListCalls, [{ pid: 2001 }]);
+  assert.equal(doc.getElementById('menu-bar-card').classList.contains('is-hidden'), false);
+  assert.equal(doc.getElementById('menu-bar-app-name').textContent, '顶部菜单栏 · Safari');
+
+  const topTriggers = doc.getElementById('menu-bar-items').children;
+  assert.equal(topTriggers.length, 2);
+  assert.equal(topTriggers[0].textContent, '文件');
+  assert.equal(topTriggers[1].textContent, '编辑');
+  assert.equal(doc.getElementById('menu-bar-dropdown').classList.contains('is-hidden'), true);
+
+  // Click "文件" -> expands dropdown with items, separator, disabled item, and submenu
+  topTriggers[0].dispatchEvent('click');
+  const dropdown = doc.getElementById('menu-bar-dropdown');
+  assert.equal(dropdown.classList.contains('is-hidden'), false);
+  assert.equal(dropdown.children.length, 5);
+  assert.equal(dropdown.children[0].children[0].textContent, '新建窗口');
+  assert.equal(dropdown.children[0].children[1].textContent, '⌘N');
+  assert.equal(dropdown.children[0].disabled, false);
+  assert.equal(dropdown.children[1].getAttribute('role'), 'separator');
+  assert.equal(dropdown.children[2].disabled, true);
+  assert.equal(dropdown.children[3].textContent, '导出');
+  assert.equal(dropdown.children[4].children[0].textContent, '导出为 PDF');
+  assert.equal(dropdown.children[4].classList.contains('coh-menubar-item-sub'), true);
+
+  // Click "新建窗口" -> invokes menu-bar-press with pid & path, collapses dropdown, shows feedback
+  dropdown.children[0].dispatchEvent('click');
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(menuPressCalls[0], { pid: 2001, path: ['文件', '新建窗口'] });
+  assert.equal(doc.getElementById('menu-bar-dropdown').classList.contains('is-hidden'), true);
+  assert.equal(doc.getElementById('feedback-banner').classList.contains('is-hidden'), false);
+  assert.equal(doc.getElementById('feedback-banner-text').textContent, '已执行菜单项「新建窗口」。');
+
+  // Switch locale to en-US and click nested submenu item
+  host.dispatchFromHost({
+    type: 'reims:event',
+    event: 'locale.changed',
+    data: { locale: 'en-US', dir: 'ltr' },
+  });
+  assert.equal(doc.getElementById('menu-bar-app-name').textContent, 'Menu Bar · Safari');
+
+  doc.getElementById('menu-bar-items').children[0].dispatchEvent('click');
+  doc.getElementById('menu-bar-dropdown').children[4].dispatchEvent('click');
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(menuPressCalls[1], { pid: 2001, path: ['文件', '导出', '导出为 PDF'] });
+  assert.equal(doc.getElementById('feedback-banner-text').textContent, 'Triggered menu item "导出为 PDF".');
+
+  // Failed menu-bar-press shows error banner and supports retry
+  failNextPress = true;
+  doc.getElementById('menu-bar-items').children[1].dispatchEvent('click');
+  doc.getElementById('menu-bar-dropdown').children[0].dispatchEvent('click');
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(menuPressCalls[2], { pid: 2001, path: ['编辑', '偏好设置…'] });
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), false);
+  assert.equal(doc.getElementById('error-banner-text').textContent, 'AXMenuItem press failed');
+
+  await ctrl.retryLastAction();
+  assert.deepEqual(menuPressCalls[3], { pid: 2001, path: ['编辑', '偏好设置…'] });
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), true);
+
+  // Active app changes on windows-list refresh -> automatically reloads menu bar for new pid
+  activePid = 2002;
+  await ctrl.refreshWindows({ refresh: true });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(menuListCalls[1], { pid: 2002 });
+  assert.equal(doc.getElementById('menu-bar-app-name').textContent, 'Menu Bar · Notes');
+  assert.equal(doc.getElementById('menu-bar-items').children[0].textContent, '备忘录');
+
+  // Manual refresh button invokes menu-bar-list
+  doc.getElementById('btn-refresh-menu-bar').dispatchEvent('click');
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(menuListCalls.length, 3);
+  assert.deepEqual(menuListCalls[2], { pid: 2002 });
 
   ctrl.destroy();
   host.bridge.destroy();

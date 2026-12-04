@@ -15,27 +15,29 @@ type WindowSpec struct {
 	BundleID      string
 	IconPNGBase64 string
 	// Width and Height are logical units. OffsetX/OffsetY are logical offsets relative to owner client origin for popups.
-	Width       int
-	Height      int
-	X           int
-	Y           int
-	OffsetX     int
-	OffsetY     int
-	HasPosition bool
-	IsPopup     bool
-	Borderless  bool
-	InputMode   string
-	CtrlToCmd   bool
-	WinToCmd    bool
+	Width           int
+	Height          int
+	X               int
+	Y               int
+	OffsetX         int
+	OffsetY         int
+	HasPosition     bool
+	IsPopup         bool
+	Borderless      bool
+	InputMode       string
+	CtrlToCmd       bool
+	WinToCmd        bool
+	FileDropEnabled bool
 }
 
 type Callbacks struct {
-	OnFocus  func(windowID uint32, pid int32)
-	OnResize func(windowID uint32, pid int32, width, height int)
-	OnClose  func(windowID uint32, pid int32, byUser bool)
-	OnMouse  func(ev protocol.MouseEvent)
-	OnKey    func(ev protocol.KeyEvent)
-	OnText   func(ev protocol.TextEvent)
+	OnFocus    func(windowID uint32, pid int32)
+	OnResize   func(windowID uint32, pid int32, width, height int)
+	OnClose    func(windowID uint32, pid int32, byUser bool)
+	OnMouse    func(ev protocol.MouseEvent)
+	OnKey      func(ev protocol.KeyEvent)
+	OnText     func(ev protocol.TextEvent)
+	OnFileDrop func(windowID uint32, pid int32, paths []string)
 }
 
 type Manager interface {

@@ -3,11 +3,121 @@ package controller
 import (
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/reiasu2/reims-coherence/internal/protocol"
 )
+
+func TestFileDropPreferenceAndTransfer(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	window := protocol.GuestWindow{ID: 42, PID: 123, IsMain: true}
+	second := protocol.GuestWindow{ID: 43, PID: 123}
+	f.snapshot(123, window, second)
+	f.openWindowForTest(window.ID, window.PID)
+	equal(t, f.host.spec(window.ID).FileDropEnabled, false)
+
+	prefs := f.invoke("settings-update", `{"fileDropEnabled":true}`)["preferences"].(protocol.Preferences)
+	state, err := f.store.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, prefs.FileDropEnabled, true)
+	equal(t, state.Preferences, prefs)
+	equal(t, f.host.spec(window.ID).FileDropEnabled, true)
+	f.openWindowForTest(second.ID, second.PID)
+	equal(t, f.host.spec(second.ID).FileDropEnabled, true)
+
+	dir := t.TempDir()
+	valid := filepath.Join(dir, "a.png")
+	if err := os.WriteFile(valid, []byte{1, 2}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oversized := filepath.Join(dir, "oversized.png")
+	file, err := os.Create(oversized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	truncateErr := file.Truncate((32 << 20) + 1)
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if truncateErr != nil {
+		t.Fatal(truncateErr)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.host.callbacks.OnFileDrop(window.ID, window.PID, []string{dir, oversized, valid})
+	}()
+	req := expect[*protocol.DropFiles](f)
+	if req.RequestID == "" {
+		t.Fatal("drop_files has no requestId")
+	}
+	equal(t, req.WindowID, window.ID)
+	equal(t, req.PID, window.PID)
+	equal(t, req.Files, []protocol.DroppedFile{{Name: "a.png", DataBase64: "AQI="}})
+	f.send(protocol.CommandAckMessage{RequestID: req.RequestID, OK: true})
+	select {
+	case <-done:
+	case <-f.ctx.Done():
+		t.Fatal(f.ctx.Err())
+	}
+
+	f.invoke("settings-update", `{"fileDropEnabled":false}`)
+	equal(t, f.host.spec(window.ID).FileDropEnabled, false)
+	equal(t, f.host.spec(second.ID).FileDropEnabled, false)
+}
+
+func TestMenuBarCommands(t *testing.T) {
+	f := newFixture(t)
+	equal(t, f.invoke("menu-bar-list", "{}"), fields{
+		"connected": false, "pid": int32(0), "appName": "", "menus": []protocol.MenuItem{},
+	})
+	f.connect()
+	popup := protocol.GuestWindow{ID: 1, PID: 10, IsPopup: true}
+	first := protocol.GuestWindow{ID: 2, PID: 20, AppName: "Browser", IsMain: true}
+	active := protocol.GuestWindow{ID: 3, PID: 30, AppName: "Editor", IsMain: true}
+	f.snapshot(active.PID, popup, first, active)
+	menus := []protocol.MenuItem{
+		{Title: "File", Enabled: true, Path: []int{1}, Children: []protocol.MenuItem{
+			{Title: "New", Enabled: true, Shortcut: "⌘N", Path: []int{1, 0}},
+		}},
+	}
+	list := func(args string, want protocol.GuestWindow) {
+		t.Helper()
+		result := f.begin("menu-bar-list", args)
+		req := expect[*protocol.ListMenuBar](f)
+		if req.RequestID == "" {
+			t.Fatal("list_menu_bar has no requestId")
+		}
+		equal(t, req.PID, want.PID)
+		f.send(protocol.MenuBarSnapshot{RequestID: req.RequestID, PID: req.PID, Menus: menus})
+		equal(t, f.finish(result), fields{
+			"connected": true, "pid": want.PID, "appName": want.AppName, "menus": menus,
+		})
+	}
+	list(`{"pid":0}`, active)
+	list(`{"pid":20}`, first)
+	f.snapshot(0, popup, first, active)
+	list("{}", first)
+	f.openWindowForTest(active.ID, active.PID)
+	list("{}", active)
+
+	result := f.begin("menu-bar-press", `{"pid":30,"path":[1,0]}`)
+	req := expect[*protocol.PressMenuItem](f)
+	if req.RequestID == "" {
+		t.Fatal("press_menu_item has no requestId")
+	}
+	equal(t, req.PID, active.PID)
+	equal(t, req.Path, []int{1, 0})
+	f.send(protocol.CommandAckMessage{RequestID: req.RequestID, OK: true, PID: req.PID})
+	equal(t, f.finish(result), fields{"pressed": true})
+}
 
 type recordingVMHider struct{ calls []bool }
 

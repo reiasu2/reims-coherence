@@ -1,7 +1,9 @@
 import AppKit
 import ApplicationServices
 import Carbon
+import Darwin
 import Dispatch
+import Foundation
 
 @MainActor
 final class GuestInput {
@@ -183,6 +185,76 @@ final class GuestInput {
         default: break
         }
         event.post(tap: .cghidEventTap)
+    }
+
+    func dropFiles(_ files: [DroppedFile], window: GuestWindow) async throws {
+        guard (1...10).contains(files.count) else {
+            throw AgentFailure("invalid_request", "drop_files requires between 1 and 10 files.")
+        }
+        guard let source,
+              let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false) else {
+            throw AgentFailure("input_failed", "Could not create paste keyboard events.")
+        }
+        let urls = try await Task.detached(priority: .userInitiated) {
+            try Self.saveDroppedFiles(files)
+        }.value
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        guard pasteboard.writeObjects(urls as [NSURL]) else {
+            throw AgentFailure("drop_failed", "Could not add dropped files to the pasteboard.")
+        }
+        try? await focus(window, confirmKeyboardFocus: false)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+    }
+
+    nonisolated private static func saveDroppedFiles(_ files: [DroppedFile]) throws -> [URL] {
+        let fileManager = FileManager.default
+        let directory = fileManager.homeDirectoryForCurrentUser
+            .appendingPathComponent("Downloads/ReimsCoherenceDrop", isDirectory: true)
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        var urls: [URL] = []
+        var complete = false
+        defer {
+            if !complete {
+                for url in urls where unlink(url.path) != 0 {
+                    logAgentError("Could not remove incomplete dropped file \(url.lastPathComponent): errno \(errno).")
+                }
+            }
+        }
+        for file in files {
+            guard let data = Data(base64Encoded: file.dataBase64), data.count <= 32 * 1024 * 1024 else {
+                throw AgentFailure("invalid_request", "Each dropped file must be valid Base64 and at most 32 MiB.")
+            }
+            let component = ["", ".", ".."].contains(file.name) ? "file" : URL(fileURLWithPath: file.name).lastPathComponent
+            let cleaned = component.replacingOccurrences(of: "/", with: "file")
+                .replacingOccurrences(of: ":", with: "file").replacingOccurrences(of: "\0", with: "file")
+            let name = ["", ".", ".."].contains(cleaned) ? "file" : cleaned
+            var url = directory.appendingPathComponent(name, isDirectory: false)
+            let stem = url.deletingPathExtension().lastPathComponent
+            let ext = url.pathExtension.isEmpty ? "" : ".\(url.pathExtension)"
+            var suffix = 2
+            while true {
+                let descriptor = open(url.path, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o600))
+                if descriptor >= 0 {
+                    urls.append(url)
+                    let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+                    try handle.write(contentsOf: data)
+                    try handle.close()
+                    break
+                }
+                let error = errno
+                guard error == EEXIST else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(error)) }
+                url = directory.appendingPathComponent("\(stem)-\(suffix)\(ext)", isDirectory: false)
+                suffix += 1
+            }
+        }
+        complete = true
+        return urls
     }
 
     func text(_ value: String) throws {

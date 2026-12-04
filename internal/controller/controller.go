@@ -2,12 +2,15 @@ package controller
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -360,7 +363,62 @@ func (c *Controller) windowCallbacks() winhost.Callbacks {
 				return s.SendText(context.Background(), ev)
 			})
 		},
+		OnFileDrop: c.dropFiles,
 	}
+}
+
+func (c *Controller) dropFiles(id uint32, pid int32, paths []string) {
+	c.mu.Lock()
+	entry, open := c.open[id]
+	s := c.session
+	enabled := c.preferences.FileDropEnabled && !c.closed && open && !entry.spec.IsPopup && entry.spec.PID == pid
+	c.mu.Unlock()
+	if s == nil || !enabled {
+		return
+	}
+
+	paths = paths[:min(len(paths), 10)]
+	dropped := make([]protocol.DroppedFile, 0, len(paths))
+	for _, path := range paths {
+		file, err := readDroppedFile(path)
+		if err != nil {
+			report(err)
+			continue
+		}
+		dropped = append(dropped, file)
+	}
+	if len(dropped) != 0 {
+		_, err := s.DropFiles(context.Background(), id, pid, dropped)
+		if err != nil {
+			report(fmt.Errorf("drop files on window %d: %w", id, err))
+		}
+	}
+}
+
+func readDroppedFile(path string) (protocol.DroppedFile, error) {
+	const maxFileBytes = 32 << 20
+	info, err := os.Stat(path)
+	if err != nil {
+		return protocol.DroppedFile{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return protocol.DroppedFile{}, fmt.Errorf("dropped path %q is not a regular file", path)
+	}
+	if info.Size() > maxFileBytes {
+		return protocol.DroppedFile{}, fmt.Errorf("dropped file %q exceeds 32 MiB", path)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return protocol.DroppedFile{}, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(file, maxFileBytes+1))
+	if err := errors.Join(readErr, file.Close()); err != nil {
+		return protocol.DroppedFile{}, fmt.Errorf("read dropped file %q: %w", path, err)
+	}
+	if len(data) > maxFileBytes {
+		return protocol.DroppedFile{}, fmt.Errorf("dropped file %q exceeds 32 MiB", path)
+	}
+	return protocol.DroppedFile{Name: filepath.Base(path), DataBase64: base64.StdEncoding.EncodeToString(data)}, nil
 }
 
 func (c *Controller) withOpenWindow(id uint32, pid int32, keyboard bool, forward func(*bridge.Session) error) {
@@ -575,6 +633,7 @@ func (c *Controller) windowSpec(w, owner protocol.GuestWindow) winhost.WindowSpe
 		Width: int(w.Width), Height: int(w.Height), X: int(w.X), Y: int(w.Y), HasPosition: true,
 		IsPopup: w.IsPopup, Borderless: c.preferences.WindowStyle == "borderless",
 		InputMode: c.preferences.InputMode, CtrlToCmd: c.preferences.CtrlToCmd, WinToCmd: c.preferences.WinToCmd,
+		FileDropEnabled: c.preferences.FileDropEnabled,
 	}
 	for _, app := range c.apps {
 		if app.IconPNGBase64 == "" {

@@ -17,6 +17,7 @@ import (
 
 const requestTimeout = 5 * time.Second
 const writeTimeout = 2 * time.Second
+const dropFilesTimeout = 15 * time.Second
 
 type Session struct {
 	socket *ws.Conn
@@ -73,6 +74,10 @@ func (s *Session) heartbeat() {
 }
 
 func (s *Session) send(ctx context.Context, msg protocol.Message) error {
+	return s.sendWithTimeout(ctx, msg, writeTimeout)
+}
+
+func (s *Session) sendWithTimeout(ctx context.Context, msg protocol.Message, timeout time.Duration) error {
 	raw, err := protocol.EncodeMessage(msg)
 	if err != nil {
 		return err
@@ -87,7 +92,7 @@ func (s *Session) send(ctx context.Context, msg protocol.Message) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	deadline := time.Now().Add(writeTimeout)
+	deadline := time.Now().Add(timeout)
 	if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
 		deadline = limit
 	}
@@ -120,6 +125,8 @@ func (s *Session) deliver(msg protocol.Message) {
 	case *protocol.AppsSnapshot:
 		id = msg.RequestID
 	case *protocol.WindowsSnapshot:
+		id = msg.RequestID
+	case *protocol.MenuBarSnapshot:
 		id = msg.RequestID
 	case *protocol.CommandAckMessage:
 		id = msg.RequestID
@@ -156,13 +163,13 @@ func (s *Session) wait(ctx context.Context, reply <-chan protocol.Message) (prot
 	return msg, nil
 }
 
-func request[T protocol.Message](s *Session, ctx context.Context, id string, msg protocol.Message) (T, error) {
+func request[T protocol.Message](s *Session, ctx context.Context, id string, msg protocol.Message, timeout, writeLimit time.Duration) (T, error) {
 	var zero T
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	reply, unregister := s.register(id)
 	defer unregister()
-	if err := s.send(ctx, msg); err != nil {
+	if err := s.sendWithTimeout(ctx, msg, writeLimit); err != nil {
 		return zero, err
 	}
 	response, err := s.wait(ctx, reply)
@@ -178,22 +185,27 @@ func request[T protocol.Message](s *Session, ctx context.Context, id string, msg
 
 func (s *Session) SendPing(ctx context.Context) error {
 	ts := s.since.UnixNano() + int64(s.nextID.Add(1))
-	_, err := request[*protocol.Pong](s, ctx, "ping:"+strconv.FormatInt(ts, 10), protocol.Ping{TS: ts})
+	_, err := request[*protocol.Pong](s, ctx, "ping:"+strconv.FormatInt(ts, 10), protocol.Ping{TS: ts}, requestTimeout, writeTimeout)
 	return err
 }
 
 func (s *Session) RequestApps(ctx context.Context) (*protocol.AppsSnapshot, error) {
 	id := s.requestID()
-	return request[*protocol.AppsSnapshot](s, ctx, id, protocol.ListApps{RequestID: id, IncludeIcons: true})
+	return request[*protocol.AppsSnapshot](s, ctx, id, protocol.ListApps{RequestID: id, IncludeIcons: true}, requestTimeout, writeTimeout)
 }
 
 func (s *Session) RequestWindows(ctx context.Context) (*protocol.WindowsSnapshot, error) {
 	id := s.requestID()
-	return request[*protocol.WindowsSnapshot](s, ctx, id, protocol.ListWindows{RequestID: id})
+	return request[*protocol.WindowsSnapshot](s, ctx, id, protocol.ListWindows{RequestID: id}, requestTimeout, writeTimeout)
 }
 
-func (s *Session) command(ctx context.Context, id string, msg protocol.Message) (*protocol.CommandAckMessage, error) {
-	ack, err := request[*protocol.CommandAckMessage](s, ctx, id, msg)
+func (s *Session) RequestMenuBar(ctx context.Context, pid int32) (*protocol.MenuBarSnapshot, error) {
+	id := s.requestID()
+	return request[*protocol.MenuBarSnapshot](s, ctx, id, protocol.ListMenuBar{RequestID: id, PID: pid}, requestTimeout, writeTimeout)
+}
+
+func (s *Session) command(ctx context.Context, id string, msg protocol.Message, timeout, writeLimit time.Duration) (*protocol.CommandAckMessage, error) {
+	ack, err := request[*protocol.CommandAckMessage](s, ctx, id, msg, timeout, writeLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -208,12 +220,12 @@ func (s *Session) LaunchApp(ctx context.Context, bundleID, path string, args []s
 	if args == nil {
 		args = []string{}
 	}
-	return s.command(ctx, id, protocol.LaunchApp{RequestID: id, BundleID: bundleID, Path: path, Args: args})
+	return s.command(ctx, id, protocol.LaunchApp{RequestID: id, BundleID: bundleID, Path: path, Args: args}, requestTimeout, writeTimeout)
 }
 
 func (s *Session) SubscribeWindow(ctx context.Context, windowID uint32, pid int32) (*protocol.CommandAckMessage, error) {
 	id := s.requestID()
-	return s.command(ctx, id, protocol.SubscribeWindow{RequestID: id, WindowID: windowID, PID: pid, FollowPopups: true, MaxFPS: 60, Format: "png"})
+	return s.command(ctx, id, protocol.SubscribeWindow{RequestID: id, WindowID: windowID, PID: pid, FollowPopups: true, MaxFPS: 60, Format: "png"}, requestTimeout, writeTimeout)
 }
 
 func (s *Session) UnsubscribeWindow(ctx context.Context, id uint32) error {
@@ -233,7 +245,7 @@ func (s *Session) FocusWindow(ctx context.Context, id uint32, pid int32) error {
 	_, err := s.command(ctx, requestID, struct {
 		protocol.FocusWindow
 		RequestID string `json:"requestId"`
-	}{FocusWindow: protocol.FocusWindow{WindowID: id, PID: pid}, RequestID: requestID})
+	}{FocusWindow: protocol.FocusWindow{WindowID: id, PID: pid}, RequestID: requestID}, requestTimeout, writeTimeout)
 	return err
 }
 
@@ -243,7 +255,17 @@ func (s *Session) ResizeWindow(ctx context.Context, id uint32, pid int32, width,
 
 func (s *Session) CloseWindow(ctx context.Context, windowID uint32, pid int32) (*protocol.CommandAckMessage, error) {
 	id := s.requestID()
-	return s.command(ctx, id, protocol.CloseWindow{RequestID: id, WindowID: windowID, PID: pid})
+	return s.command(ctx, id, protocol.CloseWindow{RequestID: id, WindowID: windowID, PID: pid}, requestTimeout, writeTimeout)
+}
+
+func (s *Session) DropFiles(ctx context.Context, windowID uint32, pid int32, files []protocol.DroppedFile) (*protocol.CommandAckMessage, error) {
+	id := s.requestID()
+	return s.command(ctx, id, protocol.DropFiles{RequestID: id, WindowID: windowID, PID: pid, Files: files}, dropFilesTimeout, dropFilesTimeout)
+}
+
+func (s *Session) PressMenuItem(ctx context.Context, pid int32, path []int) (*protocol.CommandAckMessage, error) {
+	id := s.requestID()
+	return s.command(ctx, id, protocol.PressMenuItem{RequestID: id, PID: pid, Path: path}, requestTimeout, writeTimeout)
 }
 
 func (s *Session) SendMouse(ctx context.Context, ev protocol.MouseEvent) error {

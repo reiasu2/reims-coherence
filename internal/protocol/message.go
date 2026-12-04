@@ -73,6 +73,30 @@ type ListWindows struct {
 	RequestID string `json:"requestId"`
 }
 
+type DropFiles struct {
+	RequestID string        `json:"requestId"`
+	WindowID  uint32        `json:"windowId"`
+	PID       int32         `json:"pid"`
+	Files     []DroppedFile `json:"files"`
+}
+
+type ListMenuBar struct {
+	RequestID string `json:"requestId"`
+	PID       int32  `json:"pid"`
+}
+
+type MenuBarSnapshot struct {
+	RequestID string     `json:"requestId"`
+	PID       int32      `json:"pid"`
+	Menus     []MenuItem `json:"menus"`
+}
+
+type PressMenuItem struct {
+	RequestID string `json:"requestId"`
+	PID       int32  `json:"pid"`
+	Path      []int  `json:"path"`
+}
+
 type SubscribeWindow struct {
 	RequestID    string `json:"requestId"`
 	WindowID     uint32 `json:"windowId"`
@@ -131,6 +155,10 @@ func (Ping) messageType() string               { return "ping" }
 func (ListApps) messageType() string           { return "list_apps" }
 func (LaunchApp) messageType() string          { return "launch_app" }
 func (ListWindows) messageType() string        { return "list_windows" }
+func (DropFiles) messageType() string          { return "drop_files" }
+func (ListMenuBar) messageType() string        { return "list_menu_bar" }
+func (MenuBarSnapshot) messageType() string    { return "menu_bar_snapshot" }
+func (PressMenuItem) messageType() string      { return "press_menu_item" }
 func (SubscribeWindow) messageType() string    { return "subscribe_window" }
 func (UnsubscribeWindow) messageType() string  { return "unsubscribe_window" }
 func (FocusWindow) messageType() string        { return "focus_window" }
@@ -190,6 +218,14 @@ func DecodeMessage(raw []byte) (Message, error) {
 		msg = &LaunchApp{}
 	case (ListWindows{}).messageType():
 		msg = &ListWindows{}
+	case (DropFiles{}).messageType():
+		msg = &DropFiles{}
+	case (ListMenuBar{}).messageType():
+		msg = &ListMenuBar{}
+	case (MenuBarSnapshot{}).messageType():
+		msg = &MenuBarSnapshot{}
+	case (PressMenuItem{}).messageType():
+		msg = &PressMenuItem{}
 	case (SubscribeWindow{}).messageType():
 		msg = &SubscribeWindow{}
 	case (UnsubscribeWindow{}).messageType():

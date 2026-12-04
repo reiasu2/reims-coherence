@@ -1198,6 +1198,162 @@ html, body {
   cursor: not-allowed;
 }
 
+/* macOS Menu Bar Proxy */
+.coh-menubar-head {
+  padding: 6px 12px;
+}
+
+.coh-menubar-app-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.coh-menubar-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 10px;
+}
+
+.coh-menubar-trigger {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 520;
+  line-height: 1.3;
+  padding: 4px 9px;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.coh-menubar-trigger:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.coh-menubar-trigger.is-open {
+  background: var(--accent-soft);
+  color: var(--accent-soft-text);
+  border-color: var(--info-border);
+}
+
+.coh-menubar-trigger:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.coh-menubar-trigger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.coh-menubar-dropdown {
+  border-top: 1px solid var(--border);
+  background: var(--surface-card);
+  padding: 4px;
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.coh-menubar-item {
+  appearance: none;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 5px 10px;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  text-align: left;
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.coh-menubar-item:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--accent-text);
+}
+
+.coh-menubar-item:hover:not(:disabled) .coh-menubar-item-shortcut {
+  color: var(--accent-text);
+  opacity: 0.85;
+}
+
+.coh-menubar-item:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.coh-menubar-item:disabled {
+  color: var(--text-3);
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.coh-menubar-item-sub {
+  padding-left: 22px;
+}
+
+.coh-menubar-item-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.coh-menubar-item-shortcut {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-3);
+  letter-spacing: 0.02em;
+}
+
+.coh-menubar-group-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-3);
+  padding: 5px 10px 2px;
+  user-select: none;
+}
+
+.coh-menubar-group-title.is-sub {
+  padding-left: 22px;
+}
+
+.coh-menubar-group-title.is-disabled {
+  opacity: 0.5;
+}
+
+.coh-menubar-sep {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 8px;
+}
+
+.coh-menubar-hint {
+  padding: 4px 6px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
 /* Empty State */
 .coh-empty {
   padding: 28px 18px;
@@ -1478,6 +1634,15 @@ html, body {
         <div class="coh-empty-desc" id="windows-empty-desc"></div>
       </section>
 
+      <section class="coh-card coh-menubar-card is-hidden" id="menu-bar-card">
+        <div class="coh-card-head coh-menubar-head">
+          <span class="coh-menubar-app-name" id="menu-bar-app-name" data-i18n="menuBarTitle">顶部菜单栏</span>
+          <button type="button" class="coh-btn coh-btn-ghost coh-btn-sm" id="btn-refresh-menu-bar" data-i18n="refreshMenuBar">刷新菜单栏</button>
+        </div>
+        <div class="coh-menubar-bar" id="menu-bar-items" role="menubar"></div>
+        <div class="coh-menubar-dropdown is-hidden" id="menu-bar-dropdown" role="menu"></div>
+      </section>
+
       <section class="coh-card is-hidden" id="windows-list-card">
         <div class="coh-rows" id="windows-list"></div>
       </section>
@@ -1576,6 +1741,19 @@ html, body {
               </label>
             </div>
           </div>
+
+          <div class="coh-row">
+            <div class="coh-row-info">
+              <label class="coh-row-title" for="pref-file-drop" data-i18n="settingFileDrop">支持拖放 Windows 文件到融合窗口</label>
+              <div class="coh-row-desc" data-i18n="settingFileDropDesc">将 Windows 文件或图片直接拖进微信、Telegram 等融合窗口时，自动传入 macOS 并粘贴到当前窗口（单文件上限 32 MB）。</div>
+            </div>
+            <div class="coh-row-ctrl">
+              <label class="coh-switch">
+                <input type="checkbox" id="pref-file-drop">
+                <span class="coh-switch-track"></span>
+              </label>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -1613,6 +1791,7 @@ html, body {
     winToCmd: false,
     autoHideVMWindow: false,
     desktopShortcutsEnabled: false,
+    fileDropEnabled: false,
   };
 
   const BASE64_RE = /^[A-Za-z0-9+/=\s]+$/;
@@ -1723,6 +1902,13 @@ html, body {
       windowClosedFeedback: '已关闭 macOS 应用窗口「{title}」。',
       windowCloseFailed: '关闭窗口「{title}」失败。',
       windowCloseStillOpen: '窗口「{title}」仍在 macOS 中打开，可能正在等待确认（例如保存对话框），请先在窗口内处理后再关闭。',
+      menuBarTitle: '顶部菜单栏',
+      menuBarTitleWithApp: '顶部菜单栏 · {app}',
+      refreshMenuBar: '刷新菜单栏',
+      menuBarLoading: '正在读取菜单栏…',
+      menuBarEmpty: '暂未获取到当前应用的菜单栏',
+      menuBarNoItems: '无可用菜单项',
+      menuBarPressedFeedback: '已执行菜单项「{title}」。',
       settingsWindowGroup: '窗口与输入偏好',
       settingWindowStyle: '窗口外观',
       settingWindowStyleDesc: '选择弹出到 Windows 桌面的 macOS 窗口边框样式。',
@@ -1744,6 +1930,8 @@ html, body {
       settingAutoHideVMWindowDesc: '当有 macOS 应用窗口弹出到 Windows 桌面时自动最小化 QEMU 虚拟机大窗，全部收起后自动还原。',
       settingDesktopShortcuts: '启用 Windows 桌面快捷方式',
       settingDesktopShortcutsDesc: '开启后可在「应用库」为任意 macOS 应用一键创建带真实图标的 Windows 桌面快捷方式，双击即可直接启动并弹出窗口。',
+      settingFileDrop: '支持拖放 Windows 文件到融合窗口',
+      settingFileDropDesc: '将 Windows 文件或图片直接拖进微信、Telegram 等融合窗口时，自动传入 macOS 并粘贴到当前窗口（单文件上限 32 MB）。',
       settingsSaving: '正在保存…',
       settingsSaved: '已保存',
       settingsStageManagerTitle: '多窗口与 macOS 台前调度说明',
@@ -1854,6 +2042,13 @@ html, body {
       windowClosedFeedback: 'Closed "{title}" in macOS.',
       windowCloseFailed: 'Failed to close "{title}".',
       windowCloseStillOpen: 'Window "{title}" is still open in macOS and may be waiting for confirmation (such as a save dialog). Handle the prompt in the window first.',
+      menuBarTitle: 'Menu Bar',
+      menuBarTitleWithApp: 'Menu Bar · {app}',
+      refreshMenuBar: 'Refresh Menu',
+      menuBarLoading: 'Loading menu bar…',
+      menuBarEmpty: 'Menu bar unavailable for the active app',
+      menuBarNoItems: 'No menu items',
+      menuBarPressedFeedback: 'Triggered menu item "{title}".',
       settingsWindowGroup: 'Window & Input Preferences',
       settingWindowStyle: 'Window Appearance',
       settingWindowStyleDesc: 'Choose the frame style for popped-out macOS windows on Windows.',
@@ -1875,6 +2070,8 @@ html, body {
       settingAutoHideVMWindowDesc: 'Automatically minimize the QEMU VM window while macOS app windows are popped out, and restore it when all are closed.',
       settingDesktopShortcuts: 'Enable Windows desktop shortcuts',
       settingDesktopShortcutsDesc: 'Show a one-click button on Apps cards to create Windows Desktop shortcuts (.lnk) with native macOS app icons.',
+      settingFileDrop: 'Drop Windows files into Coherence windows',
+      settingFileDropDesc: 'Drag files or images from Windows onto a popped-out window to copy them into macOS and paste into the active app (up to 32 MB per file).',
       settingsSaving: 'Saving…',
       settingsSaved: 'Saved',
       settingsStageManagerTitle: 'Multi-window & macOS Stage Manager',
@@ -1913,6 +2110,7 @@ html, body {
       winToCmd: prefs.winToCmd !== undefined ? Boolean(prefs.winToCmd) : DEFAULT_PREFERENCES.winToCmd,
       autoHideVMWindow: prefs.autoHideVMWindow !== undefined ? Boolean(prefs.autoHideVMWindow) : DEFAULT_PREFERENCES.autoHideVMWindow,
       desktopShortcutsEnabled: prefs.desktopShortcutsEnabled !== undefined ? Boolean(prefs.desktopShortcutsEnabled) : DEFAULT_PREFERENCES.desktopShortcutsEnabled,
+      fileDropEnabled: prefs.fileDropEnabled !== undefined ? Boolean(prefs.fileDropEnabled) : DEFAULT_PREFERENCES.fileDropEnabled,
     };
   }
 
@@ -2347,6 +2545,14 @@ html, body {
       windows: [],
       activePid: 0,
 
+      menuBarPid: 0,
+      menuBarAppName: '',
+      menuBarMenus: [],
+      menuBarLoading: false,
+      menuBarPressing: false,
+      menuBarOpenIndex: -1,
+      menuBarLoadedPid: -1,
+
       activeTab: 'apps',
       searchQuery: '',
       customFormOpen: false,
@@ -2391,6 +2597,7 @@ html, body {
     let prefsWriteGen = 0;
     let statusSeq = 0;
     let windowsListSeq = 0;
+    let menuBarSeq = 0;
 
     function t(key, vars) {
       return translate(state.locale, key, vars);
@@ -2621,6 +2828,7 @@ html, body {
         if (res && typeof res.connected === 'boolean') {
           state.connected = res.connected;
         }
+        const prevActivePid = state.activePid;
         if (typeof (res && res.activePid) === 'number') {
           state.activePid = res.activePid;
         }
@@ -2633,6 +2841,14 @@ html, body {
         state.error = '';
         syncPolling();
         notify();
+        if (
+          state.activeTab === 'windows'
+          && state.connected
+          && filterNormalWindows(state.windows).length > 0
+          && (state.activePid !== prevActivePid || (state.menuBarLoadedPid === -1 && !state.menuBarLoading))
+        ) {
+          void refreshMenuBar({ pid: state.activePid || 0, silent: true });
+        }
         return res;
       } catch (err) {
         if (destroyed) return null;
@@ -2674,13 +2890,27 @@ html, body {
             }
           }
           if (winRes && reqWindowsListSeq === windowsListSeq && reqWindowsGen === windowsGen) {
+            const prevActivePid = state.activePid;
             if (typeof winRes.activePid === 'number') state.activePid = winRes.activePid;
             if (Array.isArray(winRes.windows)) state.windows = winRes.windows.slice();
             if (Array.isArray(winRes.openWindowIds)) state.openWindowIds = winRes.openWindowIds.slice();
+            if (
+              state.activeTab === 'windows'
+              && state.connected
+              && filterNormalWindows(state.windows).length > 0
+              && (state.activePid !== prevActivePid || (state.menuBarLoadedPid === -1 && !state.menuBarLoading))
+            ) {
+              void refreshMenuBar({ pid: state.activePid || 0, silent: true });
+            }
           }
         } else if (statusRes) {
           state.apps = [];
           state.windows = [];
+          state.menuBarPid = 0;
+          state.menuBarAppName = '';
+          state.menuBarMenus = [];
+          state.menuBarOpenIndex = -1;
+          state.menuBarLoadedPid = -1;
         }
         state.error = '';
         syncPolling();
@@ -2850,6 +3080,95 @@ html, body {
       if (tab !== 'apps' && tab !== 'windows' && tab !== 'settings') return;
       state.activeTab = tab;
       notify();
+      if (tab === 'windows' && state.connected && filterNormalWindows(state.windows).length > 0) {
+        void refreshMenuBar({ pid: state.activePid || 0, silent: true });
+      }
+    }
+
+    async function refreshMenuBar(opts) {
+      if (!state.connected) {
+        state.menuBarPid = 0;
+        state.menuBarAppName = '';
+        state.menuBarMenus = [];
+        state.menuBarOpenIndex = -1;
+        state.menuBarLoadedPid = -1;
+        notify();
+        return null;
+      }
+      const silent = Boolean(opts && opts.silent);
+      const targetPid = (opts && typeof opts.pid === 'number') ? opts.pid : (state.activePid || 0);
+      const reqSeq = ++menuBarSeq;
+      state.menuBarLoading = true;
+      if (!silent) {
+        state.error = '';
+      }
+      notify();
+      try {
+        const res = await invokeCommand('menu-bar-list', { pid: targetPid });
+        if (destroyed || reqSeq !== menuBarSeq) return null;
+        if (res && typeof res === 'object') {
+          state.menuBarPid = typeof res.pid === 'number' ? res.pid : targetPid;
+          state.menuBarAppName = typeof res.appName === 'string' ? res.appName.trim() : '';
+          state.menuBarMenus = Array.isArray(res.menus) ? res.menus.slice() : [];
+          state.menuBarLoadedPid = state.menuBarPid || targetPid;
+          if (state.menuBarOpenIndex >= state.menuBarMenus.length) {
+            state.menuBarOpenIndex = -1;
+          }
+        }
+        return res;
+      } catch (err) {
+        if (destroyed || reqSeq !== menuBarSeq) return null;
+        if (!silent) {
+          setError(err, () => refreshMenuBar(opts));
+        }
+        return null;
+      } finally {
+        if (!destroyed && reqSeq === menuBarSeq) {
+          state.menuBarLoading = false;
+          notify();
+        }
+      }
+    }
+
+    function toggleMenuBarMenu(index) {
+      if (typeof index !== 'number' || index < 0 || index >= state.menuBarMenus.length) {
+        state.menuBarOpenIndex = -1;
+      } else if (state.menuBarOpenIndex === index) {
+        state.menuBarOpenIndex = -1;
+      } else {
+        state.menuBarOpenIndex = index;
+      }
+      notify();
+    }
+
+    async function pressMenuBarItem(item) {
+      if (!item || typeof item !== 'object') return null;
+      if (item.enabled === false) return null;
+      if (!Array.isArray(item.path) || item.path.length === 0) return null;
+      if (state.menuBarPressing) return null;
+
+      const pid = state.menuBarPid || state.activePid || 0;
+      const path = item.path.slice();
+      const label = String(item.title || path[path.length - 1] || '');
+      state.menuBarPressing = true;
+      state.error = '';
+      notify();
+      try {
+        const res = await invokeCommand('menu-bar-press', { pid, path });
+        if (destroyed) return null;
+        state.menuBarOpenIndex = -1;
+        setFeedback(t('menuBarPressedFeedback', { title: label }));
+        return res;
+      } catch (err) {
+        if (destroyed) return null;
+        setError(err, () => pressMenuBarItem(item));
+        return null;
+      } finally {
+        if (!destroyed) {
+          state.menuBarPressing = false;
+          notify();
+        }
+      }
     }
 
     function setSearchQuery(query) {
@@ -3486,6 +3805,55 @@ html, body {
       return row;
     }
 
+    function appendMenuDropdownItems(container, items, depth) {
+      if (!Array.isArray(items) || depth > 3) return;
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue;
+        if (item.separator) {
+          const sep = doc.createElement('div');
+          sep.className = 'coh-menubar-sep';
+          sep.setAttribute('role', 'separator');
+          container.appendChild(sep);
+          continue;
+        }
+        const hasChildren = Array.isArray(item.children) && item.children.length > 0;
+        if (hasChildren) {
+          const groupTitle = doc.createElement('div');
+          const cls = ['coh-menubar-group-title'];
+          if (depth > 0) cls.push('is-sub');
+          if (item.enabled === false) cls.push('is-disabled');
+          groupTitle.className = cls.join(' ');
+          groupTitle.textContent = String(item.title || '');
+          container.appendChild(groupTitle);
+          appendMenuDropdownItems(container, item.children, depth + 1);
+          continue;
+        }
+        const btn = doc.createElement('button');
+        btn.type = 'button';
+        btn.className = depth > 0 ? 'coh-menubar-item coh-menubar-item-sub' : 'coh-menubar-item';
+        btn.setAttribute('role', 'menuitem');
+        const hasPath = Array.isArray(item.path) && item.path.length > 0;
+        btn.disabled = item.enabled === false || state.menuBarPressing || !hasPath;
+        if (hasPath) {
+          btn.dataset.menuPath = item.path.join('>');
+        }
+        const titleSpan = doc.createElement('span');
+        titleSpan.className = 'coh-menubar-item-title';
+        titleSpan.textContent = String(item.title || '');
+        btn.appendChild(titleSpan);
+        if (typeof item.shortcut === 'string' && item.shortcut.trim()) {
+          const scSpan = doc.createElement('span');
+          scSpan.className = 'coh-menubar-item-shortcut coh-mono';
+          scSpan.textContent = item.shortcut.trim();
+          btn.appendChild(scSpan);
+        }
+        btn.addEventListener('click', () => {
+          void pressMenuBarItem(item);
+        });
+        container.appendChild(btn);
+      }
+    }
+
     function render() {
       if (!doc) return;
       applyStaticI18n();
@@ -3739,6 +4107,74 @@ html, body {
       const winEmpty = el('windows-empty-state');
       const winCard = el('windows-list-card');
       const winList = el('windows-list');
+      const showMenuBar = Boolean(state.connected && normalWindows.length > 0);
+      setHidden(el('menu-bar-card'), !showMenuBar);
+      if (showMenuBar) {
+        const menuAppNameEl = el('menu-bar-app-name');
+        setText(
+          menuAppNameEl,
+          state.menuBarAppName
+            ? t('menuBarTitleWithApp', { app: state.menuBarAppName })
+            : t('menuBarTitle'),
+        );
+        const refreshMenuBtn = el('btn-refresh-menu-bar');
+        if (refreshMenuBtn) {
+          refreshMenuBtn.disabled = !state.connected || state.menuBarLoading;
+        }
+        const menuItemsEl = el('menu-bar-items');
+        if (menuItemsEl) {
+          menuItemsEl.textContent = '';
+          if (state.menuBarLoading && state.menuBarMenus.length === 0) {
+            const hint = doc.createElement('div');
+            hint.className = 'coh-menubar-hint';
+            hint.textContent = t('menuBarLoading');
+            menuItemsEl.appendChild(hint);
+          } else if (state.menuBarMenus.length === 0) {
+            const hint = doc.createElement('div');
+            hint.className = 'coh-menubar-hint';
+            hint.textContent = t('menuBarEmpty');
+            menuItemsEl.appendChild(hint);
+          } else {
+            for (let i = 0; i < state.menuBarMenus.length; i += 1) {
+              const topMenu = state.menuBarMenus[i];
+              if (!topMenu || typeof topMenu !== 'object') continue;
+              const trigger = doc.createElement('button');
+              trigger.type = 'button';
+              const isOpen = state.menuBarOpenIndex === i;
+              trigger.className = isOpen ? 'coh-menubar-trigger is-open' : 'coh-menubar-trigger';
+              trigger.setAttribute('role', 'menuitem');
+              trigger.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+              trigger.dataset.menuIndex = String(i);
+              trigger.disabled = topMenu.enabled === false;
+              trigger.textContent = String(topMenu.title || '');
+              const idx = i;
+              trigger.addEventListener('click', () => {
+                toggleMenuBarMenu(idx);
+              });
+              menuItemsEl.appendChild(trigger);
+            }
+          }
+        }
+        const dropdownEl = el('menu-bar-dropdown');
+        const openMenu = (state.menuBarOpenIndex >= 0 && state.menuBarOpenIndex < state.menuBarMenus.length)
+          ? state.menuBarMenus[state.menuBarOpenIndex]
+          : null;
+        setHidden(dropdownEl, !openMenu);
+        if (dropdownEl) {
+          dropdownEl.textContent = '';
+          if (openMenu) {
+            if (Array.isArray(openMenu.children) && openMenu.children.length > 0) {
+              appendMenuDropdownItems(dropdownEl, openMenu.children, 0);
+            } else {
+              const emptyHint = doc.createElement('div');
+              emptyHint.className = 'coh-menubar-hint';
+              emptyHint.textContent = t('menuBarNoItems');
+              dropdownEl.appendChild(emptyHint);
+            }
+          }
+        }
+      }
+
       if (!state.connected) {
         setHidden(winEmpty, false);
         setHidden(winCard, true);
@@ -3816,6 +4252,12 @@ html, body {
         shortcutsToggle.checked = Boolean(state.preferences.desktopShortcutsEnabled);
         shortcutsToggle.disabled = state.savingSettings;
       }
+
+      const fileDropToggle = el('pref-file-drop');
+      if (fileDropToggle) {
+        fileDropToggle.checked = Boolean(state.preferences.fileDropEnabled);
+        fileDropToggle.disabled = state.savingSettings;
+      }
     }
 
     function bindDOM() {
@@ -3871,6 +4313,7 @@ html, body {
       });
 
       on('btn-refresh-windows', 'click', () => { void refreshWindows({ refresh: true }); });
+      on('btn-refresh-menu-bar', 'click', () => { void refreshMenuBar({ pid: state.activePid || 0, silent: false }); });
 
       const styleGroup = el('choice-window-style');
       if (styleGroup && typeof styleGroup.querySelectorAll === 'function') {
@@ -3918,6 +4361,12 @@ html, body {
         const checked = Boolean(e && e.target ? e.target.checked : (shortcutsToggle && shortcutsToggle.checked));
         void updateSettings({ desktopShortcutsEnabled: checked });
       });
+
+      on('pref-file-drop', 'change', (e) => {
+        const fileDropToggle = el('pref-file-drop');
+        const checked = Boolean(e && e.target ? e.target.checked : (fileDropToggle && fileDropToggle.checked));
+        void updateSettings({ fileDropEnabled: checked });
+      });
     }
 
     bindDOM();
@@ -3944,6 +4393,9 @@ html, body {
       setSelectedVm,
       typeInstallCommand,
       setActiveTab,
+      refreshMenuBar,
+      toggleMenuBarMenu,
+      pressMenuBarItem,
       setSearchQuery,
       setCustomFormOpen,
       setCustomFormField,

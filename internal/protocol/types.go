@@ -74,6 +74,21 @@ type Preferences struct {
 	WinToCmd                bool   `json:"winToCmd"`
 	AutoHideVMWindow        bool   `json:"autoHideVMWindow"`
 	DesktopShortcutsEnabled bool   `json:"desktopShortcutsEnabled"`
+	FileDropEnabled         bool   `json:"fileDropEnabled"`
+}
+
+type DroppedFile struct {
+	Name       string `json:"name"`
+	DataBase64 string `json:"dataBase64"`
+}
+
+type MenuItem struct {
+	Title     string     `json:"title"`
+	Enabled   bool       `json:"enabled"`
+	Separator bool       `json:"separator"`
+	Shortcut  string     `json:"shortcut"`
+	Path      []int      `json:"path"`
+	Children  []MenuItem `json:"children"`
 }
 
 type ShortcutLaunch struct {

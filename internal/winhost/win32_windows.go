@@ -14,6 +14,7 @@ var (
 	gdi32    = syscall.NewLazyDLL("gdi32.dll")
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
 	imm32    = syscall.NewLazyDLL("imm32.dll")
+	shell32  = syscall.NewLazyDLL("shell32.dll")
 
 	getModuleHandle  = kernel32.NewProc("GetModuleHandleW")
 	moveMemory       = kernel32.NewProc("RtlMoveMemory")
@@ -67,6 +68,9 @@ var (
 	setBrushOrgEx    = gdi32.NewProc("SetBrushOrgEx")
 	stretchDIBits    = gdi32.NewProc("StretchDIBits")
 	associateIME     = imm32.NewProc("ImmAssociateContextEx")
+	dragAcceptFiles  = shell32.NewProc("DragAcceptFiles")
+	dragQueryFile    = shell32.NewProc("DragQueryFileW")
+	dragFinish       = shell32.NewProc("DragFinish")
 
 	createIconFromResourceEx = user32.NewProc("CreateIconFromResourceEx")
 	destroyIcon              = user32.NewProc("DestroyIcon")
@@ -136,6 +140,7 @@ const (
 	wmMouseWheel     = 0x020a
 	wmMouseHWheel    = 0x020e
 	wmCaptureChanged = 0x0215
+	wmDropFiles      = 0x0233
 	wmDPIChanged     = 0x02e0
 	wmRun            = 0x8001
 

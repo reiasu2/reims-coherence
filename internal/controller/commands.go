@@ -92,6 +92,35 @@ func (c *Controller) Invoke(ctx context.Context, command string, raw json.RawMes
 		return c.closeWindow(ctx, args.WindowID, args.CloseInGuest)
 	case "settings-update":
 		return c.updateSettings(raw)
+	case "menu-bar-list":
+		args, err := decodeArgs[struct {
+			PID int32 `json:"pid"`
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		return c.listMenuBar(ctx, args.PID)
+	case "menu-bar-press":
+		args, err := decodeArgs[struct {
+			PID  int32 `json:"pid"`
+			Path []int `json:"path"`
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		if args.PID <= 0 || len(args.Path) == 0 {
+			return nil, errors.New("positive pid and non-empty path are required")
+		}
+		c.mu.Lock()
+		session := c.session
+		c.mu.Unlock()
+		if session == nil {
+			return nil, bridge.ErrDisconnected
+		}
+		if _, err := session.PressMenuItem(ctx, args.PID, args.Path); err != nil {
+			return nil, err
+		}
+		return fields{"pressed": true}, nil
 	case "permissions-request":
 		c.mu.Lock()
 		session, closed := c.session, c.closed
@@ -106,6 +135,56 @@ func (c *Controller) Invoke(ctx context.Context, command string, raw json.RawMes
 	default:
 		return nil, fmt.Errorf("unknown Coherence command %q", command)
 	}
+}
+
+func (c *Controller) listMenuBar(ctx context.Context, pid int32) (fields, error) {
+	c.mu.Lock()
+	session := c.session
+	if pid <= 0 {
+		pid = c.activePID
+	}
+	if pid <= 0 {
+		var first, popped int32
+		for _, w := range c.windows {
+			if w.IsPopup || w.PID <= 0 {
+				continue
+			}
+			if first == 0 {
+				first = w.PID
+			}
+			if _, open := c.open[w.ID]; open {
+				if w.IsMain {
+					popped = w.PID
+					break
+				}
+				if popped == 0 {
+					popped = w.PID
+				}
+			}
+		}
+		pid = popped
+		if pid == 0 {
+			pid = first
+		}
+	}
+	var appName string
+	for _, w := range c.windows {
+		if w.PID == pid && !w.IsPopup {
+			appName = w.AppName
+			break
+		}
+	}
+	c.mu.Unlock()
+	result := fields{"connected": session != nil, "pid": pid, "appName": appName, "menus": []protocol.MenuItem{}}
+	if session == nil || pid <= 0 {
+		return result, nil
+	}
+	snapshot, err := session.RequestMenuBar(ctx, pid)
+	if err != nil {
+		return nil, err
+	}
+	result["menus"] = append([]protocol.MenuItem{}, snapshot.Menus...)
+	return result, nil
 }
 
 func (c *Controller) createShortcut(raw json.RawMessage) (fields, error) {
@@ -375,6 +454,7 @@ func (c *Controller) updateSettings(raw json.RawMessage) (fields, error) {
 		WinToCmd                *bool `json:"winToCmd"`
 		AutoHideVMWindow        *bool `json:"autoHideVMWindow"`
 		DesktopShortcutsEnabled *bool `json:"desktopShortcutsEnabled"`
+		FileDropEnabled         *bool `json:"fileDropEnabled"`
 	}](raw)
 	if err != nil {
 		return nil, err
@@ -405,6 +485,9 @@ func (c *Controller) updateSettings(raw json.RawMessage) (fields, error) {
 		}
 		if args.DesktopShortcutsEnabled != nil {
 			s.Preferences.DesktopShortcutsEnabled = *args.DesktopShortcutsEnabled
+		}
+		if args.FileDropEnabled != nil {
+			s.Preferences.FileDropEnabled = *args.FileDropEnabled
 		}
 		return nil
 	})

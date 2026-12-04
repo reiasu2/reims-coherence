@@ -13,13 +13,61 @@ struct AgentFailure: LocalizedError {
     var errorDescription: String? { message }
 }
 
+struct DroppedFile: Decodable, Sendable {
+    let name: String
+    let dataBase64: String
+}
+
+struct GuestMenuItem: Encodable, Sendable {
+    let title: String
+    let enabled: Bool
+    let separator: Bool
+    let shortcut: String?
+    let path: [Int]
+    let children: [GuestMenuItem]?
+
+    private enum CodingKeys: String, CodingKey {
+        case title, enabled, separator, shortcut, path, children
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(title, forKey: .title)
+        try values.encode(enabled, forKey: .enabled)
+        if separator { try values.encode(separator, forKey: .separator) }
+        try values.encodeIfPresent(shortcut, forKey: .shortcut)
+        try values.encode(path, forKey: .path)
+        try values.encodeIfPresent(children, forKey: .children)
+    }
+}
+
 struct Command: Decodable {
+    private enum TargetPath: Decodable {
+        case application(String)
+        case menu([Int])
+
+        init(from decoder: Decoder) throws {
+            let value = try decoder.singleValueContainer()
+            do {
+                self = .application(try value.decode(String.self))
+            } catch DecodingError.typeMismatch {
+                self = .menu(try value.decode([Int].self))
+            }
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case type, requestId, ts, includeIcons, bundleId, args, windowId, pid, followPopups, maxFps, format
+        case width, height, kind, x, y, button, clickCount, deltaX, deltaY, modifiers, vkCode, scanCode, extended, text, files
+        case targetPath = "path"
+    }
+
     let type: String
     let requestId: String?
     let ts: Int64?
     let includeIcons: Bool?
     let bundleId: String?
-    let path: String?
+    private let targetPath: TargetPath?
     let args: [String]?
     let windowId: UInt32?
     let pid: Int32?
@@ -40,6 +88,17 @@ struct Command: Decodable {
     let scanCode: UInt32?
     let extended: Bool?
     let text: String?
+    let files: [DroppedFile]?
+
+    var path: String? {
+        guard case let .application(path)? = targetPath else { return nil }
+        return path
+    }
+
+    var menuPath: [Int]? {
+        guard case let .menu(path)? = targetPath else { return nil }
+        return path
+    }
 
     func require<T>(_ value: T?, _ field: String) throws -> T {
         guard let value else { throw AgentFailure("invalid_request", "\(type) requires \(field).") }
@@ -94,13 +153,15 @@ struct AgentMessage: Encodable {
     var code: String? = nil
     var message: String? = nil
     let cursor: String?
+    let pid: Int32?
+    let menus: [GuestMenuItem]?
 
     init(type: String, requestId: String? = nil, agentVersion: String? = nil, hostName: String? = nil,
          macOSVersion: String? = nil, arch: String? = nil, permissions: Permissions? = nil,
          stageManagerEnabled: Bool? = nil,
          apps: [GuestApp]? = nil, activePid: Int32? = nil, windows: [GuestWindow]? = nil,
          windowId: UInt32? = nil, ts: Int64? = nil, code: String? = nil, message: String? = nil,
-         cursor: String? = nil) {
+         cursor: String? = nil, pid: Int32? = nil, menus: [GuestMenuItem]? = nil) {
         self.type = type
         self.requestId = requestId
         self.agentVersion = agentVersion
@@ -117,6 +178,8 @@ struct AgentMessage: Encodable {
         self.code = code
         self.message = message
         self.cursor = cursor
+        self.pid = pid
+        self.menus = menus
     }
 }
 

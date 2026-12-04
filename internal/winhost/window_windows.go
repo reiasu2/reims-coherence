@@ -137,6 +137,7 @@ func (m *windowsManager) create(spec WindowSpec) error {
 		return errors.Join(err, w.destroy())
 	}
 	m.open[spec.WindowID] = w
+	w.updateFileDrop()
 	if !spec.IsPopup {
 		showWindow.Call(hwnd, 5) // SW_SHOW
 	}
@@ -217,6 +218,7 @@ func (w *nativeWindow) update(spec WindowSpec) error {
 		w.releaseWinKeys()
 	}
 	w.spec = spec
+	w.updateFileDrop()
 	if spec.IconPNGBase64 != old.IconPNGBase64 {
 		w.updateIcons(spec.IconPNGBase64)
 	}
@@ -402,6 +404,29 @@ func (w *nativeWindow) close(byUser bool) error {
 
 func (w *nativeWindow) message(message uint32, wParam, lParam uintptr) uintptr {
 	switch message {
+	case wmDropFiles:
+		defer dragFinish.Call(wParam)
+		cb := w.manager.cb.OnFileDrop
+		if !w.spec.FileDropEnabled || w.spec.IsPopup || cb == nil {
+			return 0
+		}
+		count, _, _ := dragQueryFile.Call(wParam, 0xffffffff, 0, 0)
+		paths := make([]string, 0, min(count, 10))
+		for i := range min(count, 10) {
+			length, _, _ := dragQueryFile.Call(wParam, i, 0, 0)
+			buffer := make([]uint16, length+1)
+			copied, _, _ := dragQueryFile.Call(wParam, i, uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)))
+			if copied == 0 {
+				w.manager.recordError(fmt.Errorf("read dropped path %d for window %d", i, w.spec.WindowID))
+				continue
+			}
+			paths = append(paths, syscall.UTF16ToString(buffer))
+		}
+		if len(paths) != 0 {
+			id, pid := w.spec.WindowID, w.spec.PID
+			w.manager.notify(func() { cb(id, pid, paths) })
+		}
+		return 0
 	case wmPaint:
 		w.manager.recordError(w.paint())
 		return 0
@@ -539,6 +564,14 @@ func (w *nativeWindow) message(message uint32, wParam, lParam uintptr) uintptr {
 	}
 	result, _, _ := defWindowProc.Call(w.hwnd, uintptr(message), wParam, lParam)
 	return result
+}
+
+func (w *nativeWindow) updateFileDrop() {
+	var accept uintptr
+	if w.spec.FileDropEnabled && !w.spec.IsPopup {
+		accept = 1
+	}
+	dragAcceptFiles.Call(w.hwnd, accept)
 }
 
 func (w *nativeWindow) paint() error {

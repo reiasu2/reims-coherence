@@ -355,6 +355,7 @@ func (m *windowsManager) SetPreferences(prefs protocol.Preferences) {
 			spec.InputMode = prefs.InputMode
 			spec.CtrlToCmd = prefs.CtrlToCmd
 			spec.WinToCmd = prefs.WinToCmd
+			spec.FileDropEnabled = prefs.FileDropEnabled
 			err = errors.Join(err, w.update(spec))
 		}
 		return err
