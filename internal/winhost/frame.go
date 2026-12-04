@@ -3,6 +3,7 @@ package winhost
 import (
 	"bytes"
 	"compress/zlib"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -19,6 +20,7 @@ type bitmap struct {
 	width, height int
 	scaleMilli    uint32
 	pixels        []byte
+	highQuality   bool
 }
 
 func checkFrameDimensions(width, height uint64) error {
@@ -35,7 +37,10 @@ func decodeFrame(frame protocol.FramePacket) (bitmap, error) {
 	if frame.ScaleMilli == 0 {
 		return bitmap{}, errors.New("invalid frame scale 0")
 	}
-	b := bitmap{width: int(frame.Width), height: int(frame.Height), scaleMilli: frame.ScaleMilli}
+	b := bitmap{
+		width: int(frame.Width), height: int(frame.Height), scaleMilli: frame.ScaleMilli,
+		highQuality: frame.Format != protocol.FrameFormatJPEG,
+	}
 	size := b.width * b.height * 4
 	switch frame.Format {
 	case protocol.FrameFormatBGRA32:
@@ -60,6 +65,7 @@ func decodeFrame(frame protocol.FramePacket) (bitmap, error) {
 	case protocol.FrameFormatPNG, protocol.FrameFormatJPEG:
 		decode, decodeConfig := png.Decode, png.DecodeConfig
 		if frame.Format == protocol.FrameFormatJPEG {
+			// Validate the encoded dimensions before the decoder can allocate its image.
 			decode, decodeConfig = jpeg.Decode, jpeg.DecodeConfig
 		}
 		reader := bytes.NewReader(frame.Payload)
@@ -77,6 +83,9 @@ func decodeFrame(frame protocol.FramePacket) (bitmap, error) {
 		img, err := decode(reader)
 		if err != nil {
 			return bitmap{}, fmt.Errorf("decode frame image: %w", err)
+		}
+		if bounds := img.Bounds(); bounds.Dx() != b.width || bounds.Dy() != b.height {
+			return bitmap{}, fmt.Errorf("image dimensions %dx%d do not match frame %dx%d", bounds.Dx(), bounds.Dy(), b.width, b.height)
 		}
 		b.pixels = decodedBGRA(img, b.width, b.height)
 	default:
@@ -100,19 +109,7 @@ func decodedBGRA(img image.Image, width, height int) []byte {
 			pixels = img.Pix[:size]
 		}
 	case *image.YCbCr:
-		pixels := make([]byte, size)
-		bounds := img.Bounds()
-		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-			luma := img.Y[img.YOffset(bounds.Min.X, y):][:width]
-			row := pixels[(y-bounds.Min.Y)*stride:][:stride]
-			for x, yy := range luma {
-				chroma := img.COffset(bounds.Min.X+x, y)
-				r, g, b := color.YCbCrToRGB(yy, img.Cb[chroma], img.Cr[chroma])
-				pixel := row[x*4:][:4]
-				pixel[0], pixel[1], pixel[2], pixel[3] = b, g, r, 255
-			}
-		}
-		return pixels
+		return decodedYCbCr(img, width, height)
 	}
 	if pixels == nil {
 		rgba := image.NewNRGBA(image.Rect(0, 0, width, height))
@@ -123,6 +120,75 @@ func decodedBGRA(img image.Image, width, height int) []byte {
 		pixels[i], pixels[i+2] = pixels[i+2], pixels[i]
 	}
 	return pixels
+}
+
+func decodedYCbCr(img *image.YCbCr, width, height int) []byte {
+	stride := width * 4
+	pixels := make([]byte, stride*height)
+	bounds := img.Bounds()
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		luma := img.Y[img.YOffset(bounds.Min.X, y):][:width]
+		row := pixels[(y-bounds.Min.Y)*stride:][:stride]
+		chroma := img.COffset(bounds.Min.X, y)
+		if img.SubsampleRatio == image.YCbCrSubsampleRatio444 {
+			cb, cr := img.Cb[chroma:][:width], img.Cr[chroma:][:width]
+			for x, yy := range luma {
+				blue, green, red := ycbcrChroma(cb[x], cr[x])
+				binary.LittleEndian.PutUint32(row[x*4:], ycbcrPixel(yy, blue, green, red))
+			}
+			continue
+		}
+		if bounds.Min.X >= 0 && (img.SubsampleRatio == image.YCbCrSubsampleRatio420 || img.SubsampleRatio == image.YCbCrSubsampleRatio422) {
+			// Two adjacent columns share chroma, starting at an even image coordinate.
+			if bounds.Min.X%2 != 0 {
+				blue, green, red := ycbcrChroma(img.Cb[chroma], img.Cr[chroma])
+				binary.LittleEndian.PutUint32(row, ycbcrPixel(luma[0], blue, green, red))
+				luma, row = luma[1:], row[4:]
+				chroma++
+			}
+			pairs := len(luma) / 2
+			cb, cr := img.Cb[chroma:][:pairs], img.Cr[chroma:][:pairs]
+			for x, cc := range cb {
+				blue, green, red := ycbcrChroma(cc, cr[x])
+				y := luma[x*2:][:2]
+				first, second := ycbcrPixel(y[0], blue, green, red), ycbcrPixel(y[1], blue, green, red)
+				binary.LittleEndian.PutUint64(row[x*8:], uint64(first)|uint64(second)<<32)
+			}
+			if len(luma)%2 != 0 {
+				blue, green, red := ycbcrChroma(img.Cb[chroma+pairs], img.Cr[chroma+pairs])
+				binary.LittleEndian.PutUint32(row[pairs*8:], ycbcrPixel(luma[pairs*2], blue, green, red))
+			}
+			continue
+		}
+		for x, yy := range luma {
+			chroma := img.COffset(bounds.Min.X+x, y)
+			r, g, b := color.YCbCrToRGB(yy, img.Cb[chroma], img.Cr[chroma])
+			pixel := row[x*4:][:4]
+			pixel[0], pixel[1], pixel[2], pixel[3] = b, g, r, 255
+		}
+	}
+	return pixels
+}
+
+func ycbcrChroma(cb, cr byte) (blue, green, red int32) {
+	u, v := int32(cb)-128, int32(cr)-128
+	return 116130 * u, -22554*u - 46802*v, 91881 * v
+}
+
+func ycbcrPixel(y byte, blue, green, red int32) uint32 {
+	// Match color.YCbCrToRGB's luma-dependent rounding and saturation.
+	luma := int32(y) * 0x10101
+	b := ycbcrChannel(luma + blue)
+	g := ycbcrChannel(luma + green)
+	r := ycbcrChannel(luma + red)
+	return b | g<<8 | r<<16 | 0xff000000
+}
+
+func ycbcrChannel(value int32) uint32 {
+	if uint32(value) < 256<<16 {
+		return uint32(value) >> 16
+	}
+	return uint32(^(value >> 31)) & 255
 }
 
 func fitFrameRect(clientWidth, clientHeight, frameWidth, frameHeight int) (dstX, dstY, dstW, dstH int) {

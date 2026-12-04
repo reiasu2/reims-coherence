@@ -491,11 +491,17 @@ func (w *nativeWindow) paint() error {
 		return nil
 	}
 	if dstW != w.frame.width || dstH != w.frame.height {
-		if previous, _, err := setStretchMode.Call(dc, 4); previous == 0 { // HALFTONE
+		mode := uintptr(3) // COLORONCOLOR
+		if w.frame.highQuality {
+			mode = 4 // HALFTONE
+		}
+		if previous, _, err := setStretchMode.Call(dc, mode); previous == 0 {
 			return fmt.Errorf("set window %d bitmap stretch mode: %w", w.spec.WindowID, err)
 		}
-		if ok, _, err := setBrushOrgEx.Call(dc, 0, 0, 0); ok == 0 {
-			return fmt.Errorf("set window %d brush origin: %w", w.spec.WindowID, err)
+		if w.frame.highQuality {
+			if ok, _, err := setBrushOrgEx.Call(dc, 0, 0, 0); ok == 0 {
+				return fmt.Errorf("set window %d brush origin: %w", w.spec.WindowID, err)
+			}
 		}
 	}
 	header := winBitmapHeader{

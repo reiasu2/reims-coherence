@@ -27,10 +27,12 @@ type Controller struct {
 	closeOnce sync.Once
 	closeErr  error
 
-	windowOps  sync.Mutex
-	reconcile  chan struct{}
-	workerDone chan struct{}
-	frameMu    sync.Mutex
+	windowOps       sync.Mutex
+	reconcile       chan struct{}
+	workerDone      chan struct{}
+	frameMu         sync.Mutex // Serializes frame delivery with native window removal.
+	frameWake       chan struct{}
+	frameWorkerDone chan struct{}
 
 	mu            sync.Mutex
 	closed        bool
@@ -42,6 +44,8 @@ type Controller struct {
 	open          map[uint32]openWindow
 	pendingOpen   map[uint32]struct{}
 	pendingFrames map[uint32]protocol.FramePacket
+	latestFrames  map[uint32]protocol.FramePacket
+	frameOrder    []uint32
 	loggedFrames  map[uint32]struct{}
 	focusBlocked  map[uint32]uint64
 	focusAttempt  uint64
@@ -89,6 +93,8 @@ func startContext(ctx context.Context, data *store.Store, port int, newManager f
 		hostRPC: opts.Host,
 		store:   data, open: make(map[uint32]openWindow), dismissed: make(map[uint32]int32),
 		pendingOpen: make(map[uint32]struct{}), pendingFrames: make(map[uint32]protocol.FramePacket),
+		latestFrames: make(map[uint32]protocol.FramePacket),
+		frameWake:    make(chan struct{}, 1), frameWorkerDone: make(chan struct{}),
 		loggedFrames: make(map[uint32]struct{}),
 		focusBlocked: make(map[uint32]uint64),
 		preferences:  state.Preferences, changed: make(chan struct{}),
@@ -105,6 +111,7 @@ func startContext(ctx context.Context, data *store.Store, port int, newManager f
 	}
 	c.gateway = gateway
 	go c.followWindows()
+	go c.frameWorker()
 	return c, nil
 }
 
@@ -116,6 +123,8 @@ func (c *Controller) Close() error {
 		c.signalWindows()
 		c.mu.Unlock()
 		gatewayErr := c.gateway.Close()
+		close(c.frameWake)
+		<-c.frameWorkerDone
 		<-c.workerDone
 		c.windowOps.Lock()
 		c.closeErr = errors.Join(gatewayErr, c.host.Close())
@@ -144,6 +153,8 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 			clear(c.open)
 			clear(c.pendingOpen)
 			clear(c.pendingFrames)
+			clear(c.latestFrames)
+			c.frameOrder = c.frameOrder[:0]
 			clear(c.loggedFrames)
 			clear(c.focusBlocked)
 			clear(c.dismissed)
@@ -151,9 +162,11 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 			c.mu.Unlock()
 
 			c.windowOps.Lock()
+			c.frameMu.Lock()
 			for _, id := range ids {
 				report(c.host.CloseWindow(id))
 			}
+			c.frameMu.Unlock()
 			c.windowOps.Unlock()
 		},
 		OnMessage: func(s *bridge.Session, message protocol.Message) {
@@ -182,26 +195,16 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 		},
 		OnFrame: func(s *bridge.Session, frame protocol.FramePacket) {
 			c.mu.Lock()
+			defer c.mu.Unlock()
 			if c.closed || c.session != s {
-				c.mu.Unlock()
 				return
 			}
 			if _, pending := c.pendingOpen[frame.WindowID]; pending {
 				c.pendingFrames[frame.WindowID] = frame
-				c.mu.Unlock()
 				return
 			}
-			_, open := c.open[frame.WindowID]
-			logFirst := false
-			if open {
-				if _, seen := c.loggedFrames[frame.WindowID]; !seen {
-					c.loggedFrames[frame.WindowID] = struct{}{}
-					logFirst = true
-				}
-			}
-			c.mu.Unlock()
-			if open {
-				c.pushFrame(frame, logFirst)
+			if _, open := c.open[frame.WindowID]; open {
+				c.queueFrame(frame)
 			}
 		},
 	}
@@ -216,15 +219,63 @@ func (c *Controller) signalWindows() {
 	}
 }
 
-func (c *Controller) pushFrame(frame protocol.FramePacket, logFirst bool) {
+// queueFrame runs under c.mu. Replacing a frame preserves its window's place in line.
+func (c *Controller) queueFrame(frame protocol.FramePacket) {
+	if _, queued := c.latestFrames[frame.WindowID]; !queued {
+		c.frameOrder = append(c.frameOrder, frame.WindowID)
+	}
+	c.latestFrames[frame.WindowID] = frame
+	select {
+	case c.frameWake <- struct{}{}:
+	default:
+	}
+}
+
+// discardFrame runs under c.mu.
+func (c *Controller) discardFrame(id uint32) {
+	delete(c.latestFrames, id)
+	if index := slices.Index(c.frameOrder, id); index >= 0 {
+		c.frameOrder = slices.Delete(c.frameOrder, index, index+1)
+	}
+}
+
+func (c *Controller) frameWorker() {
+	defer close(c.frameWorkerDone)
+	for range c.frameWake {
+		for c.deliverFrame() {
+		}
+	}
+}
+
+func (c *Controller) deliverFrame() bool {
 	c.frameMu.Lock()
 	defer c.frameMu.Unlock()
+	c.mu.Lock()
+	if c.closed || c.session == nil || len(c.frameOrder) == 0 {
+		c.mu.Unlock()
+		return false
+	}
+	// Disconnect clears the queue under c.mu before a replacement session can enqueue.
+	id := c.frameOrder[0]
+	frame := c.latestFrames[id]
+	delete(c.latestFrames, id)
+	c.frameOrder = slices.Delete(c.frameOrder, 0, 1)
+	_, open := c.open[id]
+	_, logged := c.loggedFrames[id]
+	if open && !logged {
+		c.loggedFrames[id] = struct{}{}
+	}
+	c.mu.Unlock()
+	if !open {
+		return true
+	}
 	err := c.host.PushFrame(frame)
-	if logFirst && err == nil {
+	if !logged && err == nil {
 		log.Printf("Coherence: first frame window=%d %dx%d fmt=%d bytes=%d scale=%d",
 			frame.WindowID, frame.Width, frame.Height, frame.Format, len(frame.Payload), frame.ScaleMilli)
 	}
 	report(err)
+	return true
 }
 
 func report(err error) {
@@ -330,22 +381,27 @@ func (c *Controller) restoreNativeWindow(s *bridge.Session, id uint32, pid int32
 	c.windowOps.Lock()
 	defer c.windowOps.Unlock()
 	nativeIDs := c.host.OpenWindowIDs()
+	c.frameMu.Lock()
 	c.mu.Lock()
 	entry, open := c.open[id]
 	_, exists := c.guestWindow(id, pid)
 	if c.closed || c.session != s || !open || entry.spec.PID != pid || !exists {
 		c.mu.Unlock()
+		c.frameMu.Unlock()
 		return nil
 	}
 	for childID, child := range c.open {
 		if child.spec.OwnerWindowID == id && !slices.Contains(nativeIDs, childID) {
 			delete(c.open, childID)
+			c.discardFrame(childID)
 			delete(c.focusBlocked, childID)
 		}
 	}
 	delete(c.open, id)
+	c.discardFrame(id)
 	delete(c.focusBlocked, id)
 	c.mu.Unlock()
+	c.frameMu.Unlock()
 	return c.subscribeWindow(context.Background(), s, id, pid, entry.root)
 }
 
@@ -516,7 +572,6 @@ func (c *Controller) subscribeWindow(ctx context.Context, s *bridge.Session, id 
 		}
 	}
 	_, err := s.SubscribeWindow(ctx, id, pid)
-	// Serialize the buffered push with live frames so an older image cannot overwrite a newer one.
 	c.frameMu.Lock()
 	c.mu.Lock()
 	frame, buffered := c.pendingFrames[id]
@@ -538,28 +593,16 @@ func (c *Controller) subscribeWindow(ctx context.Context, s *bridge.Session, id 
 				spec = entry.spec
 			}
 			c.open[id] = openWindow{spec: spec, ownerID: owner.ID, root: root || entry.root}
+			if buffered {
+				c.queueFrame(frame)
+			}
 			delete(c.dismissed, id)
 			if !open || root && !entry.root {
 				c.signalWindows()
 			}
 		}
 	}
-	logFirst := false
-	if err == nil && buffered {
-		if _, seen := c.loggedFrames[id]; !seen {
-			c.loggedFrames[id] = struct{}{}
-			logFirst = true
-		}
-	}
 	c.mu.Unlock()
-	if err == nil && buffered {
-		pushErr := c.host.PushFrame(frame)
-		if logFirst && pushErr == nil {
-			log.Printf("Coherence: first frame window=%d %dx%d fmt=%d bytes=%d scale=%d",
-				frame.WindowID, frame.Width, frame.Height, frame.Format, len(frame.Payload), frame.ScaleMilli)
-		}
-		report(pushErr)
-	}
 	c.frameMu.Unlock()
 	if err != nil {
 		if open {
@@ -574,14 +617,18 @@ func (c *Controller) subscribeWindow(ctx context.Context, s *bridge.Session, id 
 }
 
 func (c *Controller) removeWindow(ctx context.Context, s *bridge.Session, id uint32) error {
+	c.frameMu.Lock()
 	if err := c.host.CloseWindow(id); err != nil {
+		c.frameMu.Unlock()
 		return err
 	}
 	c.mu.Lock()
 	delete(c.open, id)
+	c.discardFrame(id)
 	delete(c.loggedFrames, id)
 	delete(c.focusBlocked, id)
 	c.mu.Unlock()
+	c.frameMu.Unlock()
 	return s.UnsubscribeWindow(ctx, id)
 }
 

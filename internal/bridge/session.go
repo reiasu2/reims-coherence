@@ -213,7 +213,7 @@ func (s *Session) LaunchApp(ctx context.Context, bundleID, path string, args []s
 
 func (s *Session) SubscribeWindow(ctx context.Context, windowID uint32, pid int32) (*protocol.CommandAckMessage, error) {
 	id := s.requestID()
-	return s.command(ctx, id, protocol.SubscribeWindow{RequestID: id, WindowID: windowID, PID: pid, FollowPopups: true, MaxFPS: 30, Format: "png"})
+	return s.command(ctx, id, protocol.SubscribeWindow{RequestID: id, WindowID: windowID, PID: pid, FollowPopups: true, MaxFPS: 60, Format: "png"})
 }
 
 func (s *Session) UnsubscribeWindow(ctx context.Context, id uint32) error {

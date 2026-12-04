@@ -22,11 +22,14 @@ import (
 )
 
 type memoryHost struct {
-	mu          sync.Mutex
-	windows     map[uint32]winhost.WindowSpec
-	callbacks   winhost.Callbacks
-	preferences protocol.Preferences
-	frames      []protocol.FramePacket
+	mu            sync.Mutex
+	windows       map[uint32]winhost.WindowSpec
+	callbacks     winhost.Callbacks
+	preferences   protocol.Preferences
+	frames        []protocol.FramePacket
+	framePushed   chan struct{}
+	beforePush    func(protocol.FramePacket)
+	framesAtClose int
 }
 
 func (m *memoryHost) OpenWindow(spec winhost.WindowSpec) error {
@@ -48,8 +51,18 @@ func (m *memoryHost) UpdateWindow(spec winhost.WindowSpec) error {
 
 func (m *memoryHost) PushFrame(frame protocol.FramePacket) error {
 	m.mu.Lock()
+	beforePush := m.beforePush
+	m.mu.Unlock()
+	if beforePush != nil {
+		beforePush(frame)
+	}
+	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.frames = append(m.frames, frame)
+	select {
+	case m.framePushed <- struct{}{}:
+	default:
+	}
 	return nil
 }
 
@@ -87,6 +100,7 @@ func (m *memoryHost) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	clear(m.windows)
+	m.framesAtClose = len(m.frames)
 	return nil
 }
 
@@ -110,7 +124,7 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	host := &memoryHost{windows: make(map[uint32]winhost.WindowSpec)}
+	host := &memoryHost{windows: make(map[uint32]winhost.WindowSpec), framePushed: make(chan struct{}, 1)}
 	c, err := start(data, 0, func(cb winhost.Callbacks) winhost.Manager {
 		host.callbacks = cb
 		return host
@@ -296,6 +310,23 @@ func (f *fixture) waitForHostIDs(ids ...uint32) {
 	f.waitForHost(func() bool { return slices.Equal(f.host.OpenWindowIDs(), ids) })
 }
 
+func (f *fixture) waitForFrames(count int) []protocol.FramePacket {
+	f.t.Helper()
+	for {
+		f.host.mu.Lock()
+		frames := slices.Clone(f.host.frames)
+		f.host.mu.Unlock()
+		if len(frames) >= count {
+			return frames
+		}
+		select {
+		case <-f.host.framePushed:
+		case <-f.ctx.Done():
+			f.t.Fatal(f.ctx.Err())
+		}
+	}
+}
+
 func equal(t *testing.T, got, want any) {
 	t.Helper()
 	if !reflect.DeepEqual(got, want) {
@@ -362,7 +393,7 @@ func TestSidecarCommands(t *testing.T) {
 
 	opened := f.begin("windows-open", `{"windowId":40,"pid":7}`)
 	subscribe := f.acceptSubscribe()
-	equal(t, subscribe, &protocol.SubscribeWindow{RequestID: subscribe.RequestID, WindowID: 40, PID: 7, FollowPopups: true, MaxFPS: 30, Format: "png"})
+	equal(t, subscribe, &protocol.SubscribeWindow{RequestID: subscribe.RequestID, WindowID: 40, PID: 7, FollowPopups: true, MaxFPS: 60, Format: "png"})
 	equal(t, f.finish(opened)["openWindowIds"], []uint32{40})
 	prefs := protocol.Preferences{WindowStyle: "borderless", InputMode: "passthrough", CtrlToCmd: false}
 	equal(t, f.invoke("settings-update", `{"windowStyle":"borderless","inputMode":"passthrough","ctrlToCmd":false}`)["preferences"], prefs)
@@ -416,6 +447,7 @@ func TestWindowFollowingCallbacksAndDisconnect(t *testing.T) {
 	f.snapshot(2, main, child, popup, other)
 	equal(t, f.acceptSubscribe().WindowID, child.ID)
 	equal(t, f.acceptSubscribe().WindowID, popup.ID)
+	f.waitFor(func(c *Controller) bool { return len(c.open) == 3 })
 	equal(t, f.host.OpenWindowIDs(), []uint32{1, 2, 3})
 	spec := f.host.spec(1)
 	equal(t, spec.Title, "Renamed")
@@ -429,10 +461,7 @@ func TestWindowFollowingCallbacksAndDisconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.snapshot(3, main, child, popup, other)
-	f.host.mu.Lock()
-	frames := slices.Clone(f.host.frames)
-	f.host.mu.Unlock()
-	equal(t, frames, []protocol.FramePacket{frame})
+	equal(t, f.waitForFrames(1), []protocol.FramePacket{frame})
 
 	focused := make(chan struct{})
 	go func() {
@@ -750,15 +779,98 @@ func TestSubscriptionDeliversFirstFrameBeforeOpenRegistration(t *testing.T) {
 		pending := len(f.pendingOpen) + len(f.pendingFrames)
 		f.mu.Unlock()
 		equal(t, pending, 0)
-		f.host.mu.Lock()
-		frames := slices.Clone(f.host.frames)
-		f.host.mu.Unlock()
 		if accept {
-			equal(t, frames, []protocol.FramePacket{frame})
+			equal(t, f.waitForFrames(1), []protocol.FramePacket{frame})
 		} else {
-			equal(t, len(frames), 0)
+			equal(t, len(f.waitForFrames(0)), 0)
 		}
 	}
+}
+
+func TestFrameWorkerKeepsLatestFrameForEachWindow(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	first := protocol.GuestWindow{ID: 1, PID: 12, IsMain: true}
+	second := protocol.GuestWindow{ID: 2, PID: 13, IsMain: true}
+	f.snapshot(1, first, second)
+	f.openWindowForTest(first.ID, first.PID)
+	f.openWindowForTest(second.ID, second.PID)
+
+	send, release := f.blockFirstFrame()
+	inFlight := send(first.ID, 1)
+	send(first.ID, 2)
+	secondLatest := send(second.ID, 3)
+	firstLatest := send(first.ID, 4)
+	f.snapshot(2, first, second)
+	release()
+	equal(t, f.waitForFrames(3), []protocol.FramePacket{inFlight, firstLatest, secondLatest})
+}
+
+func TestCloseWaitsForFrameWorkerAndDiscardsQueuedFrames(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	w := protocol.GuestWindow{ID: 1, PID: 12, IsMain: true}
+	f.snapshot(1, w)
+	f.openWindowForTest(w.ID, w.PID)
+
+	send, release := f.blockFirstFrame()
+	inFlight := send(w.ID, 1)
+	send(w.ID, 2)
+	f.snapshot(2, w)
+	closed := make(chan error, 1)
+	go func() { closed <- f.Close() }()
+	f.waitFor(func(c *Controller) bool { return c.closed && c.session == nil })
+	f.mu.Lock()
+	queued := len(f.latestFrames) + len(f.frameOrder)
+	f.mu.Unlock()
+	equal(t, queued, 0)
+	release()
+	select {
+	case err := <-closed:
+		equal(t, err, nil)
+	case <-f.ctx.Done():
+		t.Fatal(f.ctx.Err())
+	}
+	select {
+	case <-f.frameWorkerDone:
+	default:
+		t.Fatal("Close returned before the frame worker exited")
+	}
+	equal(t, f.waitForFrames(0), []protocol.FramePacket{inFlight})
+	f.host.mu.Lock()
+	framesAtClose := f.host.framesAtClose
+	f.host.mu.Unlock()
+	equal(t, framesAtClose, 1)
+}
+
+func (f *fixture) blockFirstFrame() (func(uint32, byte) protocol.FramePacket, func()) {
+	f.t.Helper()
+	started := make(chan struct{})
+	blocked := make(chan struct{})
+	release := sync.OnceFunc(func() { close(blocked) })
+	f.t.Cleanup(release)
+	f.host.mu.Lock()
+	f.host.beforePush = func(frame protocol.FramePacket) {
+		if frame.Payload[0] == 1 {
+			close(started)
+			<-blocked
+		}
+	}
+	f.host.mu.Unlock()
+	return func(id uint32, payload byte) protocol.FramePacket {
+		frame := protocol.FramePacket{WindowID: id, Width: 1, Height: 1, Format: protocol.FrameFormatPNG, Payload: []byte{payload}}
+		if err := f.agent.WriteMessage(ws.Binary, protocol.EncodeFrame(frame)); err != nil {
+			f.t.Fatal(err)
+		}
+		if payload == 1 {
+			select {
+			case <-started:
+			case <-f.ctx.Done():
+				f.t.Fatal(f.ctx.Err())
+			}
+		}
+		return frame
+	}, release
 }
 
 func TestNativeCloseRejectionRestoresOwnedPopups(t *testing.T) {

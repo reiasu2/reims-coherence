@@ -72,6 +72,7 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     let frames: AsyncStream<Data>
     private let continuation: AsyncStream<Data>.Continuation
     private let context = CIContext()
+    private let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     private var spec: CaptureSpec
     private let failure: @Sendable (AgentFailure, CaptureOutput, Bool) -> Void
     private let packetLock = NSLock()
@@ -174,7 +175,7 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.publish(packet, spec: spec)
         }
         pendingPNG = work
-        queue.asyncAfter(deadline: .now() + .milliseconds(220), execute: work)
+        queue.asyncAfter(deadline: .now() + .milliseconds(180), execute: work)
     }
 
     private func publish(_ packet: Data, spec: CaptureSpec) {
@@ -188,8 +189,10 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     private func frameImage(_ buffer: CVPixelBuffer, attachments: [SCStreamFrameInfo: Any],
                             spec: CaptureSpec) -> (CGImage, CGFloat)? {
-        let input = CIImage(cvPixelBuffer: buffer)
-        guard let bitmap = context.createCGImage(input, from: input.extent) else { return nil }
+        guard let bitmap = directImage(buffer) ?? {
+            let input = CIImage(cvPixelBuffer: buffer)
+            return context.createCGImage(input, from: input.extent)
+        }() else { return nil }
         let rect = (attachments[.contentRect] as? NSDictionary).flatMap {
             CGRect(dictionaryRepresentation: $0 as CFDictionary)
         }
@@ -205,12 +208,31 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         return (image, logicalWidth)
     }
 
+    private func directImage(_ buffer: CVPixelBuffer) -> CGImage? {
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+        guard width > 0, height > 0, bytesPerRow >= width * 4,
+              let baseAddress = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+
+        let pixelData = Data(bytes: baseAddress, count: bytesPerRow * height)
+        guard let provider = CGDataProvider(data: pixelData as CFData) else { return nil }
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                       bytesPerRow: bytesPerRow, space: srgbColorSpace, bitmapInfo: bitmapInfo,
+                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+    }
+
     private func encode(_ image: CGImage, spec: CaptureSpec, logicalWidth: CGFloat, format: UTType) -> Data? {
         let payload = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(payload as CFMutableData, format.identifier as CFString, 1, nil) else {
             return nil
         }
-        let options = format == .jpeg ? [kCGImageDestinationLossyCompressionQuality as String: 0.90] as CFDictionary : nil
+        let options = format == .jpeg ? [kCGImageDestinationLossyCompressionQuality as String: 0.78] as CFDictionary : nil
         CGImageDestinationAddImage(destination, image, options)
         guard CGImageDestinationFinalize(destination) else { return nil }
 

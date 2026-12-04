@@ -69,6 +69,9 @@ func TestDecodeFrame(t *testing.T) {
 			if b.width != 1 || b.height != 2 || b.scaleMilli != 2000 || !bytes.Equal(b.pixels, tc.want) {
 				t.Fatalf("decoded %+v, want 1x2 at scale 2000 with pixels %v", b, tc.want)
 			}
+			if want := tc.format != protocol.FrameFormatJPEG; b.highQuality != want {
+				t.Errorf("highQuality = %v, want %v", b.highQuality, want)
+			}
 		})
 	}
 	badChecksum := bytes.Clone(compressed.Bytes())
@@ -91,6 +94,7 @@ func TestDecodeFrame(t *testing.T) {
 		{"bad PNG", 1, 2, 1000, protocol.FrameFormatPNG, []byte{0}},
 		{"bad JPEG", 1, 2, 1000, protocol.FrameFormatJPEG, []byte{0}},
 		{"mismatched dimensions", 2, 1, 1000, protocol.FrameFormatPNG, pngData.Bytes()},
+		{"mismatched JPEG dimensions", 2, 1, 1000, protocol.FrameFormatJPEG, jpegData.Bytes()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := decodeFrame(protocol.FramePacket{Width: tc.width, Height: tc.height, ScaleMilli: tc.scale, Format: tc.fmt, Payload: tc.payload})
@@ -140,6 +144,39 @@ func TestDecodeFrameJPEGColorChannels(t *testing.T) {
 				break
 			}
 		}
+	}
+}
+
+func TestDecodedYCbCrMatchesStandardColorConversion(t *testing.T) {
+	for _, ratio := range []image.YCbCrSubsampleRatio{
+		image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio444,
+		image.YCbCrSubsampleRatio440,
+	} {
+		t.Run(ratio.String(), func(t *testing.T) {
+			img := image.NewYCbCr(image.Rect(0, 0, 27, 19), ratio)
+			for i := range img.Y {
+				img.Y[i] = byte(i * 29)
+			}
+			for i := range img.Cb {
+				img.Cb[i], img.Cr[i] = byte(i*47), byte(i*71+128)
+			}
+			for _, rect := range []image.Rectangle{
+				img.Bounds(), image.Rect(1, 3, 25, 16), image.Rect(25, 17, 26, 18),
+			} {
+				cropped := img.SubImage(rect).(*image.YCbCr)
+				pixels := decodedBGRA(cropped, rect.Dx(), rect.Dy())
+				for y := range rect.Dy() {
+					for x := range rect.Dx() {
+						pixel := cropped.YCbCrAt(rect.Min.X+x, rect.Min.Y+y)
+						r, g, b := color.YCbCrToRGB(pixel.Y, pixel.Cb, pixel.Cr)
+						want := [4]byte{b, g, r, 255}
+						if got := [4]byte(pixels[(y*rect.Dx()+x)*4:]); got != want {
+							t.Fatalf("crop %v pixel (%d,%d) = %v, want %v", rect, x, y, got, want)
+						}
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -211,6 +248,31 @@ func BenchmarkDecodeFrameImages(b *testing.B) {
 			}
 		})
 	}
+}
+
+func BenchmarkDecodeFrameHiDPI(b *testing.B) {
+	const width, height = 2048, 1600
+	img := image.NewNRGBA(image.Rect(0, 0, width, height))
+	draw.Draw(img, img.Bounds(), image.NewUniform(color.NRGBA{R: 180, G: 90, B: 50, A: 255}), image.Point{}, draw.Src)
+	var payload bytes.Buffer
+	if err := jpeg.Encode(&payload, img, &jpeg.Options{Quality: 86}); err != nil {
+		b.Fatal(err)
+	}
+	frame := protocol.FramePacket{Width: width, Height: height, ScaleMilli: 2000, Format: protocol.FrameFormatJPEG, Payload: payload.Bytes()}
+	b.Run("JPEG", func(b *testing.B) {
+		for b.Loop() {
+			if _, err := decodeFrame(frame); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("JPEGHeader", func(b *testing.B) {
+		for b.Loop() {
+			if _, err := jpeg.DecodeConfig(bytes.NewReader(frame.Payload)); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 func TestDecodeFrameBudget(t *testing.T) {
