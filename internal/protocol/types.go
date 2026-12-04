@@ -68,10 +68,18 @@ type GuestWindow struct {
 }
 
 type Preferences struct {
-	WindowStyle string `json:"windowStyle"` // "native" | "borderless"
-	InputMode   string `json:"inputMode"`   // "host_ime" | "passthrough"
-	CtrlToCmd   bool   `json:"ctrlToCmd"`
-	WinToCmd    bool   `json:"winToCmd"`
+	WindowStyle             string `json:"windowStyle"` // "native" | "borderless"
+	InputMode               string `json:"inputMode"`   // "host_ime" | "passthrough"
+	CtrlToCmd               bool   `json:"ctrlToCmd"`
+	WinToCmd                bool   `json:"winToCmd"`
+	AutoHideVMWindow        bool   `json:"autoHideVMWindow"`
+	DesktopShortcutsEnabled bool   `json:"desktopShortcutsEnabled"`
+}
+
+type ShortcutLaunch struct {
+	BundleID string   `json:"bundleId"`
+	Path     string   `json:"path"`
+	Args     []string `json:"args"`
 }
 
 type MouseEvent struct {

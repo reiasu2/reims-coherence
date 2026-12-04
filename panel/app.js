@@ -14,6 +14,8 @@
     inputMode: 'host_ime',
     ctrlToCmd: true,
     winToCmd: false,
+    autoHideVMWindow: false,
+    desktopShortcutsEnabled: false,
   };
 
   const BASE64_RE = /^[A-Za-z0-9+/=\s]+$/;
@@ -91,6 +93,10 @@
       deleteCustomApp: '删除自定义应用',
       launchAndPopOut: '启动并弹出窗口',
       launchingApp: '启动中…',
+      createDesktopShortcut: '桌面快捷方式',
+      creatingDesktopShortcut: '创建中…',
+      desktopShortcutCreated: '已为「{name}」创建桌面快捷方式：{path}',
+      desktopShortcutCreatedNoPath: '已为「{name}」创建桌面快捷方式。',
       appLaunched: '应用「{name}」已启动，但暂未检测到可弹出窗口（可切到「运行中窗口」手动弹出）。',
       appLaunchedNoWindow: '应用「{name}」已启动，但暂未检测到可弹出窗口（可切到「运行中窗口」手动弹出）。',
       appLaunchedNoWindowReason: '应用「{name}」已启动，但暂未检测到可弹出窗口（{reason}；可切到「运行中窗口」手动弹出）。',
@@ -137,6 +143,10 @@
       settingCtrlToCmdDesc: '开启后可用 Ctrl+C / Ctrl+V / Ctrl+Z 等 Windows 习惯操作 macOS 应用。',
       settingWinToCmd: 'Win 键映射为 Command',
       settingWinToCmdDesc: '仅在融合窗口处于前台时拦截 Win 键并作为 macOS Command（⌘）发送，切回 Windows 桌面立即恢复正常。',
+      settingAutoHideVMWindow: '弹出窗口时自动最小化虚拟机主窗口',
+      settingAutoHideVMWindowDesc: '当有 macOS 应用窗口弹出到 Windows 桌面时自动最小化 QEMU 虚拟机大窗，全部收起后自动还原。',
+      settingDesktopShortcuts: '启用 Windows 桌面快捷方式',
+      settingDesktopShortcutsDesc: '开启后可在「应用库」为任意 macOS 应用一键创建带真实图标的 Windows 桌面快捷方式，双击即可直接启动并弹出窗口。',
       settingsSaving: '正在保存…',
       settingsSaved: '已保存',
       settingsStageManagerTitle: '多窗口与 macOS 台前调度说明',
@@ -214,6 +224,10 @@
       deleteCustomApp: 'Delete custom app',
       launchAndPopOut: 'Launch & Pop Out',
       launchingApp: 'Launching…',
+      createDesktopShortcut: 'Shortcut',
+      creatingDesktopShortcut: 'Creating…',
+      desktopShortcutCreated: 'Created desktop shortcut for "{name}": {path}',
+      desktopShortcutCreatedNoPath: 'Created desktop shortcut for "{name}".',
       appLaunched: 'Launched "{name}", but no pop-out window was detected (switch to "Windows" to pop it out manually).',
       appLaunchedNoWindow: 'Launched "{name}", but no pop-out window was detected (switch to "Windows" to pop it out manually).',
       appLaunchedNoWindowReason: 'Launched "{name}", but no pop-out window was detected ({reason}; switch to "Windows" to pop it out manually).',
@@ -260,6 +274,10 @@
       settingCtrlToCmdDesc: 'Use familiar Windows shortcuts such as Ctrl+C, Ctrl+V, and Ctrl+Z in macOS apps.',
       settingWinToCmd: 'Map Win key to Command',
       settingWinToCmdDesc: 'Intercept the Win key as macOS Command (⌘) only while a Coherence window is focused; Windows desktop shortcuts work normally elsewhere.',
+      settingAutoHideVMWindow: 'Auto-minimize VM window',
+      settingAutoHideVMWindowDesc: 'Automatically minimize the QEMU VM window while macOS app windows are popped out, and restore it when all are closed.',
+      settingDesktopShortcuts: 'Enable Windows desktop shortcuts',
+      settingDesktopShortcutsDesc: 'Show a one-click button on Apps cards to create Windows Desktop shortcuts (.lnk) with native macOS app icons.',
       settingsSaving: 'Saving…',
       settingsSaved: 'Saved',
       settingsStageManagerTitle: 'Multi-window & macOS Stage Manager',
@@ -296,6 +314,8 @@
       inputMode: prefs.inputMode === 'passthrough' ? 'passthrough' : 'host_ime',
       ctrlToCmd: prefs.ctrlToCmd !== undefined ? Boolean(prefs.ctrlToCmd) : DEFAULT_PREFERENCES.ctrlToCmd,
       winToCmd: prefs.winToCmd !== undefined ? Boolean(prefs.winToCmd) : DEFAULT_PREFERENCES.winToCmd,
+      autoHideVMWindow: prefs.autoHideVMWindow !== undefined ? Boolean(prefs.autoHideVMWindow) : DEFAULT_PREFERENCES.autoHideVMWindow,
+      desktopShortcutsEnabled: prefs.desktopShortcutsEnabled !== undefined ? Boolean(prefs.desktopShortcutsEnabled) : DEFAULT_PREFERENCES.desktopShortcutsEnabled,
     };
   }
 
@@ -745,6 +765,7 @@
       requestingPermissions: false,
       stageManagerDismissed: false,
       launchingKey: '',
+      shortcutBusyKey: '',
       busyWindowIds: new Set(),
       savingSettings: false,
       settingsSaved: false,
@@ -1393,6 +1414,46 @@
       }
     }
 
+    async function createDesktopShortcut(app) {
+      if (!app || typeof app !== 'object') return null;
+      const key = app.id || app.bundleId || app.path || app.name || 'app';
+      if (state.shortcutBusyKey === key) return null;
+      state.shortcutBusyKey = key;
+      state.error = '';
+      notify();
+      const payload = {
+        name: app.name || '',
+        bundleId: app.bundleId || '',
+        path: app.path || '',
+        args: Array.isArray(app.args) ? app.args : [],
+      };
+
+      try {
+        const res = await invokeCommand('apps-shortcut', payload);
+        if (destroyed) return null;
+        if (!state.error) {
+          lastFailedAction = null;
+        }
+        const appName = app.name || app.bundleId || app.path || '';
+        const shortcutPath = res && typeof res.path === 'string' ? res.path.trim() : '';
+        if (shortcutPath) {
+          setFeedback(t('desktopShortcutCreated', { name: appName, path: shortcutPath }));
+        } else {
+          setFeedback(t('desktopShortcutCreatedNoPath', { name: appName }));
+        }
+        return res;
+      } catch (err) {
+        if (destroyed) return null;
+        setError(err, () => createDesktopShortcut(app));
+        return null;
+      } finally {
+        if (!destroyed) {
+          state.shortcutBusyKey = '';
+          notify();
+        }
+      }
+    }
+
     async function openWindow(winItem) {
       if (!winItem || typeof winItem.id !== 'number') return null;
       const windowId = winItem.id;
@@ -1726,6 +1787,20 @@
         void launchApp(item);
       });
       footer.appendChild(launchBtn);
+
+      if (state.preferences.desktopShortcutsEnabled) {
+        const isCreatingShortcut = state.shortcutBusyKey === launchKey;
+        const shortcutBtn = doc.createElement('button');
+        shortcutBtn.type = 'button';
+        shortcutBtn.className = 'coh-btn coh-btn-sm coh-app-shortcut-btn';
+        shortcutBtn.dataset.action = 'create-shortcut';
+        shortcutBtn.disabled = isCreatingShortcut;
+        shortcutBtn.textContent = isCreatingShortcut ? t('creatingDesktopShortcut') : t('createDesktopShortcut');
+        shortcutBtn.addEventListener('click', () => {
+          void createDesktopShortcut(item);
+        });
+        footer.appendChild(shortcutBtn);
+      }
 
       card.appendChild(footer);
       return card;
@@ -2132,6 +2207,18 @@
         winToggle.checked = Boolean(state.preferences.winToCmd);
         winToggle.disabled = state.savingSettings;
       }
+
+      const autoHideToggle = el('pref-auto-hide-vm');
+      if (autoHideToggle) {
+        autoHideToggle.checked = Boolean(state.preferences.autoHideVMWindow);
+        autoHideToggle.disabled = state.savingSettings;
+      }
+
+      const shortcutsToggle = el('pref-desktop-shortcuts');
+      if (shortcutsToggle) {
+        shortcutsToggle.checked = Boolean(state.preferences.desktopShortcutsEnabled);
+        shortcutsToggle.disabled = state.savingSettings;
+      }
     }
 
     function bindDOM() {
@@ -2222,6 +2309,18 @@
         const checked = Boolean(e && e.target ? e.target.checked : (winToggle && winToggle.checked));
         void updateSettings({ winToCmd: checked });
       });
+
+      on('pref-auto-hide-vm', 'change', (e) => {
+        const autoHideToggle = el('pref-auto-hide-vm');
+        const checked = Boolean(e && e.target ? e.target.checked : (autoHideToggle && autoHideToggle.checked));
+        void updateSettings({ autoHideVMWindow: checked });
+      });
+
+      on('pref-desktop-shortcuts', 'change', (e) => {
+        const shortcutsToggle = el('pref-desktop-shortcuts');
+        const checked = Boolean(e && e.target ? e.target.checked : (shortcutsToggle && shortcutsToggle.checked));
+        void updateSettings({ desktopShortcutsEnabled: checked });
+      });
     }
 
     bindDOM();
@@ -2255,6 +2354,7 @@
       deleteCustomApp,
       togglePinApp,
       launchApp,
+      createDesktopShortcut,
       openWindow,
       closeWindow,
       updateSettings,

@@ -53,6 +53,7 @@ type Controller struct {
 	focusAttempt  uint64
 	dismissed     map[uint32]int32
 	preferences   protocol.Preferences
+	vmHider       interface{ SetHidden(bool) }
 	changed       chan struct{}
 }
 
@@ -92,6 +93,7 @@ func startContext(ctx context.Context, data *store.Store, port int, newManager f
 		return nil, err
 	}
 	c := &Controller{
+		vmHider: &winhost.VMWindowHider{},
 		hostRPC: opts.Host,
 		store:   data, open: make(map[uint32]openWindow), dismissed: make(map[uint32]int32),
 		stageParked: make(map[uint32]struct{}),
@@ -123,6 +125,7 @@ func (c *Controller) Close() error {
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
 		c.closed = true
+		c.syncVMWindow()
 		c.signalWindows()
 		c.mu.Unlock()
 		gatewayErr := c.gateway.Close()
@@ -138,6 +141,18 @@ func (c *Controller) Close() error {
 
 func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 	return bridge.Callbacks{
+		OnShortcutLaunch: func(ctx context.Context, args protocol.ShortcutLaunch) error {
+			result, err := c.launch(ctx, launchArgs{
+				BundleID: args.BundleID, Path: args.Path, Args: args.Args, AutoPopOut: true,
+			})
+			if err != nil {
+				return err
+			}
+			if message, ok := result["popOutError"].(string); ok {
+				return errors.New(message)
+			}
+			return nil
+		},
 		OnConnect: func(s *bridge.Session) {
 			c.mu.Lock()
 			defer c.mu.Unlock()
@@ -155,6 +170,7 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 			c.host.SetCursor("arrow")
 			ids := c.openIDs()
 			clear(c.open)
+			c.syncVMWindow()
 			clear(c.stageParked)
 			clear(c.pendingOpen)
 			clear(c.pendingFrames)
@@ -224,6 +240,11 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 			}
 		},
 	}
+}
+
+// syncVMWindow runs under c.mu.
+func (c *Controller) syncVMWindow() {
+	c.vmHider.SetHidden(!c.closed && c.preferences.AutoHideVMWindow && len(c.open) > 0)
 }
 
 func (c *Controller) signalWindows() {
@@ -418,6 +439,7 @@ func (c *Controller) restoreNativeWindow(s *bridge.Session, id uint32, pid int32
 	delete(c.stageParked, id)
 	c.discardFrame(id)
 	delete(c.focusBlocked, id)
+	c.syncVMWindow()
 	c.mu.Unlock()
 	c.frameMu.Unlock()
 	return c.subscribeWindow(context.Background(), s, id, pid, entry.root)
@@ -638,6 +660,7 @@ func (c *Controller) subscribeWindow(ctx context.Context, s *bridge.Session, id 
 				spec = entry.spec
 			}
 			c.open[id] = openWindow{spec: spec, ownerID: owner.ID, root: root || entry.root}
+			c.syncVMWindow()
 			if buffered {
 				c.queueFrame(frame)
 			}
@@ -673,6 +696,7 @@ func (c *Controller) removeWindow(ctx context.Context, s *bridge.Session, id uin
 	c.discardFrame(id)
 	delete(c.loggedFrames, id)
 	delete(c.focusBlocked, id)
+	c.syncVMWindow()
 	c.mu.Unlock()
 	c.frameMu.Unlock()
 	return s.UnsubscribeWindow(ctx, id)

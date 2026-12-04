@@ -1000,6 +1000,11 @@ html, body {
 
 .coh-app-launch-btn {
   flex: 1;
+  min-width: 0;
+}
+
+.coh-app-shortcut-btn {
+  flex-shrink: 0;
 }
 
 /* Rows & Windows */

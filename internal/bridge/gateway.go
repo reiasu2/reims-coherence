@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -30,10 +31,11 @@ const wsaAddressInUse = syscall.Errno(10048)
 var ErrDisconnected = errors.New("macOS agent disconnected")
 
 type Callbacks struct {
-	OnConnect    func(*Session)
-	OnDisconnect func(*Session)
-	OnMessage    func(*Session, protocol.Message)
-	OnFrame      func(*Session, protocol.FramePacket)
+	OnConnect        func(*Session)
+	OnDisconnect     func(*Session)
+	OnMessage        func(*Session, protocol.Message)
+	OnFrame          func(*Session, protocol.FramePacket)
+	OnShortcutLaunch func(context.Context, protocol.ShortcutLaunch) error
 }
 
 type Options struct {
@@ -128,6 +130,39 @@ func StartWithOptions(ctx context.Context, opts Options, cb Callbacks) (*Gateway
 		}
 		g.serveSession(w, r)
 	})
+	if cb.OnShortcutLaunch != nil {
+		mux.HandleFunc("POST /shortcut/launch", func(w http.ResponseWriter, r *http.Request) {
+			conn := r.Context().Value(connectionKey{}).(net.Conn)
+			if !conn.RemoteAddr().(*net.TCPAddr).IP.IsLoopback() ||
+				!conn.LocalAddr().(*net.TCPAddr).IP.IsLoopback() {
+				http.NotFound(w, r)
+				return
+			}
+			scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+			if !strings.EqualFold(scheme, "Bearer") || !authenticated(token) {
+				http.Error(w, "invalid gateway token", http.StatusUnauthorized)
+				return
+			}
+			var args protocol.ShortcutLaunch
+			if err := json.NewDecoder(r.Body).Decode(&args); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if strings.TrimSpace(args.BundleID) == "" && strings.TrimSpace(args.Path) == "" {
+				http.Error(w, "bundleId or path is required", http.StatusBadRequest)
+				return
+			}
+			if err := cb.OnShortcutLaunch(r.Context(), args); err != nil {
+				status := http.StatusInternalServerError
+				if errors.Is(err, ErrDisconnected) {
+					status = http.StatusServiceUnavailable
+				}
+				http.Error(w, err.Error(), status)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		})
+	}
 	g.server = &http.Server{
 		Addr: listener.Addr().String(), Handler: mux, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second,
 		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {

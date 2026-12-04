@@ -58,11 +58,34 @@ func Open(dataDir string) (*Store, error) {
 	} else if err != nil {
 		return nil, err
 	}
-	token, err := hex.DecodeString(config.Token)
-	if config.Port < minPort || config.Port > maxPort || err != nil || len(token) != 32 {
-		return nil, fmt.Errorf("invalid configuration in %s", path)
+	if err := validateConfig(path, config); err != nil {
+		return nil, err
 	}
 	return &Store{dir: dataDir, config: config}, nil
+}
+
+func ReadConfig(dataDir string) (Config, error) {
+	if dataDir == "" {
+		return Config{}, errors.New("missing data directory")
+	}
+	path := filepath.Join(dataDir, "config.json")
+	config, err := readJSON[Config](path)
+	if err != nil {
+		return Config{}, err
+	}
+	return config, validateConfig(path, config)
+}
+
+func validateConfig(path string, config Config) error {
+	token, err := hex.DecodeString(config.Token)
+	if config.Port < minPort || config.Port > maxPort || err != nil || len(token) != 32 {
+		return fmt.Errorf("invalid configuration in %s", path)
+	}
+	return nil
+}
+
+func (s *Store) Dir() string {
+	return s.dir
 }
 
 func (s *Store) Config() Config {

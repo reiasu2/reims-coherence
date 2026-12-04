@@ -300,6 +300,8 @@ function createMockDocument() {
   }
   make('toggle-ctrl-to-cmd', 'input');
   make('pref-win-to-cmd', 'input');
+  make('pref-auto-hide-vm', 'input');
+  make('pref-desktop-shortcuts', 'input');
   make('settings-stage-manager-title', 'span', 'settingsStageManagerTitle');
   make('settings-stage-manager-desc', 'div', 'settingsStageManagerDesc');
 
@@ -1918,6 +1920,244 @@ test('Stage Manager banner displays when enabled, dismisses, resets after turnin
   connected = false;
   await ctrl.refreshAll({ silent: true, refreshGuest: false });
   assert.equal(banner.classList.contains('is-hidden'), true);
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('autoHideVMWindow and desktopShortcutsEnabled default to false, toggle via switches, roll back on error, and retry', async () => {
+  assert.equal(panel.DEFAULT_PREFERENCES.autoHideVMWindow, false);
+  assert.equal(panel.DEFAULT_PREFERENCES.desktopShortcutsEnabled, false);
+
+  const legacy = panel.normalizePreferences({
+    windowStyle: 'native',
+    inputMode: 'host_ime',
+    ctrlToCmd: true,
+  });
+  assert.equal(legacy.autoHideVMWindow, false);
+  assert.equal(legacy.desktopShortcutsEnabled, false);
+
+  const normalized = panel.normalizePreferences({
+    autoHideVMWindow: true,
+    desktopShortcutsEnabled: true,
+  });
+  assert.equal(normalized.autoHideVMWindow, true);
+  assert.equal(normalized.desktopShortcutsEnabled, true);
+
+  const doc = createMockDocument();
+  let failNextUpdate = false;
+  let prefs = { windowStyle: 'native', inputMode: 'host_ime', ctrlToCmd: true };
+  const updateCalls = [];
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command, args }) => {
+      if (command === 'status') return sampleConnectedStatus({ preferences: prefs });
+      if (command === 'apps-list') return { connected: true, apps: [], pinnedBundleIds: [], customApps: [] };
+      if (command === 'windows-list') return { connected: true, activePid: 0, windows: [], openWindowIds: [] };
+      if (command === 'settings-update') {
+        updateCalls.push(args);
+        if (failNextUpdate) {
+          failNextUpdate = false;
+          throw new Error('failed to save advanced prefs');
+        }
+        prefs = { ...prefs, ...args };
+        return { preferences: prefs };
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+  ctrl.setActiveTab('settings');
+
+  const autoHideToggle = doc.getElementById('pref-auto-hide-vm');
+  const shortcutsToggle = doc.getElementById('pref-desktop-shortcuts');
+  assert.equal(ctrl.getState().preferences.autoHideVMWindow, false);
+  assert.equal(ctrl.getState().preferences.desktopShortcutsEnabled, false);
+  assert.equal(autoHideToggle.checked, false);
+  assert.equal(shortcutsToggle.checked, false);
+
+  // Toggle autoHideVMWindow on -> succeeds
+  autoHideToggle.checked = true;
+  autoHideToggle.dispatchEvent('change', { target: autoHideToggle });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(updateCalls[0], { autoHideVMWindow: true });
+  assert.equal(ctrl.getState().preferences.autoHideVMWindow, true);
+  assert.equal(autoHideToggle.checked, true);
+
+  // Toggle desktopShortcutsEnabled on -> succeeds
+  shortcutsToggle.checked = true;
+  shortcutsToggle.dispatchEvent('change', { target: shortcutsToggle });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(updateCalls[1], { desktopShortcutsEnabled: true });
+  assert.equal(ctrl.getState().preferences.desktopShortcutsEnabled, true);
+  assert.equal(shortcutsToggle.checked, true);
+
+  // Toggle autoHideVMWindow off when backend errors -> rolls back to true
+  failNextUpdate = true;
+  autoHideToggle.checked = false;
+  autoHideToggle.dispatchEvent('change', { target: autoHideToggle });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(updateCalls[2], { autoHideVMWindow: false });
+  assert.equal(ctrl.getState().preferences.autoHideVMWindow, true);
+  assert.equal(autoHideToggle.checked, true);
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), false);
+  assert.equal(doc.getElementById('error-banner-text').textContent, 'failed to save advanced prefs');
+
+  // Retry succeeds and persists autoHideVMWindow: false
+  await ctrl.retryLastAction();
+  assert.deepEqual(updateCalls[3], { autoHideVMWindow: false });
+  assert.equal(ctrl.getState().preferences.autoHideVMWindow, false);
+  assert.equal(autoHideToggle.checked, false);
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), true);
+
+  // Toggle desktopShortcutsEnabled off when backend errors -> rolls back to true
+  failNextUpdate = true;
+  shortcutsToggle.checked = false;
+  shortcutsToggle.dispatchEvent('change', { target: shortcutsToggle });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(updateCalls[4], { desktopShortcutsEnabled: false });
+  assert.equal(ctrl.getState().preferences.desktopShortcutsEnabled, true);
+  assert.equal(shortcutsToggle.checked, true);
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), false);
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('app cards hide desktop shortcut button by default and invoke apps-shortcut when enabled', async () => {
+  const doc = createMockDocument();
+  let prefs = {
+    windowStyle: 'native',
+    inputMode: 'host_ime',
+    ctrlToCmd: true,
+    winToCmd: false,
+    autoHideVMWindow: false,
+    desktopShortcutsEnabled: false,
+  };
+  const shortcutCalls = [];
+  let failShortcut = false;
+
+  const customApps = [
+    {
+      id: 'custom-1',
+      name: 'WeChat',
+      bundleId: 'com.tencent.xinWeChat',
+      path: '/Applications/WeChat.app',
+      args: ['--profile', 'work'],
+    },
+  ];
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN', dir: 'ltr' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command, args }) => {
+      if (command === 'status') return sampleConnectedStatus({ preferences: prefs, customApps });
+      if (command === 'apps-list') {
+        return { connected: true, apps: sampleApps(), pinnedBundleIds: ['com.apple.Safari'], customApps };
+      }
+      if (command === 'windows-list') {
+        return { connected: true, activePid: 2001, windows: sampleWindows(), openWindowIds: [101] };
+      }
+      if (command === 'settings-update') {
+        prefs = { ...prefs, ...args };
+        return { preferences: prefs };
+      }
+      if (command === 'apps-shortcut') {
+        shortcutCalls.push(args);
+        if (failShortcut) {
+          failShortcut = false;
+          throw new Error('desktop path not writable');
+        }
+        return { created: true, path: 'C:\\Users\\Rei\\Desktop\\WeChat (macOS).lnk' };
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+
+  const findShortcutButtons = () => [
+    ...doc.getElementById('apps-pinned-list').querySelectorAll('[data-action]'),
+    ...doc.getElementById('apps-all-list').querySelectorAll('[data-action]'),
+  ].filter((btn) => btn.dataset.action === 'create-shortcut');
+
+  // Default desktopShortcutsEnabled: false -> no shortcut buttons rendered
+  assert.equal(findShortcutButtons().length, 0);
+
+  // Enable desktopShortcutsEnabled -> shortcut button appears on every app card
+  await ctrl.updateSettings({ desktopShortcutsEnabled: true });
+  let shortcutBtns = findShortcutButtons();
+  assert.equal(shortcutBtns.length, 4);
+  assert.equal(shortcutBtns[0].textContent, '桌面快捷方式');
+  assert.equal(shortcutBtns[0].disabled, false);
+
+  // Click first card (custom WeChat) shortcut button -> calls apps-shortcut with full payload
+  shortcutBtns[0].dispatchEvent('click');
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(shortcutCalls.length, 1);
+  assert.deepEqual(shortcutCalls[0], {
+    name: 'WeChat',
+    bundleId: 'com.tencent.xinWeChat',
+    path: '/Applications/WeChat.app',
+    args: ['--profile', 'work'],
+  });
+  assert.equal(doc.getElementById('feedback-banner').classList.contains('is-hidden'), false);
+  assert.match(
+    doc.getElementById('feedback-banner-text').textContent,
+    /WeChat.*C:\\Users\\Rei\\Desktop\\WeChat \(macOS\)\.lnk/,
+  );
+
+  // Switch locale to en-US -> button label and success feedback update to English
+  host.dispatchFromHost({
+    type: 'reims:event',
+    event: 'locale.changed',
+    data: { locale: 'en-US', dir: 'ltr' },
+  });
+  shortcutBtns = findShortcutButtons();
+  assert.equal(shortcutBtns[0].textContent, 'Shortcut');
+
+  shortcutBtns[1].dispatchEvent('click');
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(shortcutCalls.length, 2);
+  assert.deepEqual(shortcutCalls[1], {
+    name: 'Safari',
+    bundleId: 'com.apple.Safari',
+    path: '/Applications/Safari.app',
+    args: [],
+  });
+  assert.match(
+    doc.getElementById('feedback-banner-text').textContent,
+    /Created desktop shortcut for "Safari": C:\\Users\\Rei\\Desktop\\WeChat \(macOS\)\.lnk/,
+  );
+
+  // Failure shows error banner and allows retry
+  failShortcut = true;
+  shortcutBtns = findShortcutButtons();
+  shortcutBtns[0].dispatchEvent('click');
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), false);
+  assert.equal(doc.getElementById('error-banner-text').textContent, 'desktop path not writable');
+
+  await ctrl.retryLastAction();
+  assert.equal(shortcutCalls.length, 4);
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), true);
+
+  // Disable desktopShortcutsEnabled -> shortcut buttons disappear again
+  await ctrl.updateSettings({ desktopShortcutsEnabled: false });
+  assert.equal(findShortcutButtons().length, 0);
 
   ctrl.destroy();
   host.bridge.destroy();

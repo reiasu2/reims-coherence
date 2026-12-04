@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/reiasu2/reims-coherence/internal/bridge"
 	"github.com/reiasu2/reims-coherence/internal/protocol"
 	"github.com/reiasu2/reims-coherence/internal/store"
+	"github.com/reiasu2/reims-coherence/internal/winhost"
 )
 
 type fields = map[string]any
@@ -51,6 +53,8 @@ func (c *Controller) Invoke(ctx context.Context, command string, raw json.RawMes
 		return c.list(ctx, command, args.Refresh)
 	case "apps-pin", "apps-custom-save", "apps-custom-delete":
 		return c.updateApps(command, raw)
+	case "apps-shortcut":
+		return c.createShortcut(raw)
 	case "apps-launch":
 		args, err := decodeArgs[launchArgs](raw)
 		if err != nil {
@@ -102,6 +106,48 @@ func (c *Controller) Invoke(ctx context.Context, command string, raw json.RawMes
 	default:
 		return nil, fmt.Errorf("unknown Coherence command %q", command)
 	}
+}
+
+func (c *Controller) createShortcut(raw json.RawMessage) (fields, error) {
+	args, err := decodeArgs[struct {
+		Name string `json:"name"`
+		protocol.ShortcutLaunch
+	}](raw)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(args.Name) == "" ||
+		(strings.TrimSpace(args.BundleID) == "" && strings.TrimSpace(args.Path) == "") {
+		return nil, errors.New("name and either bundleId or path are required")
+	}
+	c.mu.Lock()
+	if !c.preferences.DesktopShortcutsEnabled {
+		c.mu.Unlock()
+		return nil, errors.New("desktop shortcuts are disabled")
+	}
+	var icon string
+	for _, app := range c.apps {
+		if app.IconPNGBase64 == "" {
+			continue
+		}
+		if args.Path != "" && app.Path == args.Path {
+			icon = app.IconPNGBase64
+			break
+		}
+		if icon == "" && args.BundleID != "" && strings.EqualFold(app.BundleID, args.BundleID) {
+			icon = app.IconPNGBase64
+		}
+	}
+	c.mu.Unlock()
+	exePath, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	path, err := winhost.CreateDesktopShortcut("", exePath, c.store.Dir(), args.Name, icon, args.ShortcutLaunch)
+	if err != nil {
+		return nil, err
+	}
+	return fields{"created": true, "path": path}, nil
 }
 
 func (c *Controller) status(ctx context.Context) (fields, error) {
@@ -323,10 +369,12 @@ func (c *Controller) closeWindowInGuest(ctx context.Context, s *bridge.Session, 
 
 func (c *Controller) updateSettings(raw json.RawMessage) (fields, error) {
 	args, err := decodeArgs[struct {
-		WindowStyle *string
-		InputMode   *string
-		CtrlToCmd   *bool
-		WinToCmd    *bool `json:"winToCmd"`
+		WindowStyle             *string
+		InputMode               *string
+		CtrlToCmd               *bool
+		WinToCmd                *bool `json:"winToCmd"`
+		AutoHideVMWindow        *bool `json:"autoHideVMWindow"`
+		DesktopShortcutsEnabled *bool `json:"desktopShortcutsEnabled"`
 	}](raw)
 	if err != nil {
 		return nil, err
@@ -352,6 +400,12 @@ func (c *Controller) updateSettings(raw json.RawMessage) (fields, error) {
 		if args.WinToCmd != nil {
 			s.Preferences.WinToCmd = *args.WinToCmd
 		}
+		if args.AutoHideVMWindow != nil {
+			s.Preferences.AutoHideVMWindow = *args.AutoHideVMWindow
+		}
+		if args.DesktopShortcutsEnabled != nil {
+			s.Preferences.DesktopShortcutsEnabled = *args.DesktopShortcutsEnabled
+		}
 		return nil
 	})
 	if err != nil {
@@ -359,6 +413,7 @@ func (c *Controller) updateSettings(raw json.RawMessage) (fields, error) {
 	}
 	c.mu.Lock()
 	c.preferences = state.Preferences
+	c.syncVMWindow()
 	closed := c.closed
 	c.mu.Unlock()
 	if !closed {
