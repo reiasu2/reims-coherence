@@ -230,14 +230,17 @@ final class AgentConnection {
                 try await input.close(window)
                 return CommandAckMessage(requestId: requestID, windowId: window.id)
             case "input_mouse":
+                if command.kind == "down" {
+                    try await input.focus(window, confirmKeyboardFocus: false)
+                }
                 try input.mouse(command, window: window)
             case "input_key":
                 try await input.focus(window)
-                try input.key(command, window: window)
+                try input.key(command)
             case "input_text":
                 let value = try command.require(command.text, "text")
                 try await input.focus(window)
-                try input.text(value, window: window)
+                try input.text(value)
             default: break
             }
         case "request_permissions":

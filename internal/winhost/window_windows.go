@@ -479,14 +479,18 @@ func (w *nativeWindow) sizeChanged() error {
 	if client == w.client {
 		return nil
 	}
+	previous := w.client
 	w.client = client
 	if ok, _, err := invalidateRect.Call(w.hwnd, 0, 0); ok == 0 {
 		return fmt.Errorf("invalidate resized window %d: %w", w.spec.WindowID, err)
 	}
 	if cb := w.manager.cb.OnResize; cb != nil && !w.updating && client.width() > 0 && client.height() > 0 {
-		id, pid := w.spec.WindowID, w.spec.PID
 		width := (client.width()*96 + w.dpi/2) / w.dpi
 		height := (client.height()*96 + w.dpi/2) / w.dpi
+		if width == (previous.width()*96+w.dpi/2)/w.dpi && height == (previous.height()*96+w.dpi/2)/w.dpi {
+			return nil
+		}
+		id, pid := w.spec.WindowID, w.spec.PID
 		w.manager.enqueueCallback(callbackEntry{run: func() { cb(id, pid, width, height) }, windowID: id, kind: callbackResize})
 	}
 	return nil

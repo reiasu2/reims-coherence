@@ -5,29 +5,38 @@ import Dispatch
 
 @MainActor
 final class GuestInput {
+    private let source = CGEventSource(stateID: .hidSystemState)
     private var buttonsDown: [UInt32: Set<String>] = [:]
 
     func discardWindow(_ id: UInt32) {
         buttonsDown.removeValue(forKey: id)
     }
 
-    func focus(_ window: GuestWindow) async throws {
-        guard let app = NSRunningApplication(processIdentifier: window.pid),
-              app.isActive || app.activate(options: [.activateIgnoringOtherApps]) else {
+    func focus(_ window: GuestWindow, confirmKeyboardFocus: Bool = true) async throws {
+        guard let app = NSRunningApplication(processIdentifier: window.pid) else {
+            throw AgentFailure("focus_failed", "Could not activate the application for window \(window.id).")
+        }
+        let wasActive = app.isActive
+        guard wasActive || app.activate(options: [.activateIgnoringOtherApps]) else {
             throw AgentFailure("focus_failed", "Could not activate the application for window \(window.id).")
         }
         do {
             try await WindowAccessibility.control(window) { element in
                 let application = AXUIElementCreateApplication(window.pid)
                 AXUIElementSetMessagingTimeout(application, 0.1)
-                if isFocused(element, in: application) { return }
-                try check(AXUIElementPerformAction(element, kAXRaiseAction as CFString), operation: "raise", window: window)
+                if (confirmKeyboardFocus || wasActive) && isFocused(element, in: application) { return }
+                let raised = AXUIElementPerformAction(element, kAXRaiseAction as CFString)
+                guard confirmKeyboardFocus else { return }
+                try check(raised, operation: "raise", window: window)
                 guard isFocused(element, in: application) else {
                     throw AgentFailure("focus_failed", "Accessibility did not confirm keyboard focus.")
                 }
             }
         } catch {
             throw AgentFailure("focus_failed", "Could not focus window \(window.id): \(error.localizedDescription)")
+        }
+        guard app.isActive else {
+            throw AgentFailure("focus_failed", "The application for window \(window.id) is not active.")
         }
     }
 
@@ -36,11 +45,15 @@ final class GuestInput {
             throw AgentFailure("invalid_request", "Window dimensions must be positive.")
         }
         try await WindowAccessibility.control(window) { element in
+            let attribute = kAXSizeAttribute as CFString
+            var settable = DarwinBoolean(false)
+            try check(AXUIElementIsAttributeSettable(element, attribute, &settable), operation: "check resize capability for", window: window)
+            guard settable.boolValue else { return }
             var size = CGSize(width: width, height: height)
             guard let value = AXValueCreate(.cgSize, &size) else {
                 throw AgentFailure("resize_failed", "Could not encode the requested window size.")
             }
-            try check(AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value), operation: "resize", window: window)
+            try check(AXUIElementSetAttributeValue(element, attribute, value), operation: "resize", window: window)
         }
     }
 
@@ -66,13 +79,14 @@ final class GuestInput {
     }
 
     func mouse(_ command: Command, window: GuestWindow) throws {
+        guard let source else { throw AgentFailure("input_failed", "Could not create a HID event source.") }
         let kind = try command.require(command.kind, "kind")
         let location = CGPoint(x: window.x + (try command.require(command.x, "x")),
                                y: window.y + (try command.require(command.y, "y")))
         let button = command.button ?? "left"
         let event: CGEvent?
         if kind == "scroll" {
-            event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+            event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
                             wheel1: command.deltaY ?? 0, wheel2: command.deltaX ?? 0, wheel3: 0)
         } else {
             let held = buttonsDown[window.id, default: []]
@@ -92,13 +106,11 @@ final class GuestInput {
             case "up": type = events.up
             default: throw AgentFailure("invalid_request", "Unknown mouse event \(kind).")
             }
-            event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: location, mouseButton: mouseButton)
+            event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: location, mouseButton: mouseButton)
         }
         guard let event else { throw AgentFailure("input_failed", "Could not create a mouse event.") }
         event.location = location
         event.flags = eventFlags(command.modifiers ?? [])
-        event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window.id))
-        event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window.id))
         if kind == "down" || kind == "up" {
             event.setIntegerValueField(.mouseEventClickState, value: command.clickCount ?? 1)
             if kind == "down" {
@@ -107,10 +119,15 @@ final class GuestInput {
                 buttonsDown[window.id]?.remove(button)
             }
         }
-        event.postToPid(window.pid)
+        if kind == "down" || kind == "scroll" {
+            CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: location, mouseButton: .left)?
+                .post(tap: .cghidEventTap)
+        }
+        event.post(tap: .cghidEventTap)
     }
 
-    func key(_ command: Command, window: GuestWindow) throws {
+    func key(_ command: Command) throws {
+        guard let source else { throw AgentFailure("input_failed", "Could not create a HID event source.") }
         let kind = try command.require(command.kind, "kind")
         guard kind == "down" || kind == "up" else {
             throw AgentFailure("invalid_request", "Unknown key event \(kind).")
@@ -127,7 +144,7 @@ final class GuestInput {
         guard let key else {
             throw AgentFailure("unsupported_key", "Windows virtual key \(vk) has no macOS mapping.")
         }
-        guard let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(key), keyDown: kind == "down") else {
+        guard let event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(key), keyDown: kind == "down") else {
             throw AgentFailure("input_failed", "Could not create a keyboard event.")
         }
         event.flags = eventFlags(command.modifiers ?? [])
@@ -135,18 +152,19 @@ final class GuestInput {
         case 0x10...0x12, 0x14, 0x5B, 0x5C, 0xA0...0xA5: event.type = .flagsChanged
         default: break
         }
-        event.postToPid(window.pid)
+        event.post(tap: .cghidEventTap)
     }
 
-    func text(_ value: String, window: GuestWindow) throws {
+    func text(_ value: String) throws {
+        guard let source else { throw AgentFailure("input_failed", "Could not create a HID event source.") }
         let units = Array(value.utf16)
         var start = 0
         while start < units.count {
             let limit = min(start + 20, units.count)
             // Keep surrogate pairs intact across Quartz's 20 UTF-16 unit limit.
             let end = limit < units.count && (0xD800...0xDBFF).contains(units[limit - 1]) ? limit - 1 : limit
-            guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
+            guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
                 throw AgentFailure("input_failed", "Could not create a Unicode keyboard event.")
             }
             units.withUnsafeBufferPointer { buffer in
@@ -154,8 +172,8 @@ final class GuestInput {
                 down.keyboardSetUnicodeString(stringLength: end - start, unicodeString: string)
                 up.keyboardSetUnicodeString(stringLength: end - start, unicodeString: string)
             }
-            down.postToPid(window.pid)
-            up.postToPid(window.pid)
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
             start = end
         }
     }
