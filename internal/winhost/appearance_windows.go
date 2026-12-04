@@ -15,7 +15,6 @@ var (
 	shGetPropertyStore    = syscall.NewLazyDLL("shell32.dll").NewProc("SHGetPropertyStoreForWindow")
 	dwmapi                = syscall.NewLazyDLL("dwmapi.dll")
 	dwmSetWindowAttribute = dwmapi.NewProc("DwmSetWindowAttribute")
-	dwmExtendFrame        = dwmapi.NewProc("DwmExtendFrameIntoClientArea")
 
 	iidPropertyStore  = syscall.GUID{Data1: 0x886d8eeb, Data2: 0x8cf2, Data3: 0x4446, Data4: [8]byte{0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99}}
 	appUserModelIDKey = propertyKey{
@@ -93,21 +92,15 @@ func (w *nativeWindow) setAppUserModelID(id string) {
 func (w *nativeWindow) refreshDWM(maximized bool) {
 	w.dwmMaximized = maximized
 	corner := uint32(dwmCornerDefault)
-	margins := struct{ left, right, top, bottom int32 }{}
 	if w.spec.Borderless && !w.spec.IsPopup {
 		corner = dwmCornerDoNotRound
 		if !maximized {
 			corner = dwmCornerRound
-			margins.bottom = 1
 		}
 	}
 	// Windows versions before 11 can reject the corner preference as an invalid attribute.
 	hr, _, _ := dwmSetWindowAttribute.Call(w.hwnd, dwmCornerPreference, uintptr(unsafe.Pointer(&corner)), unsafe.Sizeof(corner))
 	if int32(hr) < 0 && uint32(hr) != eInvalidArg {
 		w.manager.recordError(fmt.Errorf("window %d DwmSetWindowAttribute: HRESULT %#08x", w.spec.WindowID, uint32(hr)))
-	}
-	hr, _, _ = dwmExtendFrame.Call(w.hwnd, uintptr(unsafe.Pointer(&margins)))
-	if int32(hr) < 0 {
-		w.manager.recordError(fmt.Errorf("window %d DwmExtendFrameIntoClientArea: HRESULT %#08x", w.spec.WindowID, uint32(hr)))
 	}
 }
