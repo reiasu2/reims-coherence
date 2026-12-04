@@ -1027,6 +1027,18 @@ html, body {
   gap: 10px;
 }
 
+.coh-win-lead {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  flex: 1;
+  min-width: 0;
+}
+
+.coh-win-lead .coh-app-icon {
+  margin-top: 1px;
+}
+
 .coh-row-info {
   flex: 1;
   min-width: 0;

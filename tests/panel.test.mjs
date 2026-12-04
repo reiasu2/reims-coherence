@@ -786,7 +786,21 @@ test('windows tab filters isPopup, opens, retracts, and closes guest windows', a
     'events.subscribe': () => ({ ok: true }),
     'command.invoke': ({ command, args }) => {
       if (command === 'status') return sampleConnectedStatus({ openWindowIds });
-      if (command === 'apps-list') return { connected: true, apps: [], pinnedBundleIds: [], customApps: [] };
+      if (command === 'apps-list') {
+        return {
+          connected: true,
+          apps: [
+            {
+              bundleId: 'com.apple.Safari',
+              name: 'Safari',
+              path: '/Applications/Safari.app',
+              iconPngBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB',
+            },
+          ],
+          pinnedBundleIds: [],
+          customApps: [],
+        };
+      }
       if (command === 'windows-list') {
         return { connected: true, activePid: 2001, windows: sampleWindows(), openWindowIds };
       }
@@ -809,8 +823,19 @@ test('windows tab filters isPopup, opens, retracts, and closes guest windows', a
   ctrl.setActiveTab('windows');
 
   // 3 raw windows with 1 isPopup=true -> only 2 rendered
-  assert.equal(doc.getElementById('windows-list').children.length, 2);
+  const rows = doc.getElementById('windows-list').children;
+  assert.equal(rows.length, 2);
   assert.equal(doc.getElementById('tab-windows-count').textContent, '2');
+  // Matched app icon renders as <img>, unmatched falls back to initial letter
+  const firstIcon = rows[0].children[0].children[0];
+  assert.equal(firstIcon.className, 'coh-app-icon');
+  assert.equal(firstIcon.children.length, 1);
+  assert.equal(firstIcon.children[0].tagName, 'IMG');
+  assert.equal(firstIcon.children[0].src, 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB');
+  const secondIcon = rows[1].children[0].children[0];
+  assert.equal(secondIcon.className, 'coh-app-icon');
+  assert.equal(secondIcon.children.length, 0);
+  assert.equal(secondIcon.textContent, 'N');
 
   // Pop out window 103
   await ctrl.openWindow({ id: 103, pid: 2002, appName: 'Notes', title: 'Daily Notes' });

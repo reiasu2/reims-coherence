@@ -1589,6 +1589,43 @@
       if (argsInput) argsInput.placeholder = t('customFieldArgsPlaceholder');
     }
 
+    function createIconNode(iconPngBase64, label, fallbackKey) {
+      const iconWrap = doc.createElement('div');
+      iconWrap.className = 'coh-app-icon';
+      const iconUrl = sanitizeIconDataUrl(iconPngBase64);
+      if (iconUrl) {
+        const img = doc.createElement('img');
+        img.src = iconUrl;
+        img.alt = label || '';
+        iconWrap.appendChild(img);
+      } else {
+        iconWrap.textContent = getAppInitial(label, fallbackKey);
+      }
+      return iconWrap;
+    }
+
+    function buildAppIconIndex(apps) {
+      const byBundleId = new Map();
+      const byName = new Map();
+      for (const app of Array.isArray(apps) ? apps : []) {
+        if (!app || !app.iconPngBase64) continue;
+        const bid = String(app.bundleId || '').trim().toLowerCase();
+        if (bid && !byBundleId.has(bid)) byBundleId.set(bid, app.iconPngBase64);
+        const name = String(app.name || '').trim().toLowerCase();
+        if (name && !byName.has(name)) byName.set(name, app.iconPngBase64);
+      }
+      return { byBundleId, byName };
+    }
+
+    function resolveWindowIcon(winItem, iconIndex) {
+      if (!iconIndex || !winItem) return '';
+      const bid = String(winItem.bundleId || '').trim().toLowerCase();
+      if (bid && iconIndex.byBundleId.has(bid)) return iconIndex.byBundleId.get(bid);
+      const name = String(winItem.appName || '').trim().toLowerCase();
+      if (name && iconIndex.byName.has(name)) return iconIndex.byName.get(name);
+      return '';
+    }
+
     function renderAppCard(item) {
       const card = doc.createElement('div');
       card.className = 'coh-app-card';
@@ -1599,18 +1636,7 @@
       const top = doc.createElement('div');
       top.className = 'coh-app-top';
 
-      const iconWrap = doc.createElement('div');
-      iconWrap.className = 'coh-app-icon';
-      const iconUrl = sanitizeIconDataUrl(item.iconPngBase64);
-      if (iconUrl) {
-        const img = doc.createElement('img');
-        img.src = iconUrl;
-        img.alt = item.name;
-        iconWrap.appendChild(img);
-      } else {
-        iconWrap.textContent = getAppInitial(item.name, item.bundleId);
-      }
-      top.appendChild(iconWrap);
+      top.appendChild(createIconNode(item.iconPngBase64, item.name, item.bundleId));
 
       const info = doc.createElement('div');
       info.className = 'coh-app-info';
@@ -1682,13 +1708,18 @@
       return card;
     }
 
-    function renderWindowRow(winItem, openSet) {
+    function renderWindowRow(winItem, openSet, iconIndex) {
       const row = doc.createElement('div');
       row.className = 'coh-row';
       row.dataset.windowId = String(winItem.id);
 
       const isPopped = openSet.has(winItem.id);
       const isBusy = state.busyWindowIds.has(winItem.id);
+      const appLabel = winItem.appName || winItem.bundleId || 'macOS';
+
+      const lead = doc.createElement('div');
+      lead.className = 'coh-win-lead';
+      lead.appendChild(createIconNode(resolveWindowIcon(winItem, iconIndex), appLabel, winItem.bundleId));
 
       const info = doc.createElement('div');
       info.className = 'coh-row-info';
@@ -1697,7 +1728,7 @@
       titleRow.className = 'coh-row-title';
 
       const appSpan = doc.createElement('span');
-      appSpan.textContent = winItem.appName || winItem.bundleId || 'macOS';
+      appSpan.textContent = appLabel;
       titleRow.appendChild(appSpan);
 
       const badge = doc.createElement('span');
@@ -1718,7 +1749,8 @@
       meta.textContent = `${w} × ${h} · ID ${winItem.id}`;
       info.appendChild(meta);
 
-      row.appendChild(info);
+      lead.appendChild(info);
+      row.appendChild(lead);
 
       const ctrl = doc.createElement('div');
       ctrl.className = 'coh-row-ctrl coh-hstack';
@@ -2016,9 +2048,10 @@
         setHidden(winEmpty, true);
         setHidden(winCard, false);
         if (winList) {
+          const iconIndex = buildAppIconIndex(state.apps);
           winList.textContent = '';
           for (const w of normalWindows) {
-            winList.appendChild(renderWindowRow(w, openSet));
+            winList.appendChild(renderWindowRow(w, openSet, iconIndex));
           }
         }
       }
