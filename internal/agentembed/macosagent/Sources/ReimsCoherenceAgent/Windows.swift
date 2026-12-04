@@ -31,7 +31,7 @@ private struct QuartzWindow {
 }
 
 private func quartzWindows() throws -> [QuartzWindow] {
-    guard let info = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+    guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
         throw AgentFailure("window_list_failed", "Could not list windows in the current macOS session.")
     }
     return info.compactMap(QuartzWindow.init)
@@ -89,12 +89,14 @@ struct WindowCatalog: Equatable, Sendable {
                                   CGWindowLevelForKey(.dockWindow), CGWindowLevelForKey(.desktopIconWindow)])
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let candidates = try quartzWindows().filter { window in
+            guard window.onScreen else { return false }
             if window.layer == 0 {
                 let bundleID = apps[window.pid]?.bundleID?.lowercased() ?? ""
                 return window.pid != ownPID && !Self.shellBundleIDs.contains(bundleID)
-                    && !Self.shellOwnerNames.contains(window.ownerName) && window.bounds.height > 40
+                    && !Self.shellOwnerNames.contains(window.ownerName)
+                    && window.bounds.width >= 120 && window.bounds.height >= 80
             }
-            return window.layer > 0 && window.onScreen && !excludedLayers.contains(window.layer)
+            return window.layer > 0 && !excludedLayers.contains(window.layer)
         }
         let byProcess = Dictionary(grouping: candidates, by: \.pid)
         func classify(usingAX: Bool) -> [GuestWindow] {
