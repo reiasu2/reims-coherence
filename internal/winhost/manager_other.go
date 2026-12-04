@@ -1,0 +1,24 @@
+//go:build !windows
+
+package winhost
+
+import (
+	"errors"
+
+	"github.com/reiasu2/reims-coherence/internal/protocol"
+)
+
+type unsupportedManager struct{}
+
+var errUnsupported = errors.New("native window hosting requires Windows")
+
+func NewManager(_ Callbacks) Manager { return unsupportedManager{} }
+
+func (unsupportedManager) OpenWindow(WindowSpec) error          { return errUnsupported }
+func (unsupportedManager) UpdateWindow(WindowSpec) error        { return errUnsupported }
+func (unsupportedManager) PushFrame(protocol.FramePacket) error { return errUnsupported }
+func (unsupportedManager) CloseWindow(uint32) error             { return nil }
+func (unsupportedManager) HasWindow(uint32) bool                { return false }
+func (unsupportedManager) OpenWindowIDs() []uint32              { return []uint32{} }
+func (unsupportedManager) SetPreferences(protocol.Preferences)  {}
+func (unsupportedManager) Close() error                         { return nil }

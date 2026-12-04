@@ -1,0 +1,310 @@
+//go:build windows
+
+package winhost
+
+import (
+	"errors"
+	"fmt"
+	"runtime"
+	"slices"
+	"sync"
+	"unsafe"
+
+	"github.com/reiasu2/reims-coherence/internal/protocol"
+)
+
+var (
+	errClosed   = errors.New("window manager is closed")
+	dispatchers sync.Map // HWND -> *windowsManager
+	windows     sync.Map // HWND -> *nativeWindow
+)
+
+type uiCall struct {
+	run    func() error
+	result chan error
+}
+
+type windowsManager struct {
+	cb   Callbacks
+	done chan struct{}
+
+	mu      sync.Mutex
+	queue   []uiCall
+	closing bool
+	err     error
+	wake    uintptr
+
+	// Only the UI thread accesses the windows and their state.
+	open map[uint32]*nativeWindow
+
+	callbackCond   *sync.Cond
+	callbackQueue  []func()
+	callbacksEnded bool
+}
+
+func NewManager(cb Callbacks) Manager {
+	m := &windowsManager{
+		cb:           cb,
+		done:         make(chan struct{}),
+		open:         make(map[uint32]*nativeWindow),
+		callbackCond: sync.NewCond(&sync.Mutex{}),
+	}
+	ready := make(chan struct{})
+	go m.runCallbacks()
+	go m.run(ready)
+	<-ready
+	return m
+}
+
+func (m *windowsManager) run(ready chan<- struct{}) {
+	runtime.LockOSThread()
+	defer close(m.done)
+	defer runtime.UnlockOSThread()
+	defer func() {
+		m.callbackCond.L.Lock()
+		m.callbacksEnded = true
+		m.callbackCond.Signal()
+		m.callbackCond.L.Unlock()
+	}()
+
+	dpiContext, _, err := setThreadDPI.Call(^uintptr(3)) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+	if dpiContext == 0 {
+		m.recordError(fmt.Errorf("set per-monitor DPI awareness: %w", err))
+		close(ready)
+		return
+	}
+	defer setThreadDPI.Call(dpiContext)
+	class, classErr := registerWindowClass()
+	if classErr != nil {
+		m.recordError(classErr)
+		close(ready)
+		return
+	}
+	wake, _, err := createWindow.Call(0, class.atom, 0, 0, 0, 0, 0, 0, ^uintptr(2), 0, class.instance, 0) // HWND_MESSAGE
+	if wake == 0 {
+		m.recordError(fmt.Errorf("create window dispatcher: %w", err))
+		close(ready)
+		return
+	}
+	m.wake = wake
+	dispatchers.Store(wake, m)
+	close(ready)
+
+	var msg winMessage
+	for {
+		status, _, err := getMessage.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
+		if int32(status) <= 0 {
+			if int32(status) == -1 {
+				m.recordError(fmt.Errorf("read window messages: %w", err))
+			}
+			break
+		}
+		if entry, ok := windows.Load(msg.hwnd); ok && (msg.message == wmKeyDown || msg.message == wmSysKeyDown) {
+			w := entry.(*nativeWindow)
+			if w.keyUsesText(uint32(msg.wParam), currentModifiers()) {
+				translateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+			}
+		}
+		dispatchMessage.Call(uintptr(unsafe.Pointer(&msg)))
+	}
+
+	m.mu.Lock()
+	m.closing = true
+	m.queue = nil
+	m.mu.Unlock()
+	for _, w := range m.open {
+		m.recordError(w.close(false))
+	}
+	dispatchers.Delete(wake)
+	if ok, _, err := destroyWindow.Call(wake); ok == 0 {
+		m.recordError(fmt.Errorf("destroy window dispatcher: %w", err))
+	}
+}
+
+func (m *windowsManager) recordError(err error) {
+	if err != nil {
+		m.mu.Lock()
+		m.err = errors.Join(m.err, err)
+		m.mu.Unlock()
+	}
+}
+
+func (m *windowsManager) submit(run func() error, closing bool) error {
+	m.mu.Lock()
+	if m.wake == 0 || m.closing {
+		err := m.err
+		m.mu.Unlock()
+		if closing {
+			<-m.done
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			return m.err
+		}
+		if err != nil {
+			return err
+		}
+		return errClosed
+	}
+	if len(m.queue) == 0 {
+		if ok, _, err := postMessage.Call(m.wake, wmRun, 0, 0); ok == 0 {
+			m.mu.Unlock()
+			return fmt.Errorf("notify window dispatcher: %w", err)
+		}
+	}
+	result := make(chan error, 1)
+	m.queue = append(m.queue, uiCall{run: run, result: result})
+	m.closing = closing
+	m.mu.Unlock()
+
+	if closing {
+		<-m.done
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.err
+	}
+	select {
+	case err := <-result:
+		return err
+	case <-m.done:
+		select {
+		case err := <-result:
+			return err
+		default:
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			return errors.Join(errClosed, m.err)
+		}
+	}
+}
+
+func (m *windowsManager) dispatch() {
+	m.mu.Lock()
+	calls := m.queue
+	m.queue = nil
+	m.mu.Unlock()
+	for _, call := range calls {
+		call.result <- call.run()
+	}
+}
+
+// Callbacks can call back into the manager, so they execute in order off the UI thread.
+func (m *windowsManager) notify(callback func()) {
+	m.callbackCond.L.Lock()
+	m.callbackQueue = append(m.callbackQueue, callback)
+	m.callbackCond.Signal()
+	m.callbackCond.L.Unlock()
+}
+
+func (m *windowsManager) runCallbacks() {
+	for {
+		m.callbackCond.L.Lock()
+		for len(m.callbackQueue) == 0 && !m.callbacksEnded {
+			m.callbackCond.Wait()
+		}
+		callbacks := m.callbackQueue
+		m.callbackQueue = nil
+		m.callbackCond.L.Unlock()
+		if len(callbacks) == 0 {
+			return
+		}
+		for _, callback := range callbacks {
+			callback()
+		}
+	}
+}
+
+func (m *windowsManager) OpenWindow(spec WindowSpec) error {
+	return m.submit(func() error {
+		if w := m.open[spec.WindowID]; w != nil {
+			return w.update(spec)
+		}
+		return m.create(spec)
+	}, false)
+}
+
+func (m *windowsManager) UpdateWindow(spec WindowSpec) error {
+	return m.submit(func() error {
+		w := m.open[spec.WindowID]
+		if w == nil {
+			return fmt.Errorf("window %d is not open", spec.WindowID)
+		}
+		return w.update(spec)
+	}, false)
+}
+
+func (m *windowsManager) PushFrame(frame protocol.FramePacket) error {
+	b, err := decodeFrame(frame)
+	if err != nil {
+		return fmt.Errorf("window %d: %w", frame.WindowID, err)
+	}
+	return m.submit(func() error {
+		w := m.open[frame.WindowID]
+		if w == nil {
+			return fmt.Errorf("window %d is not open", frame.WindowID)
+		}
+		if ok, _, err := invalidateRect.Call(w.hwnd, 0, 0); ok == 0 {
+			return fmt.Errorf("invalidate window %d: %w", frame.WindowID, err)
+		}
+		w.frame = b
+		return nil
+	}, false)
+}
+
+func (m *windowsManager) CloseWindow(windowID uint32) error {
+	return m.submit(func() error {
+		if w := m.open[windowID]; w != nil {
+			return w.close(false)
+		}
+		return nil
+	}, false)
+}
+
+func (m *windowsManager) HasWindow(windowID uint32) bool {
+	var found bool
+	if err := m.submit(func() error {
+		found = m.open[windowID] != nil
+		return nil
+	}, false); err != nil {
+		return false
+	}
+	return found
+}
+
+func (m *windowsManager) OpenWindowIDs() []uint32 {
+	var ids []uint32
+	if err := m.submit(func() error {
+		ids = make([]uint32, 0, len(m.open))
+		for id := range m.open {
+			ids = append(ids, id)
+		}
+		return nil
+	}, false); err != nil {
+		return []uint32{}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func (m *windowsManager) SetPreferences(prefs protocol.Preferences) {
+	err := m.submit(func() error {
+		var err error
+		for _, w := range m.open {
+			spec := w.spec
+			spec.Borderless = prefs.WindowStyle == "borderless"
+			spec.InputMode = prefs.InputMode
+			spec.CtrlToCmd = prefs.CtrlToCmd
+			err = errors.Join(err, w.update(spec))
+		}
+		return err
+	}, false)
+	if !errors.Is(err, errClosed) {
+		m.recordError(err)
+	}
+}
+
+func (m *windowsManager) Close() error {
+	return m.submit(func() error {
+		postQuitMessage.Call(0)
+		return nil
+	}, true)
+}

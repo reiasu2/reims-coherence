@@ -1,0 +1,94 @@
+package winhost
+
+import (
+	"bytes"
+	"compress/zlib"
+	"errors"
+	"fmt"
+	"image"
+	"image/draw"
+	"image/jpeg"
+	"image/png"
+	"io"
+	"math"
+
+	"github.com/reiasu2/reims-coherence/internal/protocol"
+)
+
+type bitmap struct {
+	width, height int
+	scaleMilli    uint32
+	pixels        []byte
+}
+
+func decodeFrame(frame protocol.FramePacket) (bitmap, error) {
+	if frame.Width == 0 || frame.Height == 0 || frame.Width > math.MaxInt32 || frame.Height > math.MaxInt32 ||
+		uint64(frame.Width)*uint64(frame.Height) > uint64((math.MaxInt-1)/4) {
+		return bitmap{}, fmt.Errorf("invalid frame dimensions %dx%d", frame.Width, frame.Height)
+	}
+	if frame.ScaleMilli == 0 {
+		return bitmap{}, errors.New("invalid frame scale 0")
+	}
+	b := bitmap{width: int(frame.Width), height: int(frame.Height), scaleMilli: frame.ScaleMilli}
+	size := b.width * b.height * 4
+	switch frame.Format {
+	case protocol.FrameFormatBGRA32:
+		if len(frame.Payload) != size {
+			return bitmap{}, fmt.Errorf("BGRA frame has %d bytes, want %d", len(frame.Payload), size)
+		}
+		b.pixels = bytes.Clone(frame.Payload)
+	case protocol.FrameFormatZlibBGRA32:
+		reader, err := zlib.NewReader(bytes.NewReader(frame.Payload))
+		if err != nil {
+			return bitmap{}, fmt.Errorf("open zlib BGRA frame: %w", err)
+		}
+		pixels, err := io.ReadAll(io.LimitReader(reader, int64(size)+1))
+		closeErr := reader.Close()
+		if err := errors.Join(err, closeErr); err != nil {
+			return bitmap{}, fmt.Errorf("read zlib BGRA frame: %w", err)
+		}
+		if len(pixels) != size {
+			return bitmap{}, fmt.Errorf("zlib BGRA frame has %d decoded bytes, want %d", len(pixels), size)
+		}
+		b.pixels = pixels
+	case protocol.FrameFormatPNG, protocol.FrameFormatJPEG:
+		decode, decodeConfig := png.Decode, png.DecodeConfig
+		if frame.Format == protocol.FrameFormatJPEG {
+			decode, decodeConfig = jpeg.Decode, jpeg.DecodeConfig
+		}
+		reader := bytes.NewReader(frame.Payload)
+		config, err := decodeConfig(reader)
+		if err != nil {
+			return bitmap{}, fmt.Errorf("read frame image dimensions: %w", err)
+		}
+		if config.Width != b.width || config.Height != b.height {
+			return bitmap{}, fmt.Errorf("image dimensions %dx%d do not match frame %dx%d", config.Width, config.Height, b.width, b.height)
+		}
+		reader.Reset(frame.Payload)
+		img, err := decode(reader)
+		if err != nil {
+			return bitmap{}, fmt.Errorf("decode frame image: %w", err)
+		}
+		rgba := image.NewNRGBA(image.Rect(0, 0, b.width, b.height))
+		draw.Draw(rgba, rgba.Bounds(), img, img.Bounds().Min, draw.Src)
+		b.pixels = rgba.Pix
+		for i := 0; i < len(b.pixels); i += 4 {
+			b.pixels[i], b.pixels[i+2] = b.pixels[i+2], b.pixels[i]
+		}
+	default:
+		return bitmap{}, fmt.Errorf("unknown frame format %d", frame.Format)
+	}
+	return b, nil
+}
+
+func clientToLogical(x, y, clientWidth, clientHeight int, width, height float64) (float64, float64) {
+	if clientWidth <= 0 || clientHeight <= 0 {
+		return 0, 0
+	}
+	return float64(min(max(x, 0), clientWidth)) * width / float64(clientWidth),
+		float64(min(max(y, 0), clientHeight)) * height / float64(clientHeight)
+}
+
+func (b bitmap) logicalSize() (float64, float64) {
+	return float64(b.width) * 1000 / float64(b.scaleMilli), float64(b.height) * 1000 / float64(b.scaleMilli)
+}
