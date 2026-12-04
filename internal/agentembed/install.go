@@ -86,8 +86,8 @@ cat > "$work/Info.plist" <<'REIMS_INFO'
     <key>CFBundleDisplayName</key><string>Reims Coherence Agent</string>
     <key>CFBundleExecutable</key><string>ReimsCoherenceAgent</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.9</string>
-    <key>CFBundleVersion</key><string>10</string>
+    <key>CFBundleShortVersionString</key><string>0.1.10</string>
+    <key>CFBundleVersion</key><string>11</string>
     <key>LSMinimumSystemVersion</key><string>12.3</string>
     <key>LSUIElement</key><true/>
     <key>NSScreenCaptureUsageDescription</key><string>Reims Coherence Agent captures individual macOS application windows to display them on Windows.</string>
@@ -116,11 +116,12 @@ REIMS_PLIST
 sign_app() {
     keychain="$support/signing.keychain-db"
     passfile="$support/signing.pass"
+    certfile="$support/signing.crt"
     identity=""
     created_signer=0
     if command -v openssl >/dev/null 2>&1 && command -v security >/dev/null 2>&1; then
         if [ ! -f "$keychain" ] || [ ! -f "$passfile" ]; then
-            rm -f "$keychain" "$passfile"
+            rm -f "$keychain" "$passfile" "$certfile"
             pass=$(openssl rand -hex 24)
             printf '%%s' "$pass" > "$passfile"
             chmod 600 "$passfile"
@@ -139,6 +140,7 @@ REIMS_OPENSSL
             if openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
                 -keyout "$work/signer.key" -out "$work/signer.crt" \
                 -config "$work/openssl.cnf" >/dev/null 2>&1; then
+                install -m 644 "$work/signer.crt" "$certfile"
                 legacy=""
                 if openssl pkcs12 -help 2>&1 | grep -q -- -legacy; then
                     legacy="-legacy"
@@ -157,9 +159,30 @@ REIMS_OPENSSL
             fi
         fi
         if [ -f "$keychain" ] && [ -f "$passfile" ]; then
+            if ! security list-keychains -d user 2>/dev/null | grep -Fq "$keychain"; then
+                set --
+                while IFS= read -r entry; do
+                    cleaned=$(printf '%%s' "$entry" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')
+                    if [ -n "$cleaned" ]; then
+                        set -- "$@" "$cleaned"
+                    fi
+                done <<REIMS_KEYCHAINS
+$(security list-keychains -d user 2>/dev/null)
+REIMS_KEYCHAINS
+                security list-keychains -d user -s "$@" "$keychain" >/dev/null 2>&1 || true
+            fi
             pass=$(cat "$passfile")
             security unlock-keychain -p "$pass" "$keychain" >/dev/null 2>&1 || true
-            identity=$(security find-identity -p codesigning "$keychain" 2>/dev/null | sed -n 's/^[[:space:]]*[0-9][0-9]*)[[:space:]]*\([0-9A-Fa-f]\{40\}\)[[:space:]].*/\1/p' | head -n 1)
+            identity=$(security find-identity -v -p codesigning "$keychain" 2>/dev/null | awk '/^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]/ { print $2; exit }')
+            if [ -z "$identity" ]; then
+                if [ ! -f "$certfile" ]; then
+                    security find-certificate -c "Reims Coherence Local Signer" -p "$keychain" > "$certfile" 2>/dev/null || rm -f "$certfile"
+                fi
+                if [ -s "$certfile" ]; then
+                    security add-trusted-cert -r trustRoot -p codeSign "$certfile" || true
+                    identity=$(security find-identity -v -p codesigning "$keychain" 2>/dev/null | awk '/^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]/ { print $2; exit }')
+                fi
+            fi
         fi
     fi
     if [ -n "$identity" ] && codesign --force --deep --keychain "$keychain" --sign "$identity" "$app" 2>"$work/codesign.err"; then
