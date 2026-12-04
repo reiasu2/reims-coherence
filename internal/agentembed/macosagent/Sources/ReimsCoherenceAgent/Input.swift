@@ -1,0 +1,180 @@
+import AppKit
+import ApplicationServices
+import Carbon
+
+@MainActor
+final class GuestInput {
+    private var buttonsDown: [UInt32: Set<String>] = [:]
+
+    func discardWindow(_ id: UInt32) {
+        buttonsDown.removeValue(forKey: id)
+    }
+
+    func focus(_ window: GuestWindow) throws {
+        let element = try WindowAccessibility(pid: window.pid).resolve(window)
+        guard let app = NSRunningApplication(processIdentifier: window.pid),
+              app.isActive || app.activate(options: [.activateIgnoringOtherApps]) else {
+            throw AgentFailure("focus_failed", "Could not activate process \(window.pid).")
+        }
+        try check(AXUIElementPerformAction(element, kAXRaiseAction as CFString), operation: "raise", window: window)
+    }
+
+    func resize(_ window: GuestWindow, width: Double, height: Double) throws {
+        guard width > 0, height > 0 else {
+            throw AgentFailure("invalid_request", "Window dimensions must be positive.")
+        }
+        let element = try WindowAccessibility(pid: window.pid).resolve(window)
+        var size = CGSize(width: width, height: height)
+        guard let value = AXValueCreate(.cgSize, &size) else {
+            throw AgentFailure("resize_failed", "Could not encode the requested window size.")
+        }
+        try check(AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value), operation: "resize", window: window)
+    }
+
+    func close(_ window: GuestWindow) throws {
+        let element = try WindowAccessibility(pid: window.pid).resolve(window)
+        guard let button = WindowAccessibility.closeButton(of: element) else {
+            throw AgentFailure("close_failed", "Window \(window.id) has no accessible close button.")
+        }
+        try check(AXUIElementPerformAction(button, kAXPressAction as CFString), operation: "close", window: window)
+    }
+
+    func mouse(_ command: Command, window: GuestWindow) throws {
+        let kind = try command.require(command.kind, "kind")
+        let location = CGPoint(x: window.x + (try command.require(command.x, "x")),
+                               y: window.y + (try command.require(command.y, "y")))
+        let button = command.button ?? "left"
+        let event: CGEvent?
+        if kind == "scroll" {
+            event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                            wheel1: command.deltaY ?? 0, wheel2: command.deltaX ?? 0, wheel3: 0)
+        } else {
+            let held = buttonsDown[window.id, default: []]
+            let draggedButton = kind == "move" ? ["left", "right", "middle"].first(where: held.contains) : nil
+            let mouseButton: CGMouseButton
+            let events: (down: CGEventType, up: CGEventType, drag: CGEventType)
+            switch draggedButton ?? button {
+            case "left": (mouseButton, events) = (.left, (.leftMouseDown, .leftMouseUp, .leftMouseDragged))
+            case "right": (mouseButton, events) = (.right, (.rightMouseDown, .rightMouseUp, .rightMouseDragged))
+            case "middle": (mouseButton, events) = (.center, (.otherMouseDown, .otherMouseUp, .otherMouseDragged))
+            default: throw AgentFailure("invalid_request", "Unknown mouse button \(button).")
+            }
+            let type: CGEventType
+            switch kind {
+            case "move": type = draggedButton == nil ? .mouseMoved : events.drag
+            case "down": type = events.down
+            case "up": type = events.up
+            default: throw AgentFailure("invalid_request", "Unknown mouse event \(kind).")
+            }
+            event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: location, mouseButton: mouseButton)
+        }
+        guard let event else { throw AgentFailure("input_failed", "Could not create a mouse event.") }
+        event.location = location
+        event.flags = eventFlags(command.modifiers ?? [])
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window.id))
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window.id))
+        if kind == "down" || kind == "up" {
+            event.setIntegerValueField(.mouseEventClickState, value: command.clickCount ?? 1)
+            if kind == "down" {
+                buttonsDown[window.id, default: []].insert(button)
+            } else {
+                buttonsDown[window.id]?.remove(button)
+            }
+        }
+        event.postToPid(window.pid)
+    }
+
+    func key(_ command: Command, window: GuestWindow) throws {
+        let kind = try command.require(command.kind, "kind")
+        guard kind == "down" || kind == "up" else {
+            throw AgentFailure("invalid_request", "Unknown key event \(kind).")
+        }
+        let vk = try command.require(command.vkCode, "vkCode")
+        guard let key = windowsKeys[vk] else {
+            throw AgentFailure("unsupported_key", "Windows virtual key \(vk) has no macOS mapping.")
+        }
+        guard let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(key), keyDown: kind == "down") else {
+            throw AgentFailure("input_failed", "Could not create a keyboard event.")
+        }
+        event.flags = eventFlags(command.modifiers ?? [])
+        switch vk {
+        case 0x10...0x12, 0x14, 0x5B, 0x5C, 0xA0...0xA5: event.type = .flagsChanged
+        default: break
+        }
+        event.postToPid(window.pid)
+    }
+
+    func text(_ value: String, window: GuestWindow) throws {
+        let units = Array(value.utf16)
+        var start = 0
+        while start < units.count {
+            let limit = min(start + 20, units.count)
+            // Keep surrogate pairs intact across Quartz's 20 UTF-16 unit limit.
+            let end = limit < units.count && (0xD800...0xDBFF).contains(units[limit - 1]) ? limit - 1 : limit
+            guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
+                throw AgentFailure("input_failed", "Could not create a Unicode keyboard event.")
+            }
+            units.withUnsafeBufferPointer { buffer in
+                let string = buffer.baseAddress?.advanced(by: start)
+                down.keyboardSetUnicodeString(stringLength: end - start, unicodeString: string)
+                up.keyboardSetUnicodeString(stringLength: end - start, unicodeString: string)
+            }
+            down.postToPid(window.pid)
+            up.postToPid(window.pid)
+            start = end
+        }
+    }
+
+    private func check(_ result: AXError, operation: String, window: GuestWindow) throws {
+        guard result == .success else {
+            throw AgentFailure("window_control_failed", "Could not \(operation) window \(window.id) (AX error \(result.rawValue)).")
+        }
+    }
+}
+
+private func eventFlags(_ modifiers: [String]) -> CGEventFlags {
+    var flags: CGEventFlags = []
+    for modifier in modifiers {
+        switch modifier {
+        case "cmd": flags.insert(.maskCommand)
+        case "ctrl": flags.insert(.maskControl)
+        case "alt": flags.insert(.maskAlternate)
+        case "shift": flags.insert(.maskShift)
+        default: break
+        }
+    }
+    return flags
+}
+
+private let windowsKeys: [UInt32: Int] = [
+    0x08: kVK_Delete, 0x09: kVK_Tab, 0x0C: kVK_ANSI_KeypadClear, 0x0D: kVK_Return,
+    0x10: kVK_Shift, 0x11: kVK_Control, 0x12: kVK_Option, 0x14: kVK_CapsLock, 0x1B: kVK_Escape,
+    0x20: kVK_Space, 0x21: kVK_PageUp, 0x22: kVK_PageDown, 0x23: kVK_End, 0x24: kVK_Home,
+    0x25: kVK_LeftArrow, 0x26: kVK_UpArrow, 0x27: kVK_RightArrow, 0x28: kVK_DownArrow,
+    0x2D: kVK_Help, 0x2E: kVK_ForwardDelete,
+    0x30: kVK_ANSI_0, 0x31: kVK_ANSI_1, 0x32: kVK_ANSI_2, 0x33: kVK_ANSI_3, 0x34: kVK_ANSI_4,
+    0x35: kVK_ANSI_5, 0x36: kVK_ANSI_6, 0x37: kVK_ANSI_7, 0x38: kVK_ANSI_8, 0x39: kVK_ANSI_9,
+    0x41: kVK_ANSI_A, 0x42: kVK_ANSI_B, 0x43: kVK_ANSI_C, 0x44: kVK_ANSI_D, 0x45: kVK_ANSI_E,
+    0x46: kVK_ANSI_F, 0x47: kVK_ANSI_G, 0x48: kVK_ANSI_H, 0x49: kVK_ANSI_I, 0x4A: kVK_ANSI_J,
+    0x4B: kVK_ANSI_K, 0x4C: kVK_ANSI_L, 0x4D: kVK_ANSI_M, 0x4E: kVK_ANSI_N, 0x4F: kVK_ANSI_O,
+    0x50: kVK_ANSI_P, 0x51: kVK_ANSI_Q, 0x52: kVK_ANSI_R, 0x53: kVK_ANSI_S, 0x54: kVK_ANSI_T,
+    0x55: kVK_ANSI_U, 0x56: kVK_ANSI_V, 0x57: kVK_ANSI_W, 0x58: kVK_ANSI_X, 0x59: kVK_ANSI_Y, 0x5A: kVK_ANSI_Z,
+    0x5B: kVK_Command, 0x5C: kVK_RightCommand,
+    0x60: kVK_ANSI_Keypad0, 0x61: kVK_ANSI_Keypad1, 0x62: kVK_ANSI_Keypad2, 0x63: kVK_ANSI_Keypad3,
+    0x64: kVK_ANSI_Keypad4, 0x65: kVK_ANSI_Keypad5, 0x66: kVK_ANSI_Keypad6, 0x67: kVK_ANSI_Keypad7,
+    0x68: kVK_ANSI_Keypad8, 0x69: kVK_ANSI_Keypad9, 0x6A: kVK_ANSI_KeypadMultiply,
+    0x6B: kVK_ANSI_KeypadPlus, 0x6D: kVK_ANSI_KeypadMinus, 0x6E: kVK_ANSI_KeypadDecimal, 0x6F: kVK_ANSI_KeypadDivide,
+    0x70: kVK_F1, 0x71: kVK_F2, 0x72: kVK_F3, 0x73: kVK_F4, 0x74: kVK_F5,
+    0x75: kVK_F6, 0x76: kVK_F7, 0x77: kVK_F8, 0x78: kVK_F9, 0x79: kVK_F10,
+    0x7A: kVK_F11, 0x7B: kVK_F12, 0x7C: kVK_F13, 0x7D: kVK_F14, 0x7E: kVK_F15,
+    0x7F: kVK_F16, 0x80: kVK_F17, 0x81: kVK_F18, 0x82: kVK_F19, 0x83: kVK_F20,
+    0x90: kVK_ANSI_KeypadClear,
+    0xA0: kVK_Shift, 0xA1: kVK_RightShift, 0xA2: kVK_Control, 0xA3: kVK_RightControl,
+    0xA4: kVK_Option, 0xA5: kVK_RightOption,
+    0xAD: kVK_Mute, 0xAE: kVK_VolumeDown, 0xAF: kVK_VolumeUp,
+    0xBA: kVK_ANSI_Semicolon, 0xBB: kVK_ANSI_Equal, 0xBC: kVK_ANSI_Comma, 0xBD: kVK_ANSI_Minus,
+    0xBE: kVK_ANSI_Period, 0xBF: kVK_ANSI_Slash, 0xC0: kVK_ANSI_Grave,
+    0xDB: kVK_ANSI_LeftBracket, 0xDC: kVK_ANSI_Backslash, 0xDD: kVK_ANSI_RightBracket,
+    0xDE: kVK_ANSI_Quote, 0xE2: kVK_ISO_Section,
+]

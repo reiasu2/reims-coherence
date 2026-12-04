@@ -1,0 +1,130 @@
+import AppKit
+import CoreImage
+import CoreMedia
+import Dispatch
+import ImageIO
+import ScreenCaptureKit
+import UniformTypeIdentifiers
+
+struct CaptureSpec: Equatable {
+    let windowID: UInt32
+    let pid: Int32
+    let size: CGSize
+    let scale: CGFloat
+    let popup: Bool
+    let maxFPS: Int32
+
+    @MainActor
+    init(window: GuestWindow, maxFPS: Int32) {
+        windowID = window.id
+        pid = window.pid
+        size = window.bounds.size
+        popup = window.isPopup
+        self.maxFPS = maxFPS
+        let displays = NSScreen.screens.compactMap { screen -> (area: CGFloat, scale: CGFloat)? in
+            let key = NSDeviceDescriptionKey(rawValue: "NSScreenNumber")
+            guard let id = screen.deviceDescription[key] as? NSNumber else { return nil }
+            let overlap = window.bounds.intersection(CGDisplayBounds(id.uint32Value))
+            guard !overlap.isNull else { return nil }
+            return (overlap.width * overlap.height, screen.backingScaleFactor)
+        }
+        scale = displays.max { $0.area < $1.area }?.scale ?? NSScreen.main?.backingScaleFactor ?? 1
+    }
+
+    var configuration: SCStreamConfiguration {
+        let settings = SCStreamConfiguration()
+        settings.width = Int(ceil(size.width * scale))
+        settings.height = Int(ceil(size.height * scale))
+        settings.minimumFrameInterval = CMTime(value: 1, timescale: maxFPS)
+        settings.pixelFormat = kCVPixelFormatType_32BGRA
+        settings.showsCursor = false
+        settings.scalesToFit = true
+        if #available(macOS 14.0, *) {
+            settings.ignoreShadowsSingleWindow = true
+            settings.ignoreGlobalClipSingleWindow = true
+        }
+        if #available(macOS 14.2, *) {
+            settings.includeChildWindows = false
+        }
+        return settings
+    }
+}
+
+final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    let queue = DispatchQueue(label: "com.reims.coherence.capture", qos: .userInitiated)
+    let frames: AsyncStream<Data>
+    private let continuation: AsyncStream<Data>.Continuation
+    private let context = CIContext()
+    private let spec: CaptureSpec
+    private let failure: @Sendable (String, CaptureOutput, Bool) -> Void
+    // ScreenCaptureKit calls the sample handler on queue. It alone mutates these fields.
+    private var lastFrame: Data?
+    private var encodingFailed = false
+
+    init(spec: CaptureSpec, failure: @escaping @Sendable (String, CaptureOutput, Bool) -> Void) {
+        let channel = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        frames = channel.stream
+        continuation = channel.continuation
+        self.spec = spec
+        self.failure = failure
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        failure(error.localizedDescription, self, true)
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, !encodingFailed, sample.isValid,
+              let attachments = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+                                 as? [[SCStreamFrameInfo: Any]])?.first,
+              let rawStatus = attachments[.status] as? Int, let status = SCFrameStatus(rawValue: rawStatus),
+              status == .complete || status == .started,
+              let buffer = sample.imageBuffer else { return }
+
+        guard let packet = encode(buffer, attachments: attachments) else {
+            encodingFailed = true
+            failure("Could not encode the window frame as PNG.", self, false)
+            return
+        }
+        guard packet != lastFrame else { return }
+        lastFrame = packet
+        continuation.yield(packet)
+    }
+
+    private func encode(_ buffer: CVPixelBuffer, attachments: [SCStreamFrameInfo: Any]) -> Data? {
+        let input = CIImage(cvPixelBuffer: buffer)
+        guard let bitmap = context.createCGImage(input, from: input.extent) else { return nil }
+        let image: CGImage
+        if let metadata = attachments[.contentRect] as? NSDictionary,
+           let rect = CGRect(dictionaryRepresentation: metadata as CFDictionary),
+           let surfaceScale = attachments[.scaleFactor] as? CGFloat {
+            let clipped = rect.applying(CGAffineTransform(scaleX: surfaceScale, y: surfaceScale)).integral
+                .intersection(CGRect(x: 0, y: 0, width: bitmap.width, height: bitmap.height))
+            image = clipped.isEmpty ? bitmap : (bitmap.cropping(to: clipped) ?? bitmap)
+        } else {
+            image = bitmap
+        }
+        let payload = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(payload as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+
+        var packet = Data("RCFR".utf8)
+        let scaleMilli = UInt32((CGFloat(image.width) * 1000 / spec.size.width).rounded())
+        for word in [spec.windowID, UInt32(image.width), UInt32(image.height), 1, scaleMilli, spec.popup ? 1 : 0] {
+            var bigEndian = word.bigEndian
+            withUnsafeBytes(of: &bigEndian) { packet.append(contentsOf: $0) }
+        }
+        packet.append(payload as Data)
+        return packet
+    }
+}
+
+struct WindowCapture {
+    let spec: CaptureSpec
+    let output: CaptureOutput
+    let stream: SCStream
+    let sender: Task<Void, Never>
+}
