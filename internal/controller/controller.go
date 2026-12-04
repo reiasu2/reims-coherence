@@ -43,6 +43,7 @@ type Controller struct {
 	windows       []protocol.GuestWindow
 	activePID     int32
 	open          map[uint32]openWindow
+	stageParked   map[uint32]struct{}
 	pendingOpen   map[uint32]struct{}
 	pendingFrames map[uint32]protocol.FramePacket
 	latestFrames  map[uint32]protocol.FramePacket
@@ -93,6 +94,7 @@ func startContext(ctx context.Context, data *store.Store, port int, newManager f
 	c := &Controller{
 		hostRPC: opts.Host,
 		store:   data, open: make(map[uint32]openWindow), dismissed: make(map[uint32]int32),
+		stageParked: make(map[uint32]struct{}),
 		pendingOpen: make(map[uint32]struct{}), pendingFrames: make(map[uint32]protocol.FramePacket),
 		latestFrames: make(map[uint32]protocol.FramePacket),
 		frameWake:    make(chan struct{}, 1), frameWorkerDone: make(chan struct{}),
@@ -153,6 +155,7 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 			c.host.SetCursor("arrow")
 			ids := c.openIDs()
 			clear(c.open)
+			clear(c.stageParked)
 			clear(c.pendingOpen)
 			clear(c.pendingFrames)
 			clear(c.latestFrames)
@@ -179,7 +182,12 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 			}
 			switch msg := message.(type) {
 			case *protocol.Hello:
+				wasEnabled := c.agent != nil && c.agent.StageManagerEnabled
 				c.agent = &msg.AgentInfo
+				if wasEnabled && !msg.StageManagerEnabled {
+					clear(c.stageParked)
+					c.signalWindows()
+				}
 			case *protocol.AppsSnapshot:
 				c.apps = msg.Apps
 				c.signalWindows()
@@ -202,6 +210,9 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			if c.closed || c.session != s {
+				return
+			}
+			if _, parked := c.stageParked[frame.WindowID]; parked {
 				return
 			}
 			if _, pending := c.pendingOpen[frame.WindowID]; pending {
@@ -398,11 +409,13 @@ func (c *Controller) restoreNativeWindow(s *bridge.Session, id uint32, pid int32
 	for childID, child := range c.open {
 		if child.spec.OwnerWindowID == id && !slices.Contains(nativeIDs, childID) {
 			delete(c.open, childID)
+			delete(c.stageParked, childID)
 			c.discardFrame(childID)
 			delete(c.focusBlocked, childID)
 		}
 	}
 	delete(c.open, id)
+	delete(c.stageParked, id)
 	c.discardFrame(id)
 	delete(c.focusBlocked, id)
 	c.mu.Unlock()
@@ -453,6 +466,16 @@ func (c *Controller) reconcileWindows(s *bridge.Session, windows []protocol.Gues
 		owner := c.windowOwner(w)
 		if exists && (entry.root || owner.ID != 0) {
 			spec := c.windowSpec(w, owner)
+			stageManager := c.agent != nil && c.agent.StageManagerEnabled
+			if stageManager && !entry.spec.IsPopup && !w.IsPopup &&
+				isStageManagerThumbnail(entry.spec.Width, entry.spec.Height, spec.Width, spec.Height) {
+				c.stageParked[id] = struct{}{}
+				c.discardFrame(id)
+				spec.Width, spec.Height = entry.spec.Width, entry.spec.Height
+				spec.X, spec.Y = entry.spec.X, entry.spec.Y
+			} else {
+				delete(c.stageParked, id)
+			}
 			c.mu.Unlock()
 			if spec != entry.spec {
 				if err := c.host.UpdateWindow(spec); err != nil {
@@ -481,6 +504,11 @@ func (c *Controller) reconcileWindows(s *bridge.Session, windows []protocol.Gues
 			report(c.subscribeWindow(ctx, s, w.ID, w.PID, false))
 		}
 	}
+}
+
+func isStageManagerThumbnail(prevW, prevH, nextW, nextH int) bool {
+	return prevW >= 320 && prevH >= 220 && nextW > 0 && nextH > 0 &&
+		nextW <= 260 && nextH <= 180 && nextW*2 <= prevW && nextH*2 <= prevH
 }
 
 // guestWindow and windowOwner read the state protected by c.mu.
@@ -641,6 +669,7 @@ func (c *Controller) removeWindow(ctx context.Context, s *bridge.Session, id uin
 	}
 	c.mu.Lock()
 	delete(c.open, id)
+	delete(c.stageParked, id)
 	c.discardFrame(id)
 	delete(c.loggedFrames, id)
 	delete(c.focusBlocked, id)

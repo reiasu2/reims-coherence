@@ -28,11 +28,12 @@ type Permissions struct {
 }
 
 type AgentInfo struct {
-	AgentVersion string      `json:"agentVersion"`
-	HostName     string      `json:"hostName"`
-	MacOSVersion string      `json:"macOSVersion"`
-	Arch         string      `json:"arch"`
-	Permissions  Permissions `json:"permissions"`
+	AgentVersion        string      `json:"agentVersion"`
+	HostName            string      `json:"hostName"`
+	MacOSVersion        string      `json:"macOSVersion"`
+	Arch                string      `json:"arch"`
+	Permissions         Permissions `json:"permissions"`
+	StageManagerEnabled bool        `json:"stageManagerEnabled,omitempty"`
 }
 
 type GuestApp struct {

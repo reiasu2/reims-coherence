@@ -230,6 +230,10 @@ function createMockDocument() {
   make('permission-banner', 'section');
   make('permission-banner-desc', 'div');
   make('btn-request-permissions', 'button', 'requestPermissions');
+  make('stage-manager-banner', 'section');
+  make('stage-manager-title', 'div', 'stageManagerTitle');
+  make('stage-manager-desc', 'div', 'stageManagerDesc');
+  make('btn-dismiss-stage-manager', 'button', 'dismiss');
   make('install-details', 'details');
   make('install-card-title', 'span');
   make('install-gateway-badge', 'span');
@@ -296,6 +300,8 @@ function createMockDocument() {
   }
   make('toggle-ctrl-to-cmd', 'input');
   make('pref-win-to-cmd', 'input');
+  make('settings-stage-manager-title', 'span', 'settingsStageManagerTitle');
+  make('settings-stage-manager-desc', 'div', 'settingsStageManagerDesc');
 
   return {
     documentElement: rootEl,
@@ -1808,6 +1814,110 @@ test('winToCmd defaults to false, toggles via pref-win-to-cmd, rolls back on err
   assert.equal(ctrl.getState().preferences.winToCmd, true);
   assert.equal(winToggle.checked, true);
   assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), true);
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('Stage Manager banner displays when enabled, dismisses, resets after turning off, and switches zh-CN/en-US', async () => {
+  const doc = createMockDocument();
+  let stageManagerEnabled = false;
+  let connected = true;
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN', dir: 'ltr' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command }) => {
+      if (command === 'status') {
+        if (!connected) return sampleDisconnectedStatus();
+        return sampleConnectedStatus({
+          agent: {
+            agentVersion: '0.1.0',
+            hostName: 'Reims-Mac',
+            macOSVersion: '15.4',
+            arch: 'x86_64',
+            stageManagerEnabled,
+            permissions: {
+              screenRecording: true,
+              accessibility: true,
+            },
+          },
+        });
+      }
+      if (command === 'apps-list') return { connected, apps: [], pinnedBundleIds: [], customApps: [] };
+      if (command === 'windows-list') return { connected, activePid: 0, windows: [], openWindowIds: [] };
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+
+  const banner = doc.getElementById('stage-manager-banner');
+  const titleEl = doc.getElementById('stage-manager-title');
+  const descEl = doc.getElementById('stage-manager-desc');
+  const dismissBtn = doc.getElementById('btn-dismiss-stage-manager');
+  const settingsTitleEl = doc.getElementById('settings-stage-manager-title');
+  const settingsDescEl = doc.getElementById('settings-stage-manager-desc');
+
+  // Hidden when stageManagerEnabled is false
+  assert.equal(banner.classList.contains('is-hidden'), true);
+  assert.equal(settingsTitleEl.textContent, '多窗口与 macOS 台前调度说明');
+  assert.match(settingsDescEl.textContent, /台前调度/);
+
+  // Enable Stage Manager -> banner becomes visible with zh-CN copy
+  stageManagerEnabled = true;
+  await ctrl.refreshAll({ silent: true, refreshGuest: false });
+  assert.equal(banner.classList.contains('is-hidden'), false);
+  assert.equal(titleEl.textContent, '检测到 macOS 已开启「台前调度」（Stage Manager）');
+  assert.match(descEl.textContent, /桌面与程序坞/);
+  assert.match(descEl.textContent, /防缩小保护/);
+
+  // Switch locale to en-US -> banner and settings tip switch to English copy
+  host.dispatchFromHost({
+    type: 'reims:event',
+    event: 'locale.changed',
+    data: { locale: 'en-US', dir: 'ltr' },
+  });
+  assert.equal(banner.classList.contains('is-hidden'), false);
+  assert.equal(titleEl.textContent, 'macOS Stage Manager is enabled');
+  assert.match(descEl.textContent, /Desktop & Dock/);
+  assert.match(descEl.textContent, /shrink protection is active/);
+  assert.equal(settingsTitleEl.textContent, 'Multi-window & macOS Stage Manager');
+  assert.match(settingsDescEl.textContent, /Control Center/);
+
+  // Switch back to zh-CN
+  host.dispatchFromHost({
+    type: 'reims:event',
+    event: 'locale.changed',
+    data: { locale: 'zh-CN', dir: 'ltr' },
+  });
+  assert.equal(titleEl.textContent, '检测到 macOS 已开启「台前调度」（Stage Manager）');
+
+  // Click dismiss button -> hides banner while stageManagerEnabled stays true
+  dismissBtn.dispatchEvent('click');
+  assert.equal(ctrl.getState().stageManagerDismissed, true);
+  assert.equal(banner.classList.contains('is-hidden'), true);
+
+  // Subsequent status refresh with stageManagerEnabled still true keeps it dismissed
+  await ctrl.refreshAll({ silent: true, refreshGuest: false });
+  assert.equal(banner.classList.contains('is-hidden'), true);
+
+  // Turning Stage Manager off hides banner and resets dismissed flag
+  stageManagerEnabled = false;
+  await ctrl.refreshAll({ silent: true, refreshGuest: false });
+  assert.equal(ctrl.getState().stageManagerDismissed, false);
+  assert.equal(banner.classList.contains('is-hidden'), true);
+
+  // Turning Stage Manager back on shows banner again
+  stageManagerEnabled = true;
+  await ctrl.refreshAll({ silent: true, refreshGuest: false });
+  assert.equal(banner.classList.contains('is-hidden'), false);
+
+  // Disconnecting hides banner and resets dismissed state
+  connected = false;
+  await ctrl.refreshAll({ silent: true, refreshGuest: false });
+  assert.equal(banner.classList.contains('is-hidden'), true);
 
   ctrl.destroy();
   host.bridge.destroy();

@@ -85,6 +85,7 @@ struct AgentMessage: Encodable {
     var macOSVersion: String? = nil
     var arch: String? = nil
     var permissions: Permissions? = nil
+    let stageManagerEnabled: Bool?
     var apps: [GuestApp]? = nil
     var activePid: Int32? = nil
     var windows: [GuestWindow]? = nil
@@ -96,6 +97,7 @@ struct AgentMessage: Encodable {
 
     init(type: String, requestId: String? = nil, agentVersion: String? = nil, hostName: String? = nil,
          macOSVersion: String? = nil, arch: String? = nil, permissions: Permissions? = nil,
+         stageManagerEnabled: Bool? = nil,
          apps: [GuestApp]? = nil, activePid: Int32? = nil, windows: [GuestWindow]? = nil,
          windowId: UInt32? = nil, ts: Int64? = nil, code: String? = nil, message: String? = nil,
          cursor: String? = nil) {
@@ -106,6 +108,7 @@ struct AgentMessage: Encodable {
         self.macOSVersion = macOSVersion
         self.arch = arch
         self.permissions = permissions
+        self.stageManagerEnabled = stageManagerEnabled
         self.apps = apps
         self.activePid = activePid
         self.windows = windows

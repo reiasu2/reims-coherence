@@ -63,7 +63,8 @@ func TestMessageWireFormat(t *testing.T) {
 		msg Message
 		raw string
 	}{
-		{&Hello{AgentInfo{"0.1.0", "macOS", "15.4", "x86_64", Permissions{true, true}}}, `{"type":"hello","agentVersion":"0.1.0","hostName":"macOS","macOSVersion":"15.4","arch":"x86_64","permissions":{"screenRecording":true,"accessibility":true}}`},
+		{&Hello{AgentInfo{AgentVersion: "0.1.0", HostName: "macOS", MacOSVersion: "15.4", Arch: "x86_64", Permissions: Permissions{true, true}}}, `{"type":"hello","agentVersion":"0.1.0","hostName":"macOS","macOSVersion":"15.4","arch":"x86_64","permissions":{"screenRecording":true,"accessibility":true}}`},
+		{&Hello{AgentInfo{AgentVersion: "0.1.12", HostName: "macOS", MacOSVersion: "26.7", Arch: "x86_64", Permissions: Permissions{true, true}, StageManagerEnabled: true}}, `{"type":"hello","agentVersion":"0.1.12","hostName":"macOS","macOSVersion":"26.7","arch":"x86_64","permissions":{"screenRecording":true,"accessibility":true},"stageManagerEnabled":true}`},
 		{&AppsSnapshot{"list", []GuestApp{{"com.apple.Safari", "Safari", "/Applications/Safari.app", ""}}}, `{"type":"apps_snapshot","requestId":"list","apps":[{"bundleId":"com.apple.Safari","name":"Safari","path":"/Applications/Safari.app"}]}`},
 		{&WindowsSnapshot{ActivePID: 123, Windows: []GuestWindow{}}, `{"type":"windows_snapshot","activePid":123,"windows":[]}`},
 		{&WindowClosed{42}, `{"type":"window_closed","windowId":42}`},

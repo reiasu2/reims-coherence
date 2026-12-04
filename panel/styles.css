@@ -1061,6 +1061,13 @@ html, body {
   word-break: break-word;
 }
 
+.coh-tip-text {
+  margin-top: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+
 .coh-row-ctrl {
   flex-shrink: 0;
 }

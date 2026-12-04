@@ -41,6 +41,8 @@
       requestPermissions: '请求权限',
       requestingPermissions: '正在请求…',
       permissionsRequested: '已向 macOS 助手发送权限请求，请在 macOS 弹窗或系统设置中授予权限。',
+      stageManagerTitle: '检测到 macOS 已开启「台前调度」（Stage Manager）',
+      stageManagerDesc: '台前调度会把切换后的后台应用缩成侧边栏 3D 缩略图，导致未聚焦窗口暂停刷新。建议在 macOS「控制中心 / 系统设置 → 桌面与程序坞」中关闭台前调度，或按住 Shift 将常用应用合并到同一窗口组（已开启防缩小保护，窗口不会再缩成小窗）。',
       installGuideTitle: '在 macOS 虚拟机中安装助手',
       installGuideTitleConnected: '查看 macOS 助手安装命令',
       installGuideDesc: '在 macOS 终端中执行下方一键安装命令，安装并启动本地 Coherence 助手后将自动建立连接。',
@@ -137,6 +139,8 @@
       settingWinToCmdDesc: '仅在融合窗口处于前台时拦截 Win 键并作为 macOS Command（⌘）发送，切回 Windows 桌面立即恢复正常。',
       settingsSaving: '正在保存…',
       settingsSaved: '已保存',
+      settingsStageManagerTitle: '多窗口与 macOS 台前调度说明',
+      settingsStageManagerDesc: '若同时弹出微信、Telegram 等多个窗口，建议关闭 macOS 的「台前调度」（控制中心 → 台前调度），或在台前调度中按住 Shift 将这些应用合并到同一窗口组，避免后台窗口被 macOS 缩成侧边栏缩略图而暂停刷新。',
     },
     'en-US': {
       title: 'macOS Coherence',
@@ -160,6 +164,8 @@
       requestPermissions: 'Request Permissions',
       requestingPermissions: 'Requesting…',
       permissionsRequested: 'Permission prompt requested on macOS. Approve it in macOS System Settings.',
+      stageManagerTitle: 'macOS Stage Manager is enabled',
+      stageManagerDesc: 'Stage Manager shrinks background apps into 3D sidebar thumbnails, pausing live updates for unfocused windows. Turn off Stage Manager in macOS Control Center (or System Settings → Desktop & Dock), or Shift-click apps in macOS to group them on one stage (shrink protection is active).',
       installGuideTitle: 'Install Agent in macOS VM',
       installGuideTitleConnected: 'View macOS Agent Install Command',
       installGuideDesc: 'Run this one-line command in macOS Terminal to install and start the local Coherence agent.',
@@ -256,6 +262,8 @@
       settingWinToCmdDesc: 'Intercept the Win key as macOS Command (⌘) only while a Coherence window is focused; Windows desktop shortcuts work normally elsewhere.',
       settingsSaving: 'Saving…',
       settingsSaved: 'Saved',
+      settingsStageManagerTitle: 'Multi-window & macOS Stage Manager',
+      settingsStageManagerDesc: 'When popping out multiple apps at once, turn off macOS Stage Manager (Control Center → Stage Manager) or Shift-click apps in macOS to group them on the same stage so background windows keep updating live.',
     },
   };
 
@@ -735,6 +743,7 @@
       },
 
       requestingPermissions: false,
+      stageManagerDismissed: false,
       launchingKey: '',
       busyWindowIds: new Set(),
       savingSettings: false,
@@ -868,6 +877,11 @@
       notify();
     }
 
+    function dismissStageManager() {
+      state.stageManagerDismissed = true;
+      notify();
+    }
+
     function invokeCommand(command, args) {
       return bridge.call('command.invoke', {
         command,
@@ -890,6 +904,9 @@
       const nextConnected = Boolean(res && res.connected);
       state.connected = nextConnected;
       state.agent = (res && res.agent && typeof res.agent === 'object') ? res.agent : null;
+      if (!nextConnected || !(state.agent && state.agent.stageManagerEnabled)) {
+        state.stageManagerDismissed = false;
+      }
       state.gateway = Object.assign({
         port: 0,
         hostForGuest: '10.0.2.2',
@@ -1856,6 +1873,16 @@
         permBtn.textContent = state.requestingPermissions ? t('requestingPermissions') : t('requestPermissions');
       }
 
+      // Stage Manager warning banner
+      const stageManagerActive = Boolean(
+        state.connected
+        && state.agent
+        && state.agent.stageManagerEnabled,
+      );
+      setHidden(el('stage-manager-banner'), !stageManagerActive || state.stageManagerDismissed);
+      setText(el('stage-manager-title'), t('stageManagerTitle'));
+      setText(el('stage-manager-desc'), t('stageManagerDesc'));
+
       // Install guide card
       const installDetails = el('install-details');
       if (installDetails) {
@@ -2122,6 +2149,7 @@
       on('btn-error-dismiss', 'click', () => { clearError(); });
       on('btn-feedback-dismiss', 'click', () => { clearFeedback(); });
       on('btn-request-permissions', 'click', () => { void requestPermissions(); });
+      on('btn-dismiss-stage-manager', 'click', () => { dismissStageManager(); });
       on('btn-copy-install', 'click', () => { void copyInstallCommand(); });
       on('btn-type-install', 'click', () => { void typeInstallCommand(); });
       on('select-install-vm', 'change', (e) => {
@@ -2213,6 +2241,7 @@
       retryLastAction,
       clearError,
       clearFeedback,
+      dismissStageManager,
       requestPermissions,
       copyInstallCommand,
       refreshVms,

@@ -605,6 +605,105 @@ func TestWindowFollowingCallbacksAndDisconnect(t *testing.T) {
 	equal(t, f.host.OpenWindowIDs(), []uint32{})
 }
 
+func TestIsStageManagerThumbnail(t *testing.T) {
+	for _, tt := range []struct {
+		name                       string
+		prevW, prevH, nextW, nextH int
+		want                       bool
+	}{
+		{"minimum previous size and half scale", 320, 220, 160, 110, true},
+		{"maximum thumbnail size and half scale", 520, 360, 260, 180, true},
+		{"minimum positive thumbnail size", 320, 220, 1, 1, true},
+		{"previous width below minimum", 319, 220, 140, 100, false},
+		{"previous height below minimum", 320, 219, 140, 100, false},
+		{"zero thumbnail width", 320, 220, 0, 100, false},
+		{"negative thumbnail height", 320, 220, 140, -1, false},
+		{"thumbnail width above maximum", 1000, 700, 261, 180, false},
+		{"thumbnail height above maximum", 1000, 700, 260, 181, false},
+		{"thumbnail wider than half", 320, 220, 161, 110, false},
+		{"thumbnail taller than half", 320, 220, 160, 111, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			equal(t, isStageManagerThumbnail(tt.prevW, tt.prevH, tt.nextW, tt.nextH), tt.want)
+		})
+	}
+}
+
+func TestStageManagerKeepsWindowGeometryAndFreezesFrames(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	f.send(protocol.Hello{AgentInfo: protocol.AgentInfo{StageManagerEnabled: true}})
+	w := protocol.GuestWindow{ID: 1, PID: 12, IsMain: true, Title: "Main", X: 50, Y: 65, Width: 1000, Height: 700}
+	f.snapshot(1, w)
+	f.openWindowForTest(w.ID, w.PID)
+	full := f.host.spec(w.ID)
+	equal(t, f.invoke("status", "{}")["agent"], &protocol.AgentInfo{StageManagerEnabled: true})
+
+	sendFrame := func(width, height uint32, payload byte) protocol.FramePacket {
+		t.Helper()
+		frame := protocol.FramePacket{WindowID: w.ID, Width: width, Height: height, Format: protocol.FrameFormatPNG, Payload: []byte{payload}}
+		if err := f.agent.WriteMessage(ws.Binary, protocol.EncodeFrame(frame)); err != nil {
+			t.Fatal(err)
+		}
+		return frame
+	}
+	first := sendFrame(1000, 700, 1)
+	equal(t, f.waitForFrames(1), []protocol.FramePacket{first})
+
+	thumbnail := w
+	thumbnail.Title, thumbnail.X, thumbnail.Y, thumbnail.Width, thumbnail.Height = "Parked", 0, 110, 140, 120
+	func() {
+		f.frameMu.Lock()
+		defer f.frameMu.Unlock()
+		sendFrame(140, 120, 2)
+		f.snapshot(2, thumbnail)
+		parked := full
+		parked.Title = thumbnail.Title
+		f.waitForHost(func() bool { return f.host.spec(w.ID) == parked })
+
+		// The cursor message confirms the reader handled the preceding frame.
+		sendFrame(140, 120, 3)
+		f.send(protocol.CursorChanged{Cursor: "crosshair"})
+		select {
+		case cursor := <-f.host.cursorChanged:
+			equal(t, cursor, "crosshair")
+		case <-f.ctx.Done():
+			t.Fatal(f.ctx.Err())
+		}
+		f.mu.Lock()
+		queued := len(f.frameOrder)
+		f.mu.Unlock()
+		equal(t, queued, 0)
+	}()
+	equal(t, f.waitForFrames(0), []protocol.FramePacket{first})
+
+	f.snapshot(3, w)
+	f.waitForHost(func() bool { return f.host.spec(w.ID) == full })
+	resumed := sendFrame(1000, 700, 4)
+	equal(t, f.waitForFrames(2), []protocol.FramePacket{first, resumed})
+
+	f.snapshot(4, thumbnail)
+	f.waitForHost(func() bool { return f.host.spec(w.ID).Title == thumbnail.Title })
+	f.send(protocol.Hello{AgentInfo: protocol.AgentInfo{StageManagerEnabled: false}})
+	f.waitForHost(func() bool { return f.host.spec(w.ID).Width == int(thumbnail.Width) })
+}
+
+func TestWindowResizesWhenStageManagerIsDisabled(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	f.send(protocol.Hello{AgentInfo: protocol.AgentInfo{StageManagerEnabled: false}})
+	w := protocol.GuestWindow{ID: 1, PID: 12, IsMain: true, Width: 1000, Height: 700}
+	f.snapshot(1, w)
+	f.openWindowForTest(w.ID, w.PID)
+
+	w.Width, w.Height = 200, 150
+	f.snapshot(2, w)
+	f.waitForHost(func() bool {
+		spec := f.host.spec(w.ID)
+		return spec.Width == 200 && spec.Height == 150
+	})
+}
+
 func TestWindowCommandsRespectGuestRejectionAndDisappearance(t *testing.T) {
 	f := newFixture(t)
 	f.connect()

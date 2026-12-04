@@ -82,6 +82,7 @@ final class AgentConnection {
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
     private var permissions = readPermissions()
+    private var stageManagerEnabled = readStageManagerEnabled()
     private var catalog: WindowCatalog?
     private var subscriptions: [UInt32: Subscription] = [:]
     private var lastSentCursor: String?
@@ -134,7 +135,7 @@ final class AgentConnection {
         let version = ProcessInfo.processInfo.operatingSystemVersion
         return AgentMessage(type: "hello", agentVersion: AgentMain.version, hostName: ProcessInfo.processInfo.hostName,
                             macOSVersion: "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)",
-                            arch: architecture, permissions: permissions)
+                            arch: architecture, permissions: permissions, stageManagerEnabled: stageManagerEnabled)
     }
 
     private func send(_ message: some Encodable) async throws {
@@ -336,8 +337,10 @@ final class AgentConnection {
         while !Task.isCancelled {
             try await sendCursorChange()
             let currentPermissions = readPermissions()
-            if currentPermissions != permissions {
+            let currentStageManager = readStageManagerEnabled()
+            if currentPermissions != permissions || currentStageManager != stageManagerEnabled {
                 updatePermissions(currentPermissions)
+                stageManagerEnabled = currentStageManager
                 try await send(hello())
             }
             let revision = subscriptionRevision
@@ -576,4 +579,8 @@ private func checkSubscriptionDeadline(_ deadline: DispatchTime?) throws {
 
 private func readPermissions() -> Permissions {
     Permissions(screenRecording: CGPreflightScreenCaptureAccess(), accessibility: AXIsProcessTrusted())
+}
+
+private func readStageManagerEnabled() -> Bool {
+    UserDefaults(suiteName: "com.apple.WindowManager")?.bool(forKey: "GloballyEnabled") == true
 }
