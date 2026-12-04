@@ -58,7 +58,7 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     let queue = DispatchQueue(label: "com.reims.coherence.capture", qos: .userInitiated)
     let frames: AsyncStream<Data>
     private let continuation: AsyncStream<Data>.Continuation
-    private let context = CIContext(options: [.workingColorSpace: NSNull()])
+    private let context = CIContext()
     private var spec: CaptureSpec
     private let failure: @Sendable (AgentFailure, CaptureOutput, Bool) -> Void
     private let packetLock = NSLock()

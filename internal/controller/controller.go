@@ -42,6 +42,7 @@ type Controller struct {
 	open          map[uint32]openWindow
 	pendingOpen   map[uint32]struct{}
 	pendingFrames map[uint32]protocol.FramePacket
+	loggedFrames  map[uint32]struct{}
 	focusBlocked  map[uint32]uint64
 	focusAttempt  uint64
 	dismissed     map[uint32]int32
@@ -88,6 +89,7 @@ func startContext(ctx context.Context, data *store.Store, port int, newManager f
 		hostRPC: opts.Host,
 		store:   data, open: make(map[uint32]openWindow), dismissed: make(map[uint32]int32),
 		pendingOpen: make(map[uint32]struct{}), pendingFrames: make(map[uint32]protocol.FramePacket),
+		loggedFrames: make(map[uint32]struct{}),
 		focusBlocked: make(map[uint32]uint64),
 		preferences:  state.Preferences, changed: make(chan struct{}),
 		reconcile: make(chan struct{}, 1), workerDone: make(chan struct{}),
@@ -142,6 +144,7 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 			clear(c.open)
 			clear(c.pendingOpen)
 			clear(c.pendingFrames)
+			clear(c.loggedFrames)
 			clear(c.focusBlocked)
 			clear(c.dismissed)
 			c.signalWindows()
@@ -189,11 +192,16 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 				return
 			}
 			_, open := c.open[frame.WindowID]
+			logFirst := false
+			if open {
+				if _, seen := c.loggedFrames[frame.WindowID]; !seen {
+					c.loggedFrames[frame.WindowID] = struct{}{}
+					logFirst = true
+				}
+			}
 			c.mu.Unlock()
 			if open {
-				c.frameMu.Lock()
-				defer c.frameMu.Unlock()
-				report(c.host.PushFrame(frame))
+				c.pushFrame(frame, logFirst)
 			}
 		},
 	}
@@ -206,6 +214,17 @@ func (c *Controller) signalWindows() {
 	case c.reconcile <- struct{}{}:
 	default:
 	}
+}
+
+func (c *Controller) pushFrame(frame protocol.FramePacket, logFirst bool) {
+	c.frameMu.Lock()
+	defer c.frameMu.Unlock()
+	err := c.host.PushFrame(frame)
+	if logFirst && err == nil {
+		log.Printf("Coherence: first frame window=%d %dx%d fmt=%d bytes=%d scale=%d",
+			frame.WindowID, frame.Width, frame.Height, frame.Format, len(frame.Payload), frame.ScaleMilli)
+	}
+	report(err)
 }
 
 func report(err error) {
@@ -525,9 +544,21 @@ func (c *Controller) subscribeWindow(ctx context.Context, s *bridge.Session, id 
 			}
 		}
 	}
+	logFirst := false
+	if err == nil && buffered {
+		if _, seen := c.loggedFrames[id]; !seen {
+			c.loggedFrames[id] = struct{}{}
+			logFirst = true
+		}
+	}
 	c.mu.Unlock()
 	if err == nil && buffered {
-		report(c.host.PushFrame(frame))
+		pushErr := c.host.PushFrame(frame)
+		if logFirst && pushErr == nil {
+			log.Printf("Coherence: first frame window=%d %dx%d fmt=%d bytes=%d scale=%d",
+				frame.WindowID, frame.Width, frame.Height, frame.Format, len(frame.Payload), frame.ScaleMilli)
+		}
+		report(pushErr)
 	}
 	c.frameMu.Unlock()
 	if err != nil {
@@ -548,6 +579,7 @@ func (c *Controller) removeWindow(ctx context.Context, s *bridge.Session, id uin
 	}
 	c.mu.Lock()
 	delete(c.open, id)
+	delete(c.loggedFrames, id)
 	delete(c.focusBlocked, id)
 	c.mu.Unlock()
 	return s.UnsubscribeWindow(ctx, id)

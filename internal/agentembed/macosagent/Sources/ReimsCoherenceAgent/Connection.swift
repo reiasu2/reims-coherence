@@ -247,6 +247,10 @@ final class AgentConnection {
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(options)
             _ = CGRequestScreenCaptureAccess()
+            if !readPermissions().screenRecording {
+                // Trigger ScreenCaptureKit TCC registration so the app appears in Screen Recording settings.
+                _ = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+            }
             let current = readPermissions()
             updatePermissions(current)
             if !current.screenRecording || !current.accessibility {
