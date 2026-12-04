@@ -362,7 +362,7 @@ func TestSidecarCommands(t *testing.T) {
 
 	opened := f.begin("windows-open", `{"windowId":40,"pid":7}`)
 	subscribe := f.acceptSubscribe()
-	equal(t, subscribe, &protocol.SubscribeWindow{RequestID: subscribe.RequestID, WindowID: 40, PID: 7, FollowPopups: true, MaxFPS: 20, Format: "png"})
+	equal(t, subscribe, &protocol.SubscribeWindow{RequestID: subscribe.RequestID, WindowID: 40, PID: 7, FollowPopups: true, MaxFPS: 30, Format: "png"})
 	equal(t, f.finish(opened)["openWindowIds"], []uint32{40})
 	prefs := protocol.Preferences{WindowStyle: "borderless", InputMode: "passthrough", CtrlToCmd: false}
 	equal(t, f.invoke("settings-update", `{"windowStyle":"borderless","inputMode":"passthrough","ctrlToCmd":false}`)["preferences"], prefs)

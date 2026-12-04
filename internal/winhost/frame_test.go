@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"image"
 	"image/color"
+	"image/draw"
 	"image/jpeg"
 	"image/png"
 	"strings"
@@ -95,6 +96,118 @@ func TestDecodeFrame(t *testing.T) {
 			_, err := decodeFrame(protocol.FramePacket{Width: tc.width, Height: tc.height, ScaleMilli: tc.scale, Format: tc.fmt, Payload: tc.payload})
 			if err == nil {
 				t.Fatal("invalid frame was accepted")
+			}
+		})
+	}
+}
+
+func TestDecodeFrameJPEGColorChannels(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 49, 19))
+	draw.Draw(img, image.Rect(0, 0, 16, 19), image.NewUniform(color.RGBA{R: 255, A: 255}), image.Point{}, draw.Src)
+	draw.Draw(img, image.Rect(16, 0, 32, 19), image.NewUniform(color.RGBA{G: 255, A: 255}), image.Point{}, draw.Src)
+	draw.Draw(img, image.Rect(32, 0, 49, 19), image.NewUniform(color.RGBA{B: 255, A: 255}), image.Point{}, draw.Src)
+	var payload bytes.Buffer
+	if err := jpeg.Encode(&payload, img, &jpeg.Options{Quality: 100}); err != nil {
+		t.Fatal(err)
+	}
+	reference, err := jpeg.Decode(bytes.NewReader(payload.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reference.(*image.YCbCr); !ok {
+		t.Fatalf("reference JPEG decoded as %T, want *image.YCbCr", reference)
+	}
+	b, err := decodeFrame(protocol.FramePacket{
+		Width: 49, Height: 19, ScaleMilli: 1000, Format: protocol.FrameFormatJPEG, Payload: payload.Bytes(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for y := 0; y < b.height; y++ {
+		for x := 0; x < b.width; x++ {
+			r, g, blue, _ := reference.At(x, y).RGBA()
+			want := [4]byte{byte(blue >> 8), byte(g >> 8), byte(r >> 8), 255}
+			if got := [4]byte(b.pixels[(y*b.width+x)*4:]); got != want {
+				t.Fatalf("pixel (%d,%d) = %v, want %v", x, y, got, want)
+			}
+		}
+	}
+	for i, x := range []int{8, 24, 40} {
+		pixel := b.pixels[(9*b.width+x)*4:][:4]
+		for channel := 0; channel < 3; channel++ {
+			if (channel == 2-i && pixel[channel] < 250) || (channel != 2-i && pixel[channel] > 5) {
+				t.Errorf("color band %d has BGRA %v", i, pixel)
+				break
+			}
+		}
+	}
+}
+
+func TestDecodedPNGBGRAReusesPixels(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		alpha byte
+	}{
+		{"RGBA", 255},
+		{"NRGBA", 127},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			img := image.NewNRGBA(image.Rect(0, 0, 2, 1))
+			img.SetNRGBA(0, 0, color.NRGBA{R: 240, G: 30, B: 10, A: tc.alpha})
+			img.SetNRGBA(1, 0, color.NRGBA{R: 20, G: 30, B: 220, A: 255})
+			var payload bytes.Buffer
+			if err := png.Encode(&payload, img); err != nil {
+				t.Fatal(err)
+			}
+			decoded, err := png.Decode(&payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var original []byte
+			switch decoded := decoded.(type) {
+			case *image.RGBA:
+				original = decoded.Pix
+			case *image.NRGBA:
+				original = decoded.Pix
+			default:
+				t.Fatalf("PNG decoded as %T, want a packed RGBA image", decoded)
+			}
+			pixels := decodedBGRA(decoded, 2, 1)
+			if &pixels[0] != &original[0] {
+				t.Fatal("conversion allocated a replacement pixel buffer")
+			}
+			if want := []byte{10, 30, 240, tc.alpha, 220, 30, 20, 255}; !bytes.Equal(pixels, want) {
+				t.Fatalf("BGRA pixels = %v, want %v", pixels, want)
+			}
+		})
+	}
+}
+
+func BenchmarkDecodeFrameImages(b *testing.B) {
+	const width, height = 1920, 1080
+	img := image.NewNRGBA(image.Rect(0, 0, width, height))
+	draw.Draw(img, img.Bounds(), image.NewUniform(color.NRGBA{R: 180, G: 90, B: 50, A: 255}), image.Point{}, draw.Src)
+	for _, tc := range []struct {
+		name   string
+		format uint32
+		encode func(*bytes.Buffer) error
+	}{
+		{"PNG", protocol.FrameFormatPNG, func(out *bytes.Buffer) error { return png.Encode(out, img) }},
+		{"JPEG", protocol.FrameFormatJPEG, func(out *bytes.Buffer) error {
+			return jpeg.Encode(out, img, &jpeg.Options{Quality: 86})
+		}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var payload bytes.Buffer
+			if err := tc.encode(&payload); err != nil {
+				b.Fatal(err)
+			}
+			frame := protocol.FramePacket{Width: width, Height: height, ScaleMilli: 1000, Format: tc.format, Payload: payload.Bytes()}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := decodeFrame(frame); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}

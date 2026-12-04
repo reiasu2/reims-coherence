@@ -427,6 +427,7 @@ final class AgentConnection {
             try await stream.startCapture()
         } catch {
             captures.removeValue(forKey: id)
+            output.finish()
             throw captureError(error, code: "capture_failed")
         }
         if let failure = capture.startupFailure {
@@ -477,7 +478,6 @@ final class AgentConnection {
         for await frame in output.frames {
             guard let capture = captures[id], capture.output === output else { return }
             guard tracked[id] == spec.pid else { continue }
-            let started = DispatchTime.now().uptimeNanoseconds
             do {
                 try await socket.send(.data(frame))
             } catch {
@@ -488,12 +488,6 @@ final class AgentConnection {
                 return
             }
             if captures[id]?.output === output { retries.removeValue(forKey: id) }
-            let interval = 1_000_000_000 / UInt64(capture.spec.maxFPS)
-            let elapsed = DispatchTime.now().uptimeNanoseconds - started
-            if elapsed < interval {
-                do { try await Task.sleep(nanoseconds: interval - elapsed) }
-                catch { return }
-            }
         }
     }
 
@@ -517,6 +511,7 @@ final class AgentConnection {
 
     private func stop(_ capture: WindowCapture) async {
         capture.sender?.cancel()
+        capture.output.finish()
         do { try await capture.stream.stopCapture() }
         catch { logAgentError("Could not stop window \(capture.spec.windowID): \(error.localizedDescription)") }
     }

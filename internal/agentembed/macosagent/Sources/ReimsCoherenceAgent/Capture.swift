@@ -58,14 +58,16 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     let queue = DispatchQueue(label: "com.reims.coherence.capture", qos: .userInitiated)
     let frames: AsyncStream<Data>
     private let continuation: AsyncStream<Data>.Continuation
-    private let context = CIContext()
+    private let context = CIContext(options: [.workingColorSpace: NSNull()])
     private var spec: CaptureSpec
     private let failure: @Sendable (AgentFailure, CaptureOutput, Bool) -> Void
     private let packetLock = NSLock()
     private var lastPacket: Data?
     private var lastFrame: Data?
-    // Only the sample handler mutates this field, on queue.
-    private var encodingFailed = false
+    // Capture and debounce state are confined to queue.
+    private var finished = false
+    private var pendingPNG: DispatchWorkItem?
+    private var pendingImage: CGImage?
 
     init(spec: CaptureSpec, failure: @escaping @Sendable (AgentFailure, CaptureOutput, Bool) -> Void) {
         let channel = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -76,7 +78,20 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        finish()
         failure(captureError(error, code: "capture_failed"), self, true)
+    }
+
+    func finish() {
+        queue.async { self.finishOnQueue() }
+    }
+
+    private func finishOnQueue() {
+        finished = true
+        pendingPNG?.cancel()
+        pendingPNG = nil
+        pendingImage = nil
+        continuation.finish()
     }
 
     var currentSpec: CaptureSpec {
@@ -106,71 +121,91 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     func deliverStaticImage(_ cgImage: CGImage, spec: CaptureSpec) {
         queue.async {
-            guard !self.hasFrame, self.currentSpec == spec else { return }
-            guard let packet = self.encode(cgImage, spec: spec, logicalWidth: spec.size.width) else {
+            guard !self.finished, !self.hasFrame, self.currentSpec == spec else { return }
+            guard let packet = self.encode(cgImage, spec: spec, logicalWidth: spec.size.width, format: .png) else {
                 logAgentError("Fallback screenshot for window \(spec.windowID) failed: Could not encode the image as PNG.")
                 return
             }
-            self.publish(packet)
+            self.publish(packet, spec: spec)
         }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, !encodingFailed, sample.isValid,
+        guard type == .screen, !finished, sample.isValid,
               let attachments = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
                                  as? [[SCStreamFrameInfo: Any]])?.first,
               let rawStatus = attachments[.status] as? Int, let status = SCFrameStatus(rawValue: rawStatus),
               let buffer = sample.imageBuffer,
               status == .complete || status == .started || (status == .idle && !hasFrame) else { return }
 
-        guard let packet = encode(buffer, attachments: attachments) else {
-            encodingFailed = true
-            failure(AgentFailure("capture_failed", "Could not encode the window frame as PNG."), self, false)
+        let spec = currentSpec
+        guard let (image, logicalWidth) = frameImage(buffer, attachments: attachments, spec: spec),
+              let packet = encode(image, spec: spec, logicalWidth: logicalWidth, format: .jpeg) else {
+            finishOnQueue()
+            failure(AgentFailure("capture_failed", "Could not encode the window frame as JPEG."), self, false)
             return
         }
-        publish(packet)
+        publish(packet, spec: spec)
+        pendingPNG?.cancel()
+        pendingImage = image
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let image = self.pendingImage else { return }
+            self.pendingImage = nil
+            self.pendingPNG = nil
+            guard self.currentSpec == spec else { return }
+            guard let packet = self.encode(image, spec: spec, logicalWidth: logicalWidth, format: .png) else {
+                self.finishOnQueue()
+                self.failure(AgentFailure("capture_failed", "Could not encode the static window frame as PNG."), self, false)
+                return
+            }
+            self.publish(packet, spec: spec)
+        }
+        pendingPNG = work
+        queue.asyncAfter(deadline: .now() + .milliseconds(220), execute: work)
     }
 
-    private func publish(_ packet: Data) {
+    private func publish(_ packet: Data, spec: CaptureSpec) {
         packetLock.lock()
         defer { packetLock.unlock() }
-        guard packet != lastFrame else { return }
+        guard self.spec == spec, packet != lastFrame else { return }
         lastPacket = packet
         lastFrame = packet
         continuation.yield(packet)
     }
 
-    private func encode(_ buffer: CVPixelBuffer, attachments: [SCStreamFrameInfo: Any]) -> Data? {
+    private func frameImage(_ buffer: CVPixelBuffer, attachments: [SCStreamFrameInfo: Any],
+                            spec: CaptureSpec) -> (CGImage, CGFloat)? {
         let input = CIImage(cvPixelBuffer: buffer)
         guard let bitmap = context.createCGImage(input, from: input.extent) else { return nil }
-        let spec = currentSpec
         let rect = (attachments[.contentRect] as? NSDictionary).flatMap {
             CGRect(dictionaryRepresentation: $0 as CFDictionary)
         }
         let logicalWidth = rect.flatMap { $0.width > 0 ? $0.width : nil } ?? spec.size.width
         guard let rect, !rect.isEmpty, let surfaceScale = attachments[.scaleFactor] as? CGFloat else {
-            return encode(bitmap, spec: spec, logicalWidth: logicalWidth)
+            return (bitmap, logicalWidth)
         }
         // The frame metadata and CGImage crop both use a top-left origin.
         let bounds = CGRect(x: 0, y: 0, width: bitmap.width, height: bitmap.height)
         let clipped = rect.applying(CGAffineTransform(scaleX: surfaceScale, y: surfaceScale)).integral.intersection(bounds)
-        if clipped == bounds { return encode(bitmap, spec: spec, logicalWidth: logicalWidth) }
+        if clipped == bounds { return (bitmap, logicalWidth) }
         guard let image = bitmap.cropping(to: clipped) else { return nil }
-        return encode(image, spec: spec, logicalWidth: logicalWidth)
+        return (image, logicalWidth)
     }
 
-    private func encode(_ image: CGImage, spec: CaptureSpec, logicalWidth: CGFloat) -> Data? {
+    private func encode(_ image: CGImage, spec: CaptureSpec, logicalWidth: CGFloat, format: UTType) -> Data? {
         let payload = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(payload as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
+        guard let destination = CGImageDestinationCreateWithData(payload as CFMutableData, format.identifier as CFString, 1, nil) else {
             return nil
         }
-        CGImageDestinationAddImage(destination, image, nil)
+        let options = format == .jpeg ? [kCGImageDestinationLossyCompressionQuality as String: 0.86] as CFDictionary : nil
+        CGImageDestinationAddImage(destination, image, options)
         guard CGImageDestinationFinalize(destination) else { return nil }
 
         var packet = Data("RCFR".utf8)
         let effectiveScale = Double(image.width) / Double(logicalWidth)
         let scaleMilli = UInt32((effectiveScale * 1000).rounded())
-        for word in [spec.windowID, UInt32(image.width), UInt32(image.height), 1, scaleMilli, spec.popup ? 1 : 0] {
+        let formatWord: UInt32 = format == .jpeg ? 3 : 1
+        for word in [spec.windowID, UInt32(image.width), UInt32(image.height), formatWord, scaleMilli, spec.popup ? 1 : 0] {
             var bigEndian = word.bigEndian
             withUnsafeBytes(of: &bigEndian) { packet.append(contentsOf: $0) }
         }

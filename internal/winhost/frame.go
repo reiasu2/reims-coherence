@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"image/draw"
 	"image/jpeg"
 	"image/png"
@@ -77,16 +78,51 @@ func decodeFrame(frame protocol.FramePacket) (bitmap, error) {
 		if err != nil {
 			return bitmap{}, fmt.Errorf("decode frame image: %w", err)
 		}
-		rgba := image.NewNRGBA(image.Rect(0, 0, b.width, b.height))
-		draw.Draw(rgba, rgba.Bounds(), img, img.Bounds().Min, draw.Src)
-		b.pixels = rgba.Pix
-		for i := 0; i < len(b.pixels); i += 4 {
-			b.pixels[i], b.pixels[i+2] = b.pixels[i+2], b.pixels[i]
-		}
+		b.pixels = decodedBGRA(img, b.width, b.height)
 	default:
 		return bitmap{}, fmt.Errorf("unknown frame format %d", frame.Format)
 	}
 	return b, nil
+}
+
+func decodedBGRA(img image.Image, width, height int) []byte {
+	stride := width * 4
+	size := stride * height
+	var pixels []byte
+	switch img := img.(type) {
+	case *image.NRGBA:
+		if img.Stride == stride && img.Rect.Min == (image.Point{}) {
+			pixels = img.Pix[:size]
+		}
+	case *image.RGBA:
+		// The PNG and JPEG decoders only return RGBA for opaque images.
+		if img.Stride == stride && img.Rect.Min == (image.Point{}) {
+			pixels = img.Pix[:size]
+		}
+	case *image.YCbCr:
+		pixels := make([]byte, size)
+		bounds := img.Bounds()
+		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+			luma := img.Y[img.YOffset(bounds.Min.X, y):][:width]
+			row := pixels[(y-bounds.Min.Y)*stride:][:stride]
+			for x, yy := range luma {
+				chroma := img.COffset(bounds.Min.X+x, y)
+				r, g, b := color.YCbCrToRGB(yy, img.Cb[chroma], img.Cr[chroma])
+				pixel := row[x*4:][:4]
+				pixel[0], pixel[1], pixel[2], pixel[3] = b, g, r, 255
+			}
+		}
+		return pixels
+	}
+	if pixels == nil {
+		rgba := image.NewNRGBA(image.Rect(0, 0, width, height))
+		draw.Draw(rgba, rgba.Bounds(), img, img.Bounds().Min, draw.Src)
+		pixels = rgba.Pix
+	}
+	for i := 0; i < len(pixels); i += 4 {
+		pixels[i], pixels[i+2] = pixels[i+2], pixels[i]
+	}
+	return pixels
 }
 
 func fitFrameRect(clientWidth, clientHeight, frameWidth, frameHeight int) (dstX, dstY, dstW, dstH int) {

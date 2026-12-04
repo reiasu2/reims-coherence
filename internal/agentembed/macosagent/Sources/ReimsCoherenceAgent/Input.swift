@@ -48,13 +48,34 @@ final class GuestInput {
         guard width > 0, height > 0 else {
             throw AgentFailure("invalid_request", "Window dimensions must be positive.")
         }
+        let displays = NSScreen.screens.compactMap { screen -> (area: CGFloat, visibleRect: CGRect)? in
+            let key = NSDeviceDescriptionKey(rawValue: "NSScreenNumber")
+            guard let id = screen.deviceDescription[key] as? NSNumber else { return nil }
+            let bounds = CGDisplayBounds(id.uint32Value)
+            let overlap = window.bounds.intersection(bounds)
+            guard !overlap.isEmpty else { return nil }
+            let visible = screen.visibleFrame
+            let visibleRect = CGRect(x: bounds.minX + (visible.minX - screen.frame.minX),
+                                     y: bounds.minY + (screen.frame.maxY - visible.maxY),
+                                     width: visible.width, height: visible.height)
+            return (overlap.width * overlap.height, visibleRect)
+        }
+        let visibleRect = displays.max { $0.area < $1.area }?.visibleRect
         do {
             try await WindowAccessibility.control(window) { element in
                 let attribute = kAXSizeAttribute as CFString
                 var settable = DarwinBoolean(false)
                 try check(AXUIElementIsAttributeSettable(element, attribute, &settable), operation: "check resize capability for", window: window)
                 guard settable.boolValue else { return }
-                var size = CGSize(width: width, height: height)
+                if let visibleRect, window.x + width > visibleRect.maxX || window.y + height > visibleRect.maxY {
+                    var position = CGPoint(x: max(visibleRect.minX, min(window.x, visibleRect.maxX - width)),
+                                           y: max(visibleRect.minY, min(window.y, visibleRect.maxY - height)))
+                    if let value = AXValueCreate(.cgPoint, &position) {
+                        _ = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value)
+                    }
+                }
+                var size = CGSize(width: visibleRect.map { min(width, $0.width) } ?? width,
+                                  height: visibleRect.map { min(height, $0.height) } ?? height)
                 guard let value = AXValueCreate(.cgSize, &size) else {
                     throw AgentFailure("resize_failed", "Could not encode the requested window size.")
                 }
