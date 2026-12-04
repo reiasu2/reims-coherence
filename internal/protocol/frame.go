@@ -1,0 +1,45 @@
+package protocol
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+)
+
+func EncodeFrame(f FramePacket) []byte {
+	raw := make([]byte, FrameHeaderBytes+len(f.Payload))
+	copy(raw[:4], FrameMagic)
+	binary.BigEndian.PutUint32(raw[4:8], f.WindowID)
+	binary.BigEndian.PutUint32(raw[8:12], f.Width)
+	binary.BigEndian.PutUint32(raw[12:16], f.Height)
+	binary.BigEndian.PutUint32(raw[16:20], f.Format)
+	binary.BigEndian.PutUint32(raw[20:24], f.ScaleMilli)
+	binary.BigEndian.PutUint32(raw[24:28], f.Flags)
+	copy(raw[FrameHeaderBytes:], f.Payload)
+	return raw
+}
+
+// DecodeFrame returns a payload backed by raw.
+func DecodeFrame(raw []byte) (FramePacket, error) {
+	if len(raw) < FrameHeaderBytes {
+		return FramePacket{}, errors.New("incomplete RCFR header")
+	}
+	if string(raw[:4]) != FrameMagic {
+		return FramePacket{}, errors.New("invalid RCFR magic")
+	}
+	f := FramePacket{
+		WindowID:   binary.BigEndian.Uint32(raw[4:8]),
+		Width:      binary.BigEndian.Uint32(raw[8:12]),
+		Height:     binary.BigEndian.Uint32(raw[12:16]),
+		Format:     binary.BigEndian.Uint32(raw[16:20]),
+		ScaleMilli: binary.BigEndian.Uint32(raw[20:24]),
+		Flags:      binary.BigEndian.Uint32(raw[24:28]),
+		Payload:    raw[FrameHeaderBytes:],
+	}
+	switch f.Format {
+	case FrameFormatPNG, FrameFormatBGRA32, FrameFormatJPEG, FrameFormatZlibBGRA32:
+		return f, nil
+	default:
+		return FramePacket{}, fmt.Errorf("unknown RCFR format %d", f.Format)
+	}
+}

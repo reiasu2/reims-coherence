@@ -1,0 +1,96 @@
+package protocol
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"reflect"
+	"testing"
+)
+
+func TestFrameWireFormat(t *testing.T) {
+	want, err := hex.DecodeString("5243465201020304000004000000030000000003000007d000000001aabb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet := FramePacket{0x01020304, 1024, 768, FrameFormatJPEG, 2000, FrameFlagPopup, []byte{0xaa, 0xbb}}
+	if raw := EncodeFrame(packet); !bytes.Equal(raw, want) {
+		t.Fatalf("encoded frame = %x", raw)
+	}
+	got, err := DecodeFrame(want)
+	if err != nil || !reflect.DeepEqual(packet, got) {
+		t.Fatalf("decoded frame = %+v, %v", got, err)
+	}
+	for _, format := range []uint32{FrameFormatPNG, FrameFormatBGRA32, FrameFormatJPEG, FrameFormatZlibBGRA32} {
+		packet.Format = format
+		got, err := DecodeFrame(EncodeFrame(packet))
+		if err != nil || got.Format != format {
+			t.Fatalf("format %d: %+v, %v", format, got, err)
+		}
+	}
+}
+
+func TestDecodeFrameRejectsInvalidHeader(t *testing.T) {
+	for _, raw := range [][]byte{
+		nil,
+		[]byte(FrameMagic),
+		make([]byte, FrameHeaderBytes),
+		EncodeFrame(FramePacket{Format: 5}),
+	} {
+		if _, err := DecodeFrame(raw); err == nil {
+			t.Errorf("accepted %x", raw)
+		}
+	}
+}
+
+func TestMessageWireFormat(t *testing.T) {
+	for _, tc := range []struct {
+		msg Message
+		raw string
+	}{
+		{&Hello{AgentInfo{"0.1.0", "macOS", "15.4", "x86_64", Permissions{true, true}}}, `{"type":"hello","agentVersion":"0.1.0","hostName":"macOS","macOSVersion":"15.4","arch":"x86_64","permissions":{"screenRecording":true,"accessibility":true}}`},
+		{&AppsSnapshot{"list", []GuestApp{{"com.apple.Safari", "Safari", "/Applications/Safari.app", ""}}}, `{"type":"apps_snapshot","requestId":"list","apps":[{"bundleId":"com.apple.Safari","name":"Safari","path":"/Applications/Safari.app"}]}`},
+		{&WindowsSnapshot{ActivePID: 123, Windows: []GuestWindow{}}, `{"type":"windows_snapshot","activePid":123,"windows":[]}`},
+		{&WindowClosed{42}, `{"type":"window_closed","windowId":42}`},
+		{&Pong{1733300000}, `{"type":"pong","ts":1733300000}`},
+		{&Error{"launch", "failed", "error text"}, `{"type":"error","requestId":"launch","code":"failed","message":"error text"}`},
+		{&Ping{1733300000}, `{"type":"ping","ts":1733300000}`},
+		{&ListApps{"list", true}, `{"type":"list_apps","requestId":"list","includeIcons":true}`},
+		{&LaunchApp{"launch", "com.apple.Safari", "", []string{}}, `{"type":"launch_app","requestId":"launch","bundleId":"com.apple.Safari","path":"","args":[]}`},
+		{&ListWindows{"list"}, `{"type":"list_windows","requestId":"list"}`},
+		{&SubscribeWindow{42, 123, true, 20, "png"}, `{"type":"subscribe_window","windowId":42,"pid":123,"followPopups":true,"maxFps":20,"format":"png"}`},
+		{&UnsubscribeWindow{42}, `{"type":"unsubscribe_window","windowId":42}`},
+		{&FocusWindow{42, 123}, `{"type":"focus_window","windowId":42,"pid":123}`},
+		{&ResizeWindow{42, 123, 1024, 768}, `{"type":"resize_window","windowId":42,"pid":123,"width":1024,"height":768}`},
+		{&CloseWindow{42, 123}, `{"type":"close_window","windowId":42,"pid":123}`},
+		{&InputMouse{MouseEvent{WindowID: 42, PID: 123, Kind: "down", X: 120.5, Y: 80, Button: "left", ClickCount: 1}}, `{"type":"input_mouse","windowId":42,"pid":123,"kind":"down","x":120.5,"y":80,"button":"left","clickCount":1}`},
+		{&InputKey{KeyEvent{42, 123, "down", 67, "c", []string{"cmd"}}}, `{"type":"input_key","windowId":42,"pid":123,"kind":"down","vkCode":67,"text":"c","modifiers":["cmd"]}`},
+		{&InputText{TextEvent{42, 123, "你好"}}, `{"type":"input_text","windowId":42,"pid":123,"text":"你好"}`},
+		{&RequestPermissions{}, `{"type":"request_permissions"}`},
+	} {
+		t.Run(tc.msg.messageType(), func(t *testing.T) {
+			raw, err := EncodeMessage(tc.msg)
+			if err != nil || string(raw) != tc.raw {
+				t.Fatalf("encoded %s, %v", raw, err)
+			}
+			got, err := DecodeMessage([]byte(tc.raw))
+			if err != nil || !reflect.DeepEqual(got, tc.msg) {
+				t.Fatalf("decoded %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestMessageRejectsInvalidEnvelope(t *testing.T) {
+	for _, raw := range []string{`{`, `null`, `[]`, `{}`, `{"type":"unknown"}`, `{"type":"ping","ts":"now"}`, `{"type":"window_closed","windowId":-1}`} {
+		if _, err := DecodeMessage([]byte(raw)); err == nil {
+			t.Errorf("accepted %s", raw)
+		}
+	}
+	if _, err := EncodeMessage((*Hello)(nil)); err == nil {
+		t.Error("encoded a nil message")
+	}
+	if raw, err := json.Marshal(CustomApp{ID: "one", Name: "Safari"}); err != nil || string(raw) != `{"id":"one","name":"Safari"}` {
+		t.Fatalf("custom app = %s, %v", raw, err)
+	}
+}

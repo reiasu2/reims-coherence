@@ -1,0 +1,122 @@
+{
+  "schema": 1,
+  "id": "reims.coherence",
+  "version": "0.1.0-alpha.1",
+  "name": {
+    "en-US": "macOS Coherence",
+    "zh-CN": "macOS 应用融合"
+  },
+  "description": {
+    "en-US": "Open and control individual macOS app windows on the Windows desktop.",
+    "zh-CN": "在 Windows 桌面打开并操作独立的 macOS 应用窗口。"
+  },
+  "publisher": "reiasu2",
+  "engines": {
+    "pluginApi": "^1.2.0",
+    "uiApi": "^2.1.0",
+    "bridgeApi": "^1.0.0"
+  },
+  "platforms": [
+    "windows-x64"
+  ],
+  "entry": {
+    "sidecar": "bin/reims-coherence.exe",
+    "panelDir": "panel"
+  },
+  "permissions": [
+    "ui:slot",
+    "vm:read"
+  ],
+  "contributes": {
+    "views": [
+      {
+        "id": "coherence",
+        "title": {
+          "en-US": "macOS Coherence",
+          "zh-CN": "macOS 应用融合"
+        },
+        "location": "sidebar",
+        "entry": "panel/index.html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "status",
+        "title": {
+          "en-US": "Coherence status",
+          "zh-CN": "应用融合状态"
+        }
+      },
+      {
+        "id": "apps-list",
+        "title": {
+          "en-US": "List apps",
+          "zh-CN": "列出应用"
+        }
+      },
+      {
+        "id": "apps-pin",
+        "title": {
+          "en-US": "Update pinned apps",
+          "zh-CN": "更新收藏应用"
+        }
+      },
+      {
+        "id": "apps-custom-save",
+        "title": {
+          "en-US": "Save custom app",
+          "zh-CN": "保存自定义应用"
+        }
+      },
+      {
+        "id": "apps-custom-delete",
+        "title": {
+          "en-US": "Delete custom app",
+          "zh-CN": "删除自定义应用"
+        }
+      },
+      {
+        "id": "apps-launch",
+        "title": {
+          "en-US": "Launch app",
+          "zh-CN": "启动应用"
+        }
+      },
+      {
+        "id": "windows-list",
+        "title": {
+          "en-US": "List windows",
+          "zh-CN": "列出窗口"
+        }
+      },
+      {
+        "id": "windows-open",
+        "title": {
+          "en-US": "Open window",
+          "zh-CN": "弹出窗口"
+        }
+      },
+      {
+        "id": "windows-close",
+        "title": {
+          "en-US": "Close window",
+          "zh-CN": "关闭窗口"
+        }
+      },
+      {
+        "id": "settings-update",
+        "title": {
+          "en-US": "Update preferences",
+          "zh-CN": "更新偏好设置"
+        }
+      },
+      {
+        "id": "permissions-request",
+        "title": {
+          "en-US": "Request permissions",
+          "zh-CN": "请求权限"
+        }
+      }
+    ]
+  }
+}
