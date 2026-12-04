@@ -11,6 +11,12 @@
     "zh-CN": "在 Windows 桌面打开并操作独立的 macOS 应用窗口。"
   },
   "publisher": "reiasu2",
+  "license": "MIT",
+  "homepage": "https://github.com/reiasu2/reims-coherence",
+  "icon": {
+    "tone": "indigo",
+    "svg": "icon.svg"
+  },
   "engines": {
     "pluginApi": "^1.2.0",
     "uiApi": "^2.1.0",
@@ -34,7 +40,9 @@
       "zh-CN": "macOS 应用融合"
     },
     "x-group": "collaboration",
-    "x-order": ["allow_ai_access"],
+    "x-order": [
+      "allow_ai_access"
+    ],
     "properties": {
       "allow_ai_access": {
         "type": "boolean",
