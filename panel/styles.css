@@ -5,7 +5,7 @@
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
   --font-mono: "SF Mono", "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
 
-  --surface-0: #ffffff;
+  --surface-0: transparent;
   --surface-1: #f5f6f8;
   --surface-card: #ffffff;
   --surface-input: #ffffff;
@@ -55,7 +55,7 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --surface-0: #1b1c20;
+  --surface-0: transparent;
   --surface-1: rgba(255, 255, 255, 0.048);
   --surface-card: rgba(255, 255, 255, 0.036);
   --surface-input: rgba(0, 0, 0, 0.28);
@@ -99,6 +99,54 @@
   --seg-thumb: #3c3e47;
 }
 
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --surface-0: transparent;
+    --surface-1: rgba(255, 255, 255, 0.048);
+    --surface-card: rgba(255, 255, 255, 0.036);
+    --surface-input: rgba(0, 0, 0, 0.28);
+    --surface-hover: rgba(255, 255, 255, 0.075);
+    --surface-active: rgba(255, 255, 255, 0.12);
+    --surface-code: rgba(0, 0, 0, 0.36);
+    --border: rgba(255, 255, 255, 0.09);
+    --border-strong: rgba(255, 255, 255, 0.17);
+    --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.24);
+    --shadow-btn: 0 1px 2px rgba(0, 0, 0, 0.32);
+
+    --text: #f5f5f7;
+    --text-2: #c2c2ca;
+    --text-3: #92929c;
+
+    --accent: #0a84ff;
+    --accent-hover: #2492ff;
+    --accent-text: #ffffff;
+    --accent-soft: rgba(10, 132, 255, 0.20);
+    --accent-soft-text: #64b0ff;
+    --focus-ring: 0 0 0 3px rgba(10, 132, 255, 0.42);
+
+    --ok-dot: #30d158;
+    --ok-soft: rgba(48, 209, 88, 0.16);
+    --ok-border: rgba(48, 209, 88, 0.32);
+    --ok-text: #30d158;
+
+    --warn-dot: #ffd60a;
+    --warn-soft: rgba(255, 214, 10, 0.14);
+    --warn-border: rgba(255, 214, 10, 0.30);
+    --warn-text: #ffd60a;
+
+    --danger: #ff453a;
+    --danger-soft: rgba(255, 69, 58, 0.15);
+    --danger-border: rgba(255, 69, 58, 0.34);
+    --danger-text: #ff8b83;
+
+    --info-soft: rgba(10, 132, 255, 0.16);
+    --info-border: rgba(10, 132, 255, 0.34);
+    --star-active: #ffd60a;
+    --seg-thumb: #3c3e47;
+  }
+}
+
 *, *::before, *::after {
   box-sizing: border-box;
 }
@@ -106,7 +154,7 @@
 html, body {
   margin: 0;
   padding: 0;
-  background: var(--surface-0);
+  background: transparent;
   color: var(--text);
   font-family: var(--font-sans);
   font-size: 13px;

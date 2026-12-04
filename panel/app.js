@@ -526,14 +526,30 @@
         return;
       }
       if (msg.type === 'reims:theme') {
-        emitEvent('theme.changed', { appearance: msg.appearance, tokens: msg.tokens });
-        if (msg.locale) {
-          emitEvent('locale.changed', { locale: msg.locale, dir: msg.dir });
+        emitEvent('theme.changed', {
+          appearance: msg.appearance,
+          tokens: msg.tokens,
+          locale: msg.locale,
+          dir: msg.dir,
+          messages: msg.messages,
+        });
+        if (msg.locale || msg.dir || msg.messages) {
+          emitEvent('locale.changed', {
+            locale: msg.locale,
+            dir: msg.dir,
+            messages: msg.messages,
+          });
         }
         return;
       }
-      if (msg.type === 'reims:i18n' && msg.locale) {
-        emitEvent('locale.changed', { locale: msg.locale, dir: msg.dir });
+      if (msg.type === 'reims:i18n') {
+        if (msg.locale || msg.dir || msg.messages) {
+          emitEvent('locale.changed', {
+            locale: msg.locale,
+            dir: msg.dir,
+            messages: msg.messages,
+          });
+        }
       }
     }
 

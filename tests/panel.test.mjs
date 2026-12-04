@@ -441,12 +441,29 @@ test('static panel assets obey Reims-Go L4 sandbox security rules', () => {
     assert.equal(/https?:\/\//i.test(content), false, `${name} must not reference external http(s) URLs`);
   }
 
-  // No inline event handlers or inline scripts in HTML
-  assert.equal(/\son[a-z]+\s*=/i.test(html), false, 'index.html must not contain inline event handlers');
-  const inlineScriptTagRe = new RegExp('<' + 'script(?![^>]*\\bsrc=)', 'i');
-  assert.equal(inlineScriptTagRe.test(html), false, 'index.html must not contain inline script tags');
+  // No inline event handlers in HTML markup (check outside inline style / script blocks)
+  const styleBlockRe = new RegExp('<style id="coh-inline-styles">\\r?\\n([\\s\\S]*?)\\r?\\n\\s*</style>');
+  const scriptBlockRe = new RegExp('<' + 'script>\\r?\\n([\\s\\S]*?)\\r?\\n\\s*</' + 'script>');
+  const styleMatch = html.match(styleBlockRe);
+  const scriptMatch = html.match(scriptBlockRe);
+  assert.ok(styleMatch, 'index.html must contain inline <style id="coh-inline-styles">');
+  assert.ok(scriptMatch, 'index.html must contain inline script block');
 
-  // No dynamic code execution in JS
+  // Verify self-contained inlining: no external stylesheet/script refs and exact sync with authoritative sources
+  assert.equal(/<link\b[^>]*rel=["']stylesheet["']/i.test(html), false, 'index.html must not load external stylesheets');
+  const externalScriptRe = new RegExp('<' + 'script\\b[^>]*\\bsrc=', 'i');
+  assert.equal(externalScriptRe.test(html), false, 'index.html must not load external script files');
+
+  const norm = (s) => s.replace(/\r\n/g, '\n').trim();
+  assert.equal(norm(styleMatch[1]), norm(css), 'inline <style id="coh-inline-styles"> must stay in sync with panel/styles.css');
+  assert.equal(norm(scriptMatch[1]), norm(js), 'inline script block must stay in sync with panel/app.js');
+
+  const htmlMarkupOnly = html.replace(styleBlockRe, '').replace(scriptBlockRe, '');
+  assert.equal(/\son[a-z]+\s*=/i.test(htmlMarkupOnly), false, 'index.html must not contain inline event handlers');
+
+  // No dynamic code execution or closing script tag in JS
+  const closingScriptRe = new RegExp('</' + 'script', 'i');
+  assert.equal(closingScriptRe.test(js), false, 'app.js must not contain closing script tag');
   const dynamicExecRe = new RegExp('\\b' + 'ev' + 'al\\s*\\(');
   assert.equal(dynamicExecRe.test(js), false, 'app.js must not invoke dynamic code evaluation');
   const dynamicFnRe = new RegExp('\\bnew\\s+' + 'Func' + 'tion\\b');
@@ -603,6 +620,34 @@ test('connected state, missing permissions banner, permissions-request, theme an
   assert.equal(doc.getElementById('conn-badge-text').textContent, 'macOS Agent Connected');
   assert.equal(doc.getElementById('meta-popped').textContent, '1 popped out');
   assert.match(doc.getElementById('permission-banner-desc').textContent, /Screen Recording/);
+
+  // Direct host handshake messages (reims:theme & reims:i18n) update theme, tokens, and locale immediately
+  host.dispatchFromHost({
+    type: 'reims:theme',
+    appearance: 'light',
+    locale: 'zh-CN',
+    dir: 'ltr',
+    tokens: { '--accent': '#007aff', '--surface-1': '#f5f6f8' },
+    messages: {},
+  });
+  assert.equal(ctrl.getState().appearance, 'light');
+  assert.equal(doc.documentElement.dataset.theme, 'light');
+  assert.equal(doc.documentElement.style.getPropertyValue('--accent'), '#007aff');
+  assert.equal(ctrl.getState().locale, 'zh-CN');
+  assert.equal(doc.documentElement.lang, 'zh-CN');
+  assert.equal(doc.getElementById('conn-badge-text').textContent, '已连接 macOS 助手');
+
+  host.dispatchFromHost({
+    type: 'reims:i18n',
+    locale: 'en-US',
+    dir: 'rtl',
+    messages: {},
+  });
+  assert.equal(ctrl.getState().locale, 'en-US');
+  assert.equal(ctrl.getState().dir, 'rtl');
+  assert.equal(doc.documentElement.lang, 'en-US');
+  assert.equal(doc.documentElement.dir, 'rtl');
+  assert.equal(doc.getElementById('conn-badge-text').textContent, 'macOS Agent Connected');
 
   ctrl.destroy();
   host.bridge.destroy();
