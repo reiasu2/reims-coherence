@@ -7,6 +7,7 @@ import (
 	"log"
 	"maps"
 	"math"
+	"os"
 	"slices"
 	"sync"
 
@@ -202,7 +203,7 @@ func report(err error) {
 func (c *Controller) windowCallbacks() winhost.Callbacks {
 	return winhost.Callbacks{
 		OnFocus: func(id uint32, pid int32) {
-			report(c.focusWindow(id, pid))
+			report(c.focusWindow(id, pid, false))
 		},
 		OnResize: func(id uint32, pid int32, width, height int) {
 			c.withOpenWindow(id, pid, false, func(s *bridge.Session) error {
@@ -221,6 +222,9 @@ func (c *Controller) windowCallbacks() winhost.Callbacks {
 			}
 		},
 		OnMouse: func(ev protocol.MouseEvent) {
+			if ev.Kind == "down" {
+				report(c.focusWindow(ev.WindowID, ev.PID, true))
+			}
 			c.withOpenWindow(ev.WindowID, ev.PID, false, func(s *bridge.Session) error {
 				return s.SendMouse(context.Background(), ev)
 			})
@@ -249,8 +253,12 @@ func (c *Controller) withOpenWindow(id uint32, pid int32, keyboard bool, forward
 	}
 }
 
-func (c *Controller) focusWindow(id uint32, pid int32) error {
+func (c *Controller) focusWindow(id uint32, pid int32, retry bool) error {
 	c.mu.Lock()
+	if retry && c.focusBlocked[id] == 0 {
+		c.mu.Unlock()
+		return nil
+	}
 	_, pending := c.pendingOpen[id]
 	if pending {
 		// The native window can receive focus before its subscription is confirmed.
@@ -264,6 +272,10 @@ func (c *Controller) focusWindow(id uint32, pid int32) error {
 	if c.closed || s == nil || !open || entry.spec.PID != pid {
 		c.mu.Unlock()
 		return nil
+	}
+	if c.agent == nil || !bridge.SupportsFocusAck(c.agent.AgentVersion) {
+		c.mu.Unlock()
+		return s.FocusWindowNoWait(context.Background(), id, pid)
 	}
 	c.focusAttempt++
 	attempt := c.focusAttempt
@@ -477,6 +489,9 @@ func (c *Controller) subscribeWindow(ctx context.Context, s *bridge.Session, id 
 	frame, buffered := c.pendingFrames[id]
 	delete(c.pendingOpen, id)
 	delete(c.pendingFrames, id)
+	_, registered := c.open[id]
+	cleanup := !registered && !open && (errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded))
 	if err == nil {
 		current, exists := c.guestWindow(id, pid)
 		currentOwner := c.windowOwner(current)
@@ -504,6 +519,9 @@ func (c *Controller) subscribeWindow(ctx context.Context, s *bridge.Session, id 
 	if err != nil {
 		if open {
 			return errors.Join(err, c.withdrawWindow(ctx, s, id, pid))
+		}
+		if cleanup {
+			err = errors.Join(err, s.UnsubscribeWindow(context.Background(), id))
 		}
 		return errors.Join(err, c.host.CloseWindow(id))
 	}

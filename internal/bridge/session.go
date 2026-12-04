@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"go/version"
 	"net"
 	"strconv"
 	"sync"
@@ -136,17 +137,23 @@ func (s *Session) deliver(msg protocol.Message) {
 }
 
 func (s *Session) wait(ctx context.Context, reply <-chan protocol.Message) (protocol.Message, error) {
+	var msg protocol.Message
 	select {
-	case msg := <-reply:
-		if failure, ok := msg.(*protocol.Error); ok {
-			return nil, fmt.Errorf("macOS agent %s: %s", failure.Code, failure.Message)
-		}
-		return msg, nil
+	case msg = <-reply:
 	case <-s.done:
-		return nil, ErrDisconnected
+		// The reader can deliver a reply just before observing the disconnect.
+		select {
+		case msg = <-reply:
+		default:
+			return nil, ErrDisconnected
+		}
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+	if failure, ok := msg.(*protocol.Error); ok {
+		return nil, fmt.Errorf("macOS agent %s: %s", failure.Code, failure.Message)
+	}
+	return msg, nil
 }
 
 func request[T protocol.Message](s *Session, ctx context.Context, id string, msg protocol.Message) (T, error) {
@@ -211,6 +218,14 @@ func (s *Session) SubscribeWindow(ctx context.Context, windowID uint32, pid int3
 
 func (s *Session) UnsubscribeWindow(ctx context.Context, id uint32) error {
 	return s.send(ctx, protocol.UnsubscribeWindow{WindowID: id})
+}
+
+func SupportsFocusAck(agentVersion string) bool {
+	return version.Compare("go"+agentVersion, "go0.1.1") >= 0
+}
+
+func (s *Session) FocusWindowNoWait(ctx context.Context, id uint32, pid int32) error {
+	return s.send(ctx, protocol.FocusWindow{WindowID: id, PID: pid})
 }
 
 func (s *Session) FocusWindow(ctx context.Context, id uint32, pid int32) error {

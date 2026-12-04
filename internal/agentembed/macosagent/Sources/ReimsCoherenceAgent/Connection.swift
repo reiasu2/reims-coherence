@@ -15,10 +15,12 @@ private struct CaptureRetry {
 }
 
 private final class CommandQueue: @unchecked Sendable {
+    typealias Entry = (command: Command, enqueuedAt: DispatchTime)
+
     let ready: AsyncStream<Void>
     private let signal: AsyncStream<Void>.Continuation
     private let lock = NSLock()
-    private var pending: [Command] = []
+    private var pending: [Entry] = []
 
     init() {
         let channel = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -29,18 +31,19 @@ private final class CommandQueue: @unchecked Sendable {
     func enqueue(_ command: Command) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if let tail = pending.last, tail.windowId == command.windowId, tail.type == command.type,
+        let entry = (command: command, enqueuedAt: DispatchTime.now())
+        if let tail = pending.last?.command, tail.windowId == command.windowId, tail.type == command.type,
            command.type == "resize_window" || (command.type == "input_mouse" && command.kind == "move" && tail.kind == "move") {
-            pending[pending.count - 1] = command
+            pending[pending.count - 1] = entry
             return true
         }
         guard pending.count < 256 else { return false }
-        pending.append(command)
+        pending.append(entry)
         signal.yield()
         return true
     }
 
-    func dequeue() -> Command? {
+    func dequeue() -> Entry? {
         lock.lock()
         defer { lock.unlock() }
         return pending.isEmpty ? nil : pending.removeFirst()
@@ -63,7 +66,6 @@ final class AgentConnection {
     private var captures: [UInt32: WindowCapture] = [:]
     private var starting: [UInt32: Task<Void, Error>] = [:]
     private var retries: [UInt32: CaptureRetry] = [:]
-    private var confirmedFocusedWindowID: UInt32?
 
     init(socket: URLSessionWebSocketTask) {
         self.socket = socket
@@ -106,7 +108,7 @@ final class AgentConnection {
         let architecture = "x86_64"
         #endif
         let version = ProcessInfo.processInfo.operatingSystemVersion
-        return AgentMessage(type: "hello", agentVersion: "0.1.0", hostName: ProcessInfo.processInfo.hostName,
+        return AgentMessage(type: "hello", agentVersion: AgentMain.version, hostName: ProcessInfo.processInfo.hostName,
                             macOSVersion: "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)",
                             arch: architecture, permissions: permissions)
     }
@@ -147,17 +149,17 @@ final class AgentConnection {
 
     private func process(_ commands: CommandQueue) async throws {
         for await _ in commands.ready {
-            while let command = commands.dequeue() {
+            while let entry = commands.dequeue() {
                 try Task.checkCancellation()
-                try await handle(command)
+                try await handle(entry.command, enqueuedAt: entry.enqueuedAt)
             }
         }
     }
 
-    private func handle(_ command: Command) async throws {
+    private func handle(_ command: Command, enqueuedAt: DispatchTime = .now()) async throws {
         let response: (any Encodable)?
         do {
-            response = try await respond(to: command)
+            response = try await respond(to: command, enqueuedAt: enqueuedAt)
         } catch {
             let code = (error as? AgentFailure)?.code ?? "operation_failed"
             response = AgentMessage(type: "error", requestId: command.requestId, windowId: command.windowId, code: code,
@@ -171,7 +173,7 @@ final class AgentConnection {
         }
     }
 
-    private func respond(to command: Command) async throws -> (any Encodable)? {
+    private func respond(to command: Command, enqueuedAt: DispatchTime) async throws -> (any Encodable)? {
         switch command.type {
         case "ping":
             return AgentMessage(type: "pong", ts: try command.require(command.ts, "ts"))
@@ -186,6 +188,8 @@ final class AgentConnection {
             let current = try await WindowCatalog.scan(accessibility: permissions.accessibility)
             return snapshot(current, requestID: command.requestId)
         case "subscribe_window":
+            let deadline = enqueuedAt + .seconds(5)
+            try checkSubscriptionDeadline(deadline)
             let requestID = try command.require(command.requestId, "requestId")
             let window = try requestedWindow(command, refresh: true)
             let fps = try command.require(command.maxFps, "maxFps")
@@ -197,7 +201,7 @@ final class AgentConnection {
             // The first caller already reports the result of an in-progress attempt.
             while let pending = starting[window.id] { _ = await pending.result }
             try Task.checkCancellation()
-            try await startCapture(spec, subscribing: subscription)
+            try await startCapture(spec, subscribing: (subscription, deadline))
             return CommandAckMessage(requestId: requestID, windowId: window.id)
         case "unsubscribe_window":
             let id = try command.require(command.windowId, "windowId")
@@ -206,9 +210,7 @@ final class AgentConnection {
             tracked.removeValue(forKey: id)
             retries.removeValue(forKey: id)
             input.discardWindow(id)
-            if confirmedFocusedWindowID == id { confirmedFocusedWindowID = nil }
         case "focus_window", "resize_window", "close_window", "input_mouse", "input_key", "input_text":
-            if command.type == "focus_window" { confirmedFocusedWindowID = nil }
             guard permissions.accessibility else {
                 throw AgentFailure("permission_required", "Grant Accessibility permission to control windows and send input.")
             }
@@ -216,7 +218,7 @@ final class AgentConnection {
             let window = try requestedWindow(command, refresh: control)
             switch command.type {
             case "focus_window":
-                try await confirmFocus(window)
+                try await input.focus(window)
                 if let requestID = command.requestId {
                     return CommandAckMessage(requestId: requestID, windowId: window.id)
                 }
@@ -224,18 +226,16 @@ final class AgentConnection {
                 try await input.resize(window, width: command.require(command.width, "width"), height: command.require(command.height, "height"))
             case "close_window":
                 let requestID = try command.require(command.requestId, "requestId")
-                if confirmedFocusedWindowID == window.id { confirmedFocusedWindowID = nil }
                 try await input.close(window)
                 return CommandAckMessage(requestId: requestID, windowId: window.id)
             case "input_mouse":
                 try input.mouse(command, window: window)
-                if command.kind == "down" { confirmedFocusedWindowID = nil }
             case "input_key":
-                if confirmedFocusedWindowID != window.id { try await confirmFocus(window) }
+                try await input.focus(window)
                 try input.key(command, window: window)
             case "input_text":
                 let value = try command.require(command.text, "text")
-                if confirmedFocusedWindowID != window.id { try await confirmFocus(window) }
+                try await input.focus(window)
                 try input.text(value, window: window)
             default: break
             }
@@ -249,12 +249,6 @@ final class AgentConnection {
             throw AgentFailure("unknown_message", "Unsupported message type \(command.type).")
         }
         return nil
-    }
-
-    private func confirmFocus(_ window: GuestWindow) async throws {
-        confirmedFocusedWindowID = nil
-        try await input.focus(window)
-        confirmedFocusedWindowID = window.id
     }
 
     private func requestedWindow(_ command: Command, refresh: Bool) throws -> GuestWindow {
@@ -291,7 +285,6 @@ final class AgentConnection {
 
     private func updatePermissions(_ current: Permissions) {
         if !permissions.screenRecording && current.screenRecording { retries.removeAll() }
-        if !current.accessibility { confirmedFocusedWindowID = nil }
         permissions = current
     }
 
@@ -312,7 +305,6 @@ final class AgentConnection {
         for id in closed {
             subscriptions.removeValue(forKey: id)
             input.discardWindow(id)
-            if confirmedFocusedWindowID == id { confirmedFocusedWindowID = nil }
         }
         let subscribed = windows.compactMap { window in subscription(for: window).map { (window, $0) } }
         tracked = Dictionary(uniqueKeysWithValues: subscribed.map { ($0.0.id, $0.0.pid) })
@@ -348,21 +340,22 @@ final class AgentConnection {
         }
     }
 
-    private func startCapture(_ spec: CaptureSpec, subscribing subscription: Subscription? = nil) async throws {
+    private func startCapture(_ spec: CaptureSpec, subscribing subscription: (rule: Subscription, deadline: DispatchTime)? = nil) async throws {
         let id = spec.windowID
         let task = Task {
             defer { starting.removeValue(forKey: id) }
+            try checkSubscriptionDeadline(subscription?.deadline)
             if captures[id]?.spec != spec || !CGPreflightScreenCaptureAccess() {
                 if let previous = captures.removeValue(forKey: id) { await stop(previous) }
                 do {
-                    try await openCapture(spec)
+                    try await openCapture(spec, deadline: subscription?.deadline)
                 } catch let error as AgentFailure {
                     if tracked[id] == spec.pid { recordCaptureFailure(id, error: error) }
                     throw error
                 }
             }
             if let subscription {
-                subscriptions[id] = subscription
+                subscriptions[id] = subscription.rule
                 subscriptionRevision += 1
                 tracked[id] = spec.pid
                 retries.removeValue(forKey: id)
@@ -376,7 +369,7 @@ final class AgentConnection {
         }
     }
 
-    private func openCapture(_ spec: CaptureSpec) async throws {
+    private func openCapture(_ spec: CaptureSpec, deadline: DispatchTime?) async throws {
         let id = spec.windowID
         guard CGPreflightScreenCaptureAccess() else {
             throw AgentFailure("screen_recording_denied", "Grant Screen Recording permission to share a window.")
@@ -388,6 +381,7 @@ final class AgentConnection {
             throw captureError(error, code: "capture_list_failed")
         }
         try Task.checkCancellation()
+        try checkSubscriptionDeadline(deadline)
         guard let source = content.windows.first(where: { $0.windowID == id && $0.owningApplication?.processID == spec.pid }) else {
             throw AgentFailure("capture_unavailable", "ScreenCaptureKit cannot share window \(id) at the moment.")
         }
@@ -409,6 +403,11 @@ final class AgentConnection {
             captures.removeValue(forKey: id)
             if !failure.stopped { await stop(capture) }
             throw failure.error
+        }
+        if let deadline, DispatchTime.now() >= deadline {
+            captures.removeValue(forKey: id)
+            await stop(capture)
+            throw AgentFailure("subscription_expired", "The window subscription expired before capture was ready.")
         }
     }
 
@@ -476,6 +475,12 @@ final class AgentConnection {
         capture.sender?.cancel()
         do { try await capture.stream.stopCapture() }
         catch { logAgentError("Could not stop window \(capture.spec.windowID): \(error.localizedDescription)") }
+    }
+}
+
+private func checkSubscriptionDeadline(_ deadline: DispatchTime?) throws {
+    if let deadline, DispatchTime.now() >= deadline {
+        throw AgentFailure("subscription_expired", "The window subscription expired before capture was ready.")
     }
 }
 

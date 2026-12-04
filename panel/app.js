@@ -1159,7 +1159,9 @@
       try {
         const res = await invokeCommand('apps-launch', args);
         if (destroyed) return null;
-        lastFailedAction = null;
+        if (!state.error) {
+          lastFailedAction = null;
+        }
         const appName = app.name || app.bundleId || app.path || '';
         if (res && res.poppedWindowId) {
           setFeedback(t('appLaunchedWithWindow', { name: appName, id: res.poppedWindowId }));

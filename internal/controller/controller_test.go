@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/reiasu2/reims-coherence/internal/bridge"
 	"github.com/reiasu2/reims-coherence/internal/protocol"
 	"github.com/reiasu2/reims-coherence/internal/store"
 	"github.com/reiasu2/reims-coherence/internal/winhost"
@@ -402,6 +404,7 @@ func TestSidecarCommands(t *testing.T) {
 func TestWindowFollowingCallbacksAndDisconnect(t *testing.T) {
 	f := newFixture(t)
 	f.connect()
+	f.send(protocol.Hello{AgentInfo: protocol.AgentInfo{AgentVersion: "0.1.1"}})
 	main := protocol.GuestWindow{ID: 1, PID: 12, IsMain: true, Title: "Main", Width: 600, Height: 300}
 	child := protocol.GuestWindow{ID: 2, PID: 12, OwnerWindowID: 1, Title: "Child", X: 45, Y: 60, Width: 300, Height: 200}
 	popup := protocol.GuestWindow{ID: 3, PID: 12, IsPopup: true, X: 24, Y: 39, Width: 150, Height: 100}
@@ -670,6 +673,44 @@ func TestLaunchKeepsSuccessWhenSubscriptionIsRejected(t *testing.T) {
 	equal(t, f.host.OpenWindowIDs(), []uint32{})
 }
 
+func TestLaunchKeepsSuccessWhenAgentDisconnectsAfterAck(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	launch := f.begin("apps-launch", `{"bundleId":"target.app","autoPopOut":true}`)
+	baseline := expect[*protocol.ListWindows](f)
+	f.send(protocol.WindowsSnapshot{RequestID: baseline.RequestID})
+	request := expect[*protocol.LaunchApp](f)
+	f.send(protocol.CommandAckMessage{RequestID: request.RequestID, OK: true, PID: 13})
+	if err := f.agent.Close(); err != nil {
+		t.Fatal(err)
+	}
+	equal(t, f.finish(launch), fields{"launched": true, "popOutError": bridge.ErrDisconnected.Error()})
+}
+
+func TestCanceledOpenUnsubscribesBeforeReopening(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	w := protocol.GuestWindow{ID: 1, PID: 12, IsMain: true}
+	f.snapshot(1, w)
+	ctx, cancel := context.WithCancel(f.ctx)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := f.Invoke(ctx, "windows-open", json.RawMessage(`{"windowId":1,"pid":12}`))
+		result <- err
+	}()
+	req := expect[*protocol.SubscribeWindow](f)
+	cancel()
+	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, w.ID)
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("open returned %v, want context.Canceled", err)
+	}
+	equal(t, f.host.OpenWindowIDs(), []uint32{})
+	f.send(protocol.CommandAckMessage{RequestID: req.RequestID, OK: true, WindowID: w.ID})
+	f.openWindowForTest(w.ID, w.PID)
+	equal(t, f.host.OpenWindowIDs(), []uint32{w.ID})
+}
+
 func TestSubscriptionDeliversFirstFrameBeforeOpenRegistration(t *testing.T) {
 	f := newFixture(t)
 	f.connect()
@@ -776,16 +817,22 @@ func TestNativeCloseRejectionRestoresOwnedPopups(t *testing.T) {
 func TestFocusRejectionBlocksKeyboardUntilConfirmed(t *testing.T) {
 	f := newFixture(t)
 	f.connect()
+	f.send(protocol.Hello{AgentInfo: protocol.AgentInfo{AgentVersion: "0.1.1"}})
 	w := protocol.GuestWindow{ID: 1, PID: 12, IsMain: true}
 	f.snapshot(1, w)
 	f.openWindowForTest(w.ID, w.PID)
 	key := protocol.KeyEvent{WindowID: w.ID, PID: w.PID, Kind: "down", VKCode: 'C'}
 	in := protocol.TextEvent{WindowID: w.ID, PID: w.PID, Text: "你好"}
+	mouse := protocol.MouseEvent{WindowID: w.ID, PID: w.PID, Kind: "down", Button: "left"}
 
 	for _, accept := range []bool{false, true} {
 		done := make(chan struct{})
 		go func() {
-			f.host.callbacks.OnFocus(w.ID, w.PID)
+			if accept {
+				f.host.callbacks.OnMouse(mouse)
+			} else {
+				f.host.callbacks.OnFocus(w.ID, w.PID)
+			}
 			close(done)
 		}()
 		focus, id := f.expectFocus()
@@ -801,12 +848,41 @@ func TestFocusRejectionBlocksKeyboardUntilConfirmed(t *testing.T) {
 		f.host.callbacks.OnKey(key)
 		f.host.callbacks.OnText(in)
 		if accept {
+			equal(t, expect[*protocol.InputMouse](f).MouseEvent, mouse)
 			equal(t, expect[*protocol.InputKey](f).KeyEvent, key)
 			equal(t, expect[*protocol.InputText](f).TextEvent, in)
 		}
 		f.host.callbacks.OnResize(w.ID, w.PID, 100, 100)
 		equal(t, expect[*protocol.ResizeWindow](f).WindowID, w.ID)
 	}
+}
+
+func TestOldAgentFocusAndKeyboardWithoutAck(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	f.send(protocol.Hello{AgentInfo: protocol.AgentInfo{AgentVersion: "0.1.0"}})
+	w := protocol.GuestWindow{ID: 1, PID: 12, IsMain: true}
+	f.snapshot(1, w)
+	f.openWindowForTest(w.ID, w.PID)
+	f.host.callbacks.OnFocus(w.ID, w.PID)
+	msg, raw, err := readHostMessage(f.agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, msg, &protocol.FocusWindow{WindowID: w.ID, PID: w.PID})
+	var request struct {
+		RequestID string `json:"requestId"`
+	}
+	if err := json.Unmarshal(raw, &request); err != nil {
+		t.Fatal(err)
+	}
+	equal(t, request.RequestID, "")
+	key := protocol.KeyEvent{WindowID: w.ID, PID: w.PID, Kind: "down", VKCode: 'C'}
+	in := protocol.TextEvent{WindowID: w.ID, PID: w.PID, Text: "你好"}
+	f.host.callbacks.OnKey(key)
+	f.host.callbacks.OnText(in)
+	equal(t, expect[*protocol.InputKey](f).KeyEvent, key)
+	equal(t, expect[*protocol.InputText](f).TextEvent, in)
 }
 
 func TestAppsListDropsOnlyUnpinnedIconsAboveBudget(t *testing.T) {

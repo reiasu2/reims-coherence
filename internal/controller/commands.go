@@ -393,7 +393,8 @@ func (c *Controller) launch(ctx context.Context, args launchArgs) (fields, error
 		c.mu.Lock()
 		if c.session != s || c.closed {
 			c.mu.Unlock()
-			return nil, bridge.ErrDisconnected
+			result["popOutError"] = bridge.ErrDisconnected.Error()
+			return result, nil
 		}
 		var newWindow, existingWindow protocol.GuestWindow
 		for _, w := range c.windows {
@@ -432,9 +433,11 @@ func (c *Controller) launch(ctx context.Context, args launchArgs) (fields, error
 		case <-timer.C:
 			waiting = false
 		case <-s.Done():
-			return nil, bridge.ErrDisconnected
+			result["popOutError"] = bridge.ErrDisconnected.Error()
+			return result, nil
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			result["popOutError"] = ctx.Err().Error()
+			return result, nil
 		}
 	}
 }

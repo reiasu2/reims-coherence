@@ -18,12 +18,11 @@ final class GuestInput {
         }
         do {
             try await WindowAccessibility.control(window) { element in
-                try check(AXUIElementPerformAction(element, kAXRaiseAction as CFString), operation: "raise", window: window)
                 let application = AXUIElementCreateApplication(window.pid)
                 AXUIElementSetMessagingTimeout(application, 0.1)
-                var focused: CFTypeRef?
-                guard AXUIElementCopyAttributeValue(application, kAXFocusedWindowAttribute as CFString, &focused) == .success,
-                      let focused, CFEqual(focused, element) else {
+                if isFocused(element, in: application) { return }
+                try check(AXUIElementPerformAction(element, kAXRaiseAction as CFString), operation: "raise", window: window)
+                guard isFocused(element, in: application) else {
                     throw AgentFailure("focus_failed", "Accessibility did not confirm keyboard focus.")
                 }
             }
@@ -160,6 +159,12 @@ final class GuestInput {
             start = end
         }
     }
+}
+
+private func isFocused(_ window: AXUIElement, in application: AXUIElement) -> Bool {
+    var focused: CFTypeRef?
+    return AXUIElementCopyAttributeValue(application, kAXFocusedWindowAttribute as CFString, &focused) == .success
+        && focused.map { CFEqual($0, window) } == true
 }
 
 private func check(_ result: AXError, operation: String, window: GuestWindow) throws {
