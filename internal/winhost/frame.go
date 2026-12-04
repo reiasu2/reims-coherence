@@ -89,12 +89,32 @@ func decodeFrame(frame protocol.FramePacket) (bitmap, error) {
 	return b, nil
 }
 
-func clientToLogical(x, y, clientWidth, clientHeight int, width, height float64) (float64, float64) {
-	if clientWidth <= 0 || clientHeight <= 0 {
+func fitFrameRect(clientWidth, clientHeight, frameWidth, frameHeight int) (dstX, dstY, dstW, dstH int) {
+	if clientWidth <= 0 || clientHeight <= 0 || frameWidth <= 0 || frameHeight <= 0 {
+		return 0, 0, 0, 0
+	}
+	widthProduct := int64(clientWidth) * int64(frameHeight)
+	heightProduct := int64(clientHeight) * int64(frameWidth)
+	if widthProduct > heightProduct {
+		if widthProduct-heightProduct <= int64(frameHeight) {
+			return 0, 0, clientWidth, clientHeight
+		}
+		dstW = max(1, int((heightProduct+int64(frameHeight)/2)/int64(frameHeight)))
+		return (clientWidth - dstW) / 2, 0, dstW, clientHeight
+	}
+	if heightProduct-widthProduct <= int64(frameWidth) {
+		return 0, 0, clientWidth, clientHeight
+	}
+	dstH = max(1, int((widthProduct+int64(frameWidth)/2)/int64(frameWidth)))
+	return 0, (clientHeight - dstH) / 2, clientWidth, dstH
+}
+
+func clientToLogical(x, y, dstX, dstY, dstW, dstH int, width, height float64) (float64, float64) {
+	if dstW <= 0 || dstH <= 0 {
 		return 0, 0
 	}
-	return float64(min(max(x, 0), clientWidth)) * width / float64(clientWidth),
-		float64(min(max(y, 0), clientHeight)) * height / float64(clientHeight)
+	return float64(min(max(x-dstX, 0), dstW)) / float64(dstW) * width,
+		float64(min(max(y-dstY, 0), dstH)) / float64(dstH) * height
 }
 
 func (b bitmap) logicalSize() (float64, float64) {

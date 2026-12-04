@@ -82,13 +82,18 @@ func (m *windowsManager) run(ready chan<- struct{}) {
 		m.callbackCond.L.Unlock()
 	}()
 
-	dpiContext, _, err := setThreadDPI.Call(^uintptr(3)) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
-	if dpiContext == 0 {
-		m.recordError(fmt.Errorf("set per-monitor DPI awareness: %w", err))
-		close(ready)
-		return
+	if ok, _, processErr := setProcessDPI.Call(perMonitorAwareV2); ok == 0 {
+		dpiContext, _, threadErr := setThreadDPI.Call(perMonitorAwareV2)
+		if dpiContext == 0 {
+			m.recordError(errors.Join(
+				fmt.Errorf("set process DPI awareness: %w", processErr),
+				fmt.Errorf("set UI thread DPI awareness: %w", threadErr),
+			))
+			close(ready)
+			return
+		}
+		defer setThreadDPI.Call(dpiContext)
 	}
-	defer setThreadDPI.Call(dpiContext)
 	class, classErr := registerWindowClass()
 	if classErr != nil {
 		m.recordError(classErr)

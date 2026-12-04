@@ -455,14 +455,54 @@ func (w *nativeWindow) paint() error {
 		}
 		return nil
 	}
-	if ps.rect.width() == 0 || ps.rect.height() == 0 || w.client.width() == 0 || w.client.height() == 0 {
+	if ps.rect.width() == 0 || ps.rect.height() == 0 {
 		return nil
+	}
+	dstX, dstY, dstW, dstH := fitFrameRect(w.client.width(), w.client.height(), w.frame.width, w.frame.height)
+	if dstW == 0 || dstH == 0 {
+		return nil
+	}
+	dst := winRect{left: int32(dstX), top: int32(dstY), right: int32(dstX + dstW), bottom: int32(dstY + dstH)}
+	if dst != w.client {
+		brush, _, err := createSolidBrush.Call(0x00161414) // COLORREF for #141416
+		if brush == 0 {
+			return fmt.Errorf("create window %d background brush: %w", w.spec.WindowID, err)
+		}
+		defer func() {
+			if ok, _, err := deleteObject.Call(brush); ok == 0 {
+				w.manager.recordError(fmt.Errorf("delete window %d background brush: %w", w.spec.WindowID, err))
+			}
+		}()
+		for _, bar := range [...]winRect{
+			{right: dst.left, bottom: w.client.bottom},
+			{left: dst.right, right: w.client.right, bottom: w.client.bottom},
+			{left: dst.left, right: dst.right, bottom: dst.top},
+			{left: dst.left, top: dst.bottom, right: dst.right, bottom: w.client.bottom},
+		} {
+			if bar.width() == 0 || bar.height() == 0 {
+				continue
+			}
+			if ok, _, err := fillRect.Call(dc, uintptr(unsafe.Pointer(&bar)), brush); ok == 0 {
+				return fmt.Errorf("fill window %d frame borders: %w", w.spec.WindowID, err)
+			}
+		}
+	}
+	if visible, _, _ := rectVisible.Call(dc, uintptr(unsafe.Pointer(&dst))); visible == 0 {
+		return nil
+	}
+	if dstW != w.frame.width || dstH != w.frame.height {
+		if previous, _, err := setStretchMode.Call(dc, 4); previous == 0 { // HALFTONE
+			return fmt.Errorf("set window %d bitmap stretch mode: %w", w.spec.WindowID, err)
+		}
+		if ok, _, err := setBrushOrgEx.Call(dc, 0, 0, 0); ok == 0 {
+			return fmt.Errorf("set window %d brush origin: %w", w.spec.WindowID, err)
+		}
 	}
 	header := winBitmapHeader{
 		size: uint32(unsafe.Sizeof(winBitmapHeader{})), width: int32(w.frame.width), height: -int32(w.frame.height),
 		planes: 1, bits: 32,
 	}
-	rows, _, err := stretchDIBits.Call(dc, 0, 0, uintptr(w.client.width()), uintptr(w.client.height()),
+	rows, _, err := stretchDIBits.Call(dc, uintptr(dstX), uintptr(dstY), uintptr(dstW), uintptr(dstH),
 		0, 0, uintptr(w.frame.width), uintptr(w.frame.height), uintptr(unsafe.Pointer(&w.frame.pixels[0])),
 		uintptr(unsafe.Pointer(&header)), 0, 0x00cc0020) // DIB_RGB_COLORS, SRCCOPY
 	if int32(rows) == -1 || rows == 0 {

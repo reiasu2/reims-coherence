@@ -231,7 +231,7 @@ final class AgentConnection {
                 return CommandAckMessage(requestId: requestID, windowId: window.id)
             case "input_mouse":
                 if command.kind == "down" {
-                    try await input.focus(window, confirmKeyboardFocus: false)
+                    try? await input.focus(window, confirmKeyboardFocus: false)
                 }
                 try input.mouse(command, window: window)
             case "input_key":
@@ -426,6 +426,19 @@ final class AgentConnection {
             captures.removeValue(forKey: id)
             await stop(capture)
             throw AgentFailure("subscription_expired", "The window subscription expired before capture was ready.")
+        }
+        if #available(macOS 14.0, *) {
+            Task { [weak self] in
+                do {
+                    try await Task.sleep(nanoseconds: 250_000_000)
+                    guard self?.captures[id]?.output === output, !output.hasFrame else { return }
+                    let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: spec.configuration)
+                    guard self?.captures[id]?.output === output else { return }
+                    output.deliverStaticImage(image)
+                } catch {
+                    logAgentError("Fallback screenshot for window \(id) failed: \(error.localizedDescription)")
+                }
+            }
         }
     }
 

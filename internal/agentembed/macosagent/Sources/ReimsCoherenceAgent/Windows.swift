@@ -189,6 +189,7 @@ struct WindowAccessibility {
     private let app: AXUIElement
     private let budget: AXBudget
     private let windows: [AXUIElement]
+    private let hasNoListedWindows: Bool
     fileprivate var sheets: [(element: AXUIElement, parent: AXUIElement)] {
         windows.flatMap { parent in
             (attribute(parent, "AXSheets") as? [AXUIElement] ?? []).map { ($0, parent) }
@@ -200,11 +201,14 @@ struct WindowAccessibility {
         app = application
         self.budget = budget
         var value: CFTypeRef?
-        if budget.prepare(application),
-           AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &value) == .success {
-            windows = value as? [AXUIElement] ?? []
+        if budget.prepare(application) {
+            let status = AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &value)
+            let listed = status == .success ? value as? [AXUIElement] : nil
+            windows = listed ?? []
+            hasNoListedWindows = listed?.isEmpty == true || status == .attributeUnsupported || status == .noValue
         } else {
             windows = []
+            hasNoListedWindows = false
         }
     }
 
@@ -240,6 +244,22 @@ struct WindowAccessibility {
                     AXUIElementSetMessagingTimeout(element, 0.1)
                     try action(element)
                 })
+            }
+        }
+    }
+
+    static func permitsFocusWithoutWindow(_ window: GuestWindow) async -> Bool {
+        await withCheckedContinuation { continuation in
+            controlQueue.async {
+                let ax = WindowAccessibility(pid: window.pid, budget: AXBudget())
+                guard ax.hasNoListedWindows else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                let focusedID = ax.element(ax.app, kAXFocusedWindowAttribute).flatMap { focused in
+                    Self.windowIDLookup.flatMap { ax.windowID(of: focused, using: $0) }
+                }
+                continuation.resume(returning: focusedID == nil || focusedID == window.id)
             }
         }
     }

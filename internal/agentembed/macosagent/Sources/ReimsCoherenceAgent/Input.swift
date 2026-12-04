@@ -32,6 +32,10 @@ final class GuestInput {
                     throw AgentFailure("focus_failed", "Accessibility did not confirm keyboard focus.")
                 }
             }
+        } catch let error as AgentFailure where error.code == "window_control_unavailable" {
+            if !confirmKeyboardFocus { return }
+            if await WindowAccessibility.permitsFocusWithoutWindow(window) { return }
+            throw AgentFailure("focus_failed", "Could not focus window \(window.id): \(error.localizedDescription)")
         } catch {
             throw AgentFailure("focus_failed", "Could not focus window \(window.id): \(error.localizedDescription)")
         }
@@ -44,16 +48,20 @@ final class GuestInput {
         guard width > 0, height > 0 else {
             throw AgentFailure("invalid_request", "Window dimensions must be positive.")
         }
-        try await WindowAccessibility.control(window) { element in
-            let attribute = kAXSizeAttribute as CFString
-            var settable = DarwinBoolean(false)
-            try check(AXUIElementIsAttributeSettable(element, attribute, &settable), operation: "check resize capability for", window: window)
-            guard settable.boolValue else { return }
-            var size = CGSize(width: width, height: height)
-            guard let value = AXValueCreate(.cgSize, &size) else {
-                throw AgentFailure("resize_failed", "Could not encode the requested window size.")
+        do {
+            try await WindowAccessibility.control(window) { element in
+                let attribute = kAXSizeAttribute as CFString
+                var settable = DarwinBoolean(false)
+                try check(AXUIElementIsAttributeSettable(element, attribute, &settable), operation: "check resize capability for", window: window)
+                guard settable.boolValue else { return }
+                var size = CGSize(width: width, height: height)
+                guard let value = AXValueCreate(.cgSize, &size) else {
+                    throw AgentFailure("resize_failed", "Could not encode the requested window size.")
+                }
+                try check(AXUIElementSetAttributeValue(element, attribute, value), operation: "resize", window: window)
             }
-            try check(AXUIElementSetAttributeValue(element, attribute, value), operation: "resize", window: window)
+        } catch let error as AgentFailure where error.code == "window_control_unavailable" {
+            return
         }
     }
 

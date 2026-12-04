@@ -178,10 +178,12 @@ func (w *nativeWindow) mouse(message uint32, wParam uintptr, pt winPoint) {
 func (w *nativeWindow) emitMouse(pt winPoint, kind, button string, clicks, deltaX, deltaY int) {
 	if cb := w.manager.cb.OnMouse; cb != nil {
 		width, height := float64(w.spec.Width), float64(w.spec.Height)
+		dstX, dstY, dstW, dstH := 0, 0, w.client.width(), w.client.height()
 		if w.frame.scaleMilli != 0 {
 			width, height = w.frame.logicalSize()
+			dstX, dstY, dstW, dstH = fitFrameRect(dstW, dstH, w.frame.width, w.frame.height)
 		}
-		x, y := clientToLogical(int(pt.x), int(pt.y), w.client.width(), w.client.height(), width, height)
+		x, y := clientToLogical(int(pt.x), int(pt.y), dstX, dstY, dstW, dstH, width, height)
 		ev := protocol.MouseEvent{
 			WindowID: w.spec.WindowID, PID: w.spec.PID, Kind: kind, X: x, Y: y,
 			Button: button, ClickCount: clicks, DeltaX: deltaX, DeltaY: deltaY,

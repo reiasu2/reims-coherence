@@ -86,19 +86,40 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         if let lastPacket { continuation.yield(lastPacket) }
     }
 
+    var hasFrame: Bool {
+        packetLock.lock()
+        defer { packetLock.unlock() }
+        return lastPacket != nil
+    }
+
+    func deliverStaticImage(_ cgImage: CGImage) {
+        queue.async {
+            guard !self.hasFrame else { return }
+            guard let packet = self.encode(cgImage) else {
+                logAgentError("Fallback screenshot for window \(self.spec.windowID) failed: Could not encode the image as PNG.")
+                return
+            }
+            self.publish(packet)
+        }
+    }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, !encodingFailed, sample.isValid,
               let attachments = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
                                  as? [[SCStreamFrameInfo: Any]])?.first,
               let rawStatus = attachments[.status] as? Int, let status = SCFrameStatus(rawValue: rawStatus),
-              status == .complete || status == .started,
-              let buffer = sample.imageBuffer else { return }
+              let buffer = sample.imageBuffer,
+              status == .complete || status == .started || (status == .idle && !hasFrame) else { return }
 
         guard let packet = encode(buffer, attachments: attachments) else {
             encodingFailed = true
             failure(AgentFailure("capture_failed", "Could not encode the window frame as PNG."), self, false)
             return
         }
+        publish(packet)
+    }
+
+    private func publish(_ packet: Data) {
         packetLock.lock()
         defer { packetLock.unlock() }
         guard packet != lastFrame else { return }
@@ -120,6 +141,10 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         } else {
             image = bitmap
         }
+        return encode(image)
+    }
+
+    private func encode(_ image: CGImage) -> Data? {
         let payload = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(payload as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
             return nil

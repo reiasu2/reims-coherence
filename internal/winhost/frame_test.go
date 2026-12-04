@@ -151,7 +151,32 @@ func TestDecodeFrameBudget(t *testing.T) {
 	}
 }
 
+func TestFitFrameRect(t *testing.T) {
+	for _, tc := range []struct {
+		name                             string
+		clientW, clientH, frameW, frameH int
+		want                             [4]int
+	}{
+		{"same aspect ratio", 800, 600, 1600, 1200, [4]int{0, 0, 800, 600}},
+		{"wide client", 1200, 600, 1600, 1200, [4]int{200, 0, 800, 600}},
+		{"tall client", 800, 1000, 1600, 1200, [4]int{0, 200, 800, 600}},
+		{"one extra pixel wide", 801, 600, 1600, 1200, [4]int{0, 0, 801, 600}},
+		{"one extra pixel tall", 800, 601, 1600, 1200, [4]int{0, 0, 800, 601}},
+		{"odd border width", 803, 600, 1600, 1200, [4]int{1, 0, 800, 600}},
+		{"empty client", 0, 600, 1600, 1200, [4]int{}},
+		{"empty frame", 800, 600, 0, 1200, [4]int{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x, y, w, h := fitFrameRect(tc.clientW, tc.clientH, tc.frameW, tc.frameH)
+			if got := [4]int{x, y, w, h}; got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestClientToLogical(t *testing.T) {
+	retina := bitmap{width: 1600, height: 1200, scaleMilli: 2000}
 	for _, tc := range []struct {
 		name                   string
 		frame                  bitmap
@@ -159,15 +184,26 @@ func TestClientToLogical(t *testing.T) {
 		wantX, wantY           float64
 	}{
 		{"1x", bitmap{width: 800, height: 600, scaleMilli: 1000}, 200, 150, 800, 600, 200, 150},
-		{"Retina", bitmap{width: 1600, height: 1200, scaleMilli: 2000}, 400, 300, 1600, 1200, 200, 150},
-		{"Retina at 150% display DPI", bitmap{width: 1600, height: 1200, scaleMilli: 2000}, 300, 225, 1200, 900, 200, 150},
-		{"resized window", bitmap{width: 1600, height: 1200, scaleMilli: 2000}, 100, 375, 400, 750, 200, 300},
-		{"clamp", bitmap{width: 1600, height: 1200, scaleMilli: 2000}, -10, 810, 100, 800, 0, 600},
+		{"Retina", retina, 400, 300, 1600, 1200, 200, 150},
+		{"Retina at 150% display DPI", retina, 300, 225, 1200, 900, 200, 150},
+		{"resized window", retina, 100, 375, 400, 750, 200, 300},
+		{"wide top left", retina, 200, 0, 1200, 600, 0, 0},
+		{"wide center", retina, 600, 300, 1200, 600, 400, 300},
+		{"wide bottom right", retina, 1000, 600, 1200, 600, 800, 600},
+		{"left border", retina, 100, 150, 1200, 600, 0, 150},
+		{"right border", retina, 1100, 450, 1200, 600, 800, 450},
+		{"tall top left", retina, 0, 200, 800, 1000, 0, 0},
+		{"tall center", retina, 400, 500, 800, 1000, 400, 300},
+		{"tall bottom right", retina, 800, 800, 800, 1000, 800, 600},
+		{"top border", retina, 200, 100, 800, 1000, 200, 0},
+		{"bottom border", retina, 600, 900, 800, 1000, 600, 600},
+		{"outside client", retina, -10, 810, 100, 800, 0, 600},
 		{"empty client", bitmap{width: 800, height: 600, scaleMilli: 1000}, 200, 100, 0, 0, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w, h := tc.frame.logicalSize()
-			x, y := clientToLogical(tc.x, tc.y, tc.clientW, tc.clientH, w, h)
+			dstX, dstY, dstW, dstH := fitFrameRect(tc.clientW, tc.clientH, tc.frame.width, tc.frame.height)
+			x, y := clientToLogical(tc.x, tc.y, dstX, dstY, dstW, dstH, w, h)
 			if x != tc.wantX || y != tc.wantY {
 				t.Fatalf("got (%g,%g), want (%g,%g)", x, y, tc.wantX, tc.wantY)
 			}

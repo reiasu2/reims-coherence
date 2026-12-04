@@ -42,6 +42,7 @@ var (
 	isZoomed         = user32.NewProc("IsZoomed")
 	isIconic         = user32.NewProc("IsIconic")
 	setThreadDPI     = user32.NewProc("SetThreadDpiAwarenessContext")
+	setProcessDPI    = user32.NewProc("SetProcessDpiAwarenessContext")
 	getWindowDPI     = user32.NewProc("GetDpiForWindow")
 	adjustWindowRect = user32.NewProc("AdjustWindowRectExForDpi")
 	invalidateRect   = user32.NewProc("InvalidateRect")
@@ -57,11 +58,18 @@ var (
 	getCapture       = user32.NewProc("GetCapture")
 	releaseCapture   = user32.NewProc("ReleaseCapture")
 	getStockObject   = gdi32.NewProc("GetStockObject")
+	createSolidBrush = gdi32.NewProc("CreateSolidBrush")
+	deleteObject     = gdi32.NewProc("DeleteObject")
+	rectVisible      = gdi32.NewProc("RectVisible")
+	setStretchMode   = gdi32.NewProc("SetStretchBltMode")
+	setBrushOrgEx    = gdi32.NewProc("SetBrushOrgEx")
 	stretchDIBits    = gdi32.NewProc("StretchDIBits")
 	associateIME     = imm32.NewProc("ImmAssociateContextEx")
 )
 
 const (
+	perMonitorAwareV2 = ^uintptr(3) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (-4)
+
 	wsPopup            = 0x80000000
 	wsVisible          = 0x10000000
 	wsMinimize         = 0x20000000
