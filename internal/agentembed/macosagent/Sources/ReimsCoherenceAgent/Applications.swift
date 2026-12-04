@@ -39,7 +39,7 @@ enum GuestApplications {
         }.sorted { ($0.name, $0.path) < ($1.name, $1.path) }
     }
 
-    static func launch(bundleID: String?, path: String?, arguments: [String]) async throws {
+    static func launch(bundleID: String?, path: String?, arguments: [String]) async throws -> Int32 {
         let workspace = NSWorkspace.shared
         let url: URL?
         if let path, !path.isEmpty {
@@ -52,7 +52,8 @@ enum GuestApplications {
         guard let url else { throw AgentFailure("app_not_found", "The requested application was not found.") }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.arguments = arguments
-        _ = try await workspace.openApplication(at: url, configuration: configuration)
+        let application = try await workspace.openApplication(at: url, configuration: configuration)
+        return application.processIdentifier
     }
 
     private static func iconPNG(_ icon: NSImage) -> String? {

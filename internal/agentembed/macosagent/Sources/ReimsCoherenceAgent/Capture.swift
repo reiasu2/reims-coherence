@@ -43,9 +43,6 @@ struct CaptureSpec: Equatable {
             settings.ignoreShadowsSingleWindow = true
             settings.ignoreGlobalClipSingleWindow = true
         }
-        if #available(macOS 14.2, *) {
-            settings.includeChildWindows = false
-        }
         return settings
     }
 }
@@ -56,12 +53,12 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private let continuation: AsyncStream<Data>.Continuation
     private let context = CIContext()
     private let spec: CaptureSpec
-    private let failure: @Sendable (String, CaptureOutput, Bool) -> Void
+    private let failure: @Sendable (AgentFailure, CaptureOutput, Bool) -> Void
     // ScreenCaptureKit calls the sample handler on queue. It alone mutates these fields.
     private var lastFrame: Data?
     private var encodingFailed = false
 
-    init(spec: CaptureSpec, failure: @escaping @Sendable (String, CaptureOutput, Bool) -> Void) {
+    init(spec: CaptureSpec, failure: @escaping @Sendable (AgentFailure, CaptureOutput, Bool) -> Void) {
         let channel = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(1))
         frames = channel.stream
         continuation = channel.continuation
@@ -70,7 +67,7 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        failure(error.localizedDescription, self, true)
+        failure(captureError(error, code: "capture_failed"), self, true)
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -83,7 +80,7 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
         guard let packet = encode(buffer, attachments: attachments) else {
             encodingFailed = true
-            failure("Could not encode the window frame as PNG.", self, false)
+            failure(AgentFailure("capture_failed", "Could not encode the window frame as PNG."), self, false)
             return
         }
         guard packet != lastFrame else { return }
@@ -122,9 +119,24 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     }
 }
 
-struct WindowCapture {
+func captureError(_ error: Error, code: String) -> AgentFailure {
+    if !CGPreflightScreenCaptureAccess() || (error as? SCStreamError)?.code == .userDeclined {
+        return AgentFailure("screen_recording_denied", "Grant Screen Recording permission to share a window.")
+    }
+    return AgentFailure(code, error.localizedDescription)
+}
+
+@MainActor
+final class WindowCapture {
     let spec: CaptureSpec
     let output: CaptureOutput
     let stream: SCStream
-    let sender: Task<Void, Never>
+    var sender: Task<Void, Never>?
+    var startupFailure: (error: AgentFailure, stopped: Bool)?
+
+    init(spec: CaptureSpec, output: CaptureOutput, stream: SCStream) {
+        self.spec = spec
+        self.output = output
+        self.stream = stream
+    }
 }

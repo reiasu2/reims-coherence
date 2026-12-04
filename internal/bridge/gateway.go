@@ -9,9 +9,11 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/reiasu2/reims-coherence/internal/agentembed"
@@ -21,6 +23,8 @@ import (
 
 const HostForGuest = "10.0.2.2"
 
+const wsaAddressInUse = syscall.Errno(10048)
+
 var ErrDisconnected = errors.New("macOS agent disconnected")
 
 type Callbacks struct {
@@ -28,6 +32,11 @@ type Callbacks struct {
 	OnDisconnect func(*Session)
 	OnMessage    func(*Session, protocol.Message)
 	OnFrame      func(*Session, protocol.FramePacket)
+}
+
+type Options struct {
+	agentembed.InstallOptions
+	ListenHost string
 }
 
 type Gateway struct {
@@ -50,7 +59,17 @@ type Gateway struct {
 type connectionKey struct{}
 
 func Start(opts agentembed.InstallOptions, cb Callbacks) (*Gateway, error) {
-	listener, err := net.Listen("tcp4", net.JoinHostPort("0.0.0.0", strconv.Itoa(opts.Port)))
+	return StartWithOptions(context.Background(), Options{InstallOptions: opts}, cb)
+}
+
+func StartWithOptions(ctx context.Context, opts Options, cb Callbacks) (*Gateway, error) {
+	if opts.ListenHost == "" {
+		opts.ListenHost = "127.0.0.1"
+	}
+	address := net.JoinHostPort(opts.ListenHost, strconv.Itoa(opts.Port))
+	listenCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	listener, err := listenGateway(listenCtx, address)
 	if err != nil {
 		return nil, fmt.Errorf("listen for Coherence gateway on port %d: %w", opts.Port, err)
 	}
@@ -74,7 +93,7 @@ func Start(opts agentembed.InstallOptions, cb Callbacks) (*Gateway, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /install", requireQueryToken(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		if _, err := io.WriteString(w, agentembed.RenderInstallScript(opts)); err != nil {
+		if _, err := io.WriteString(w, agentembed.RenderInstallScript(opts.InstallOptions)); err != nil {
 			log.Printf("write Coherence installer: %v", err)
 		}
 	}))
@@ -100,7 +119,7 @@ func Start(opts agentembed.InstallOptions, cb Callbacks) (*Gateway, error) {
 		g.serveSession(w, r)
 	})
 	g.server = &http.Server{
-		Handler: mux, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second,
+		Addr: listener.Addr().String(), Handler: mux, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second,
 		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
 			return context.WithValue(ctx, connectionKey{}, conn)
 		},
@@ -112,6 +131,22 @@ func Start(opts agentembed.InstallOptions, cb Callbacks) (*Gateway, error) {
 		}
 	}()
 	return g, nil
+}
+
+func listenGateway(ctx context.Context, address string) (net.Listener, error) {
+	config := net.ListenConfig{}
+	for {
+		listener, err := config.Listen(ctx, "tcp4", address)
+		if !errors.Is(err, syscall.EADDRINUSE) &&
+			!(runtime.GOOS == "windows" && errors.Is(err, wsaAddressInUse)) {
+			return listener, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, errors.Join(err, ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
 func (g *Gateway) Port() int { return g.port }

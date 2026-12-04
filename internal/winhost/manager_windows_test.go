@@ -6,9 +6,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -200,6 +202,420 @@ func TestWindowsManagerLifecycle(t *testing.T) {
 	}
 	if err := mgr.OpenWindow(WindowSpec{WindowID: 99, Width: 200, Height: 150}); !errors.Is(err, errClosed) {
 		t.Errorf("OpenWindow after Close = %v", err)
+	}
+}
+
+func TestWindowsOwnedPopups(t *testing.T) {
+	m := NewManager(Callbacks{}).(*windowsManager)
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	open := func(spec WindowSpec) {
+		t.Helper()
+		spec.PID, spec.Width, spec.Height, spec.HasPosition = 42, 250, 180, true
+		if err := m.OpenWindow(spec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open(WindowSpec{WindowID: 1, X: 120, Y: 120})
+	open(WindowSpec{WindowID: 2, X: 460, Y: 120})
+	popupSpec := WindowSpec{WindowID: 3, IsPopup: true, OwnerWindowID: 1, OffsetX: -13, OffsetY: 21, X: 12, Y: 13}
+	open(popupSpec)
+	open(WindowSpec{WindowID: 4, IsPopup: true, OwnerWindowID: 2, OffsetX: 10, OffsetY: 20})
+	open(WindowSpec{WindowID: 5, IsPopup: true, OwnerWindowID: 99, X: 44, Y: 55})
+
+	getWindow := user32.NewProc("GetWindow")
+	isVisible := user32.NewProc("IsWindowVisible")
+	isWindow := user32.NewProc("IsWindow")
+	var handles [7]uintptr
+	if err := m.submit(func() error {
+		for id, w := range m.open {
+			handles[id] = w.hwnd
+		}
+		check := func(id uint32, owner *nativeWindow, visible bool) error {
+			popup := m.open[id]
+			var hwnd uintptr
+			x, y := popup.spec.X, popup.spec.Y
+			if owner != nil {
+				hwnd = owner.hwnd
+				var origin winPoint
+				if ok, _, err := clientToScreen.Call(hwnd, uintptr(unsafe.Pointer(&origin))); ok == 0 {
+					return err
+				}
+				x = int(origin.x) + int(math.Round(float64(popup.spec.OffsetX)*float64(owner.dpi)/96))
+				y = int(origin.y) + int(math.Round(float64(popup.spec.OffsetY)*float64(owner.dpi)/96))
+			}
+			gotOwner, _, _ := getWindow.Call(popup.hwnd, 4) // GW_OWNER
+			if gotOwner != hwnd {
+				return fmt.Errorf("popup %d owner = %#x, want %#x", id, gotOwner, hwnd)
+			}
+			if owner != nil {
+				below := popup.hwnd
+				for below != 0 && below != owner.hwnd {
+					below, _, _ = getWindow.Call(below, 2) // GW_HWNDNEXT
+				}
+				if below == 0 {
+					return fmt.Errorf("popup %d is below its owner", id)
+				}
+			}
+			if got, _, _ := isVisible.Call(popup.hwnd); (got != 0) != visible {
+				return fmt.Errorf("popup %d visibility = %v, want %v", id, got != 0, visible)
+			}
+			if visible {
+				var rect winRect
+				if ok, _, err := getWindowRect.Call(popup.hwnd, uintptr(unsafe.Pointer(&rect))); ok == 0 {
+					return err
+				}
+				if int(rect.left) != x || int(rect.top) != y {
+					return fmt.Errorf("popup %d position = (%d, %d), want (%d, %d)", id, rect.left, rect.top, x, y)
+				}
+			}
+			return nil
+		}
+		first, second := m.open[1], m.open[2]
+		if err := errors.Join(check(3, first, true), check(4, second, true), check(5, nil, true)); err != nil {
+			return err
+		}
+		actualDPI := first.dpi
+		first.dpi = 144 // Exercise 150% offset scaling on a single-monitor test machine.
+		if ok, _, err := setWindowPos.Call(first.hwnd, 0, 180, 190, 0, 0, swpNoZOrder|swpNoActivate|swpNoSize); ok == 0 {
+			return err
+		}
+		if err := errors.Join(check(3, first, true), check(4, second, true)); err != nil {
+			return err
+		}
+		first.dpi = actualDPI
+		if ok, _, err := setWindowPos.Call(first.hwnd, 0, 0, 0, 325, 238, swpNoZOrder|swpNoActivate|swpNoMove); ok == 0 {
+			return err
+		}
+		if err := check(3, first, true); err != nil {
+			return err
+		}
+		showWindow.Call(first.hwnd, 6) // SW_MINIMIZE
+		if err := errors.Join(check(3, first, false), check(4, second, true)); err != nil {
+			return err
+		}
+		if err := m.create(WindowSpec{WindowID: 6, IsPopup: true, OwnerWindowID: 1, OffsetX: 7, OffsetY: -10, Width: 200, Height: 150}); err != nil {
+			return err
+		}
+		handles[6] = m.open[6].hwnd
+		if err := check(6, first, false); err != nil {
+			return err
+		}
+		showWindow.Call(first.hwnd, 9) // SW_RESTORE
+		if err := errors.Join(check(3, first, true), check(6, first, true)); err != nil {
+			return err
+		}
+		popup := m.open[3]
+		spec := popup.spec
+		spec.OffsetY++
+		if err := popup.update(spec); err != nil {
+			return err
+		}
+		if err := check(3, first, true); err != nil {
+			return err
+		}
+		spec.OwnerWindowID = 2
+		if err := popup.update(spec); err != nil {
+			return err
+		}
+		if err := check(3, second, true); err != nil {
+			return err
+		}
+		spec.OwnerWindowID = 1
+		if err := popup.update(spec); err != nil {
+			return err
+		}
+		return check(3, first, true)
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CloseWindow(1); err != nil {
+		t.Fatal(err)
+	}
+	if ids := m.OpenWindowIDs(); !slices.Equal(ids, []uint32{2, 4, 5}) {
+		t.Errorf("windows after closing first owner = %v", ids)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, hwnd := range handles[1:] {
+		if exists, _, _ := isWindow.Call(hwnd); exists != 0 {
+			t.Errorf("window %#x survived shutdown", hwnd)
+		}
+	}
+}
+
+func TestWindowsBorderlessClicksAndPhysicalKeys(t *testing.T) {
+	keys := make(chan protocol.KeyEvent, 24)
+	mouse := make(chan protocol.MouseEvent, 8)
+	m := NewManager(Callbacks{
+		OnKey: func(ev protocol.KeyEvent) { keys <- ev },
+		OnMouse: func(ev protocol.MouseEvent) {
+			if ev.Kind == "down" || ev.Kind == "up" {
+				mouse <- ev
+			}
+		},
+	}).(*windowsManager)
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := m.OpenWindow(WindowSpec{WindowID: 1, Width: 250, Height: 180, X: 100, Y: 100,
+		HasPosition: true, Borderless: true, CtrlToCmd: true, InputMode: "passthrough"}); err != nil {
+		t.Fatal(err)
+	}
+	pack := func(pt winPoint) uintptr { return uintptr(uint16(pt.x)) | uintptr(uint16(pt.y))<<16 }
+	physical := []struct {
+		message, vk, wantVK, scan uint32
+		extended                  bool
+	}{
+		{wmKeyDown, 0x0d, 0x0d, 0x1c, false},
+		{wmKeyDown, 0x0d, 0x0d, 0x1c, true},
+		{wmKeyDown, 0x10, 0xa0, 0x2a, false},
+		{wmKeyDown, 0x10, 0xa1, 0x36, false},
+		{wmKeyDown, 0x11, 0xa2, 0x1d, false},
+		{wmKeyDown, 0x11, 0xa3, 0x1d, true},
+		{wmSysKeyDown, 0x12, 0xa4, 0x38, false},
+		{wmSysKeyDown, 0x12, 0xa5, 0x38, true},
+	}
+	var wantKeys []protocol.KeyEvent
+	setKeyboardState := user32.NewProc("SetKeyboardState")
+	if err := m.submit(func() (err error) {
+		var saved, state [256]byte
+		if ok, _, callErr := getKeyboardState.Call(uintptr(unsafe.Pointer(&saved))); ok == 0 {
+			return callErr
+		}
+		defer func() {
+			if ok, _, callErr := setKeyboardState.Call(uintptr(unsafe.Pointer(&saved))); ok == 0 {
+				err = errors.Join(err, callErr)
+			}
+		}()
+		state[0x11], state[0xa2] = 0x80, 0x80
+		if ok, _, callErr := setKeyboardState.Call(uintptr(unsafe.Pointer(&state))); ok == 0 {
+			return callErr
+		}
+		w := m.open[1]
+		for _, client := range []winPoint{{20, 10}, {2, 20}} {
+			screen := client
+			if ok, _, err := clientToScreen.Call(w.hwnd, uintptr(unsafe.Pointer(&screen))); ok == 0 {
+				return err
+			}
+			if hit, _, _ := sendMessage.Call(w.hwnd, wmNCHitTest, 0, pack(screen)); hit != htClient {
+				return fmt.Errorf("point %+v returned hit code %d", client, hit)
+			}
+			sendMessage.Call(w.hwnd, wmLeftDown, 1, pack(client))
+			sendMessage.Call(w.hwnd, wmLeftUp, 0, pack(client))
+		}
+		sendMessage.Call(w.hwnd, wmKeyDown, 'C', 0x2e<<16)
+		sendMessage.Call(w.hwnd, wmKeyUp, 'C', 0x2e<<16)
+		wantKeys = append(wantKeys,
+			protocol.KeyEvent{WindowID: 1, VKCode: 'C', ScanCode: 0x2e, Kind: "down", Modifiers: []string{"cmd"}},
+			protocol.KeyEvent{WindowID: 1, VKCode: 'C', ScanCode: 0x2e, Kind: "up", Modifiers: []string{"cmd"}})
+		for _, kind := range []string{"down", "up"} {
+			for _, key := range physical {
+				message, param := key.message, uintptr(key.scan)<<16
+				if kind == "up" {
+					message++
+				}
+				if key.extended {
+					param |= 1 << 24
+				}
+				sendMessage.Call(w.hwnd, uintptr(message), uintptr(key.vk), param)
+				mods := []string{"ctrl"}
+				if key.vk == 0x0d {
+					mods = []string{"cmd"}
+				}
+				wantKeys = append(wantKeys, protocol.KeyEvent{WindowID: 1, VKCode: key.wantVK,
+					Kind: kind, ScanCode: key.scan, Extended: key.extended, Modifiers: mods})
+			}
+		}
+		return nil
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(5 * time.Second)
+	for _, want := range wantKeys {
+		select {
+		case got := <-keys:
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("key = %+v, want %+v", got, want)
+			}
+		case <-deadline:
+			t.Fatalf("missing key callback %+v", want)
+		}
+	}
+	for _, pt := range []winPoint{{20, 10}, {2, 20}} {
+		for _, kind := range []string{"down", "up"} {
+			select {
+			case got := <-mouse:
+				if got.WindowID != 1 || got.Kind != kind || got.Button != "left" ||
+					!slices.Equal(got.Modifiers, []string{"ctrl"}) || got.X <= 0 || got.Y <= 0 {
+					t.Fatalf("point %+v click = %+v", pt, got)
+				}
+			case <-deadline:
+				t.Fatalf("missing %s callback for %+v", kind, pt)
+			}
+		}
+	}
+}
+
+func TestWindowsAltGrTranslation(t *testing.T) {
+	text := make(chan string, 4)
+	keys := make(chan protocol.KeyEvent, 4)
+	m := NewManager(Callbacks{
+		OnText: func(ev protocol.TextEvent) { text <- ev.Text },
+		OnKey:  func(ev protocol.KeyEvent) { keys <- ev },
+	}).(*windowsManager)
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := m.OpenWindow(WindowSpec{WindowID: 1, Width: 250, Height: 180, InputMode: "host_ime", CtrlToCmd: true}); err != nil {
+		t.Fatal(err)
+	}
+	loadLayout := user32.NewProc("LoadKeyboardLayoutW")
+	unloadLayout := user32.NewProc("UnloadKeyboardLayout")
+	activateLayout := user32.NewProc("ActivateKeyboardLayout")
+	getLayout := user32.NewProc("GetKeyboardLayout")
+	getLayouts := user32.NewProc("GetKeyboardLayoutList")
+	setKeyboardState := user32.NewProc("SetKeyboardState")
+	var saved [256]byte
+	var oldLayout, addedLayout uintptr
+	if err := m.submit(func() error {
+		oldLayout, _, _ = getLayout.Call(0)
+		if ok, _, err := getKeyboardState.Call(uintptr(unsafe.Pointer(&saved))); ok == 0 {
+			return err
+		}
+		count, _, err := getLayouts.Call(0, 0)
+		if count == 0 {
+			return fmt.Errorf("list keyboard layouts: %w", err)
+		}
+		layouts := make([]uintptr, count)
+		if n, _, err := getLayouts.Call(count, uintptr(unsafe.Pointer(&layouts[0]))); n == 0 {
+			return fmt.Errorf("read keyboard layouts: %w", err)
+		}
+		layout, _, err := loadLayout.Call(uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("00000407"))), 0x80) // KLF_NOTELLSHELL
+		if layout == 0 {
+			return fmt.Errorf("load German layout: %w", err)
+		}
+		if !slices.Contains(layouts, layout) {
+			addedLayout = layout
+		}
+		t.Cleanup(func() {
+			if err := m.submit(func() error {
+				var err error
+				if prev, _, callErr := activateLayout.Call(oldLayout, 0); prev == 0 {
+					err = fmt.Errorf("restore keyboard layout: %w", callErr)
+				}
+				if ok, _, callErr := setKeyboardState.Call(uintptr(unsafe.Pointer(&saved))); ok == 0 {
+					err = errors.Join(err, fmt.Errorf("restore keyboard state: %w", callErr))
+				}
+				if addedLayout != 0 {
+					if ok, _, callErr := unloadLayout.Call(addedLayout); ok == 0 {
+						err = errors.Join(err, fmt.Errorf("unload German layout: %w", callErr))
+					}
+				}
+				return err
+			}, false); err != nil {
+				t.Error(err)
+			}
+		})
+		if prev, _, err := activateLayout.Call(layout, 0); prev == 0 {
+			return fmt.Errorf("activate German layout: %w", err)
+		}
+		return nil
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.submit(func() error {
+		var state [256]byte
+		state[0x11], state[0xa2], state[0x12], state[0xa5] = 0x80, 0x80, 0x80, 0x80
+		if ok, _, err := setKeyboardState.Call(uintptr(unsafe.Pointer(&state))); ok == 0 {
+			return fmt.Errorf("set AltGr state: %w", err)
+		}
+		hwnd := m.open[1].hwnd
+		for _, evt := range [][3]uintptr{
+			{wmKeyDown, 'Q', 0x10<<16 | 1}, {wmKeyUp, 'Q', 0x10<<16 | 1<<31 | 1},
+			{wmKeyDown, 0x70, 0x3b<<16 | 1}, {wmKeyUp, 0x70, 0x3b<<16 | 1<<31 | 1},
+		} {
+			if ok, _, err := postMessage.Call(hwnd, evt[0], evt[1], evt[2]); ok == 0 {
+				return fmt.Errorf("post AltGr test event: %w", err)
+			}
+		}
+		return nil
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(5 * time.Second)
+	for _, kind := range []string{"down", "up"} {
+		select {
+		case got := <-keys:
+			if got.Kind != kind || got.VKCode != 0x70 || !slices.Equal(got.Modifiers, []string{"ctrl", "alt"}) {
+				t.Fatalf("AltGr non-text key = %+v", got)
+			}
+		case <-deadline:
+			t.Fatalf("missing AltGr non-text key %s", kind)
+		}
+	}
+	select {
+	case got := <-text:
+		if got != "@" {
+			t.Fatalf("AltGr+Q = %q, want @", got)
+		}
+	case <-deadline:
+		t.Fatal("AltGr+Q did not produce text")
+	}
+}
+
+func TestWindowsCallbackQueue(t *testing.T) {
+	m := &windowsManager{callbackCond: sync.NewCond(&sync.Mutex{})}
+	const first, second = 1, 2
+	var got []string
+	add := func(windowID uint32, kind callbackKind, name string) {
+		m.enqueueCallback(callbackEntry{windowID: windowID, kind: kind, run: func() { got = append(got, name) }})
+	}
+	add(first, callbackMouseMove, "old move")
+	add(first, callbackMouseMove, "latest move")
+	add(second, callbackMouseMove, "other window")
+	add(first, callbackResize, "old size")
+	add(first, callbackResize, "latest size")
+	add(first, callbackCritical, "mouse down")
+	add(first, callbackResize, "size after click")
+	m.callbacksEnded = true
+	m.runCallbacks()
+	want := []string{"latest move", "other window", "latest size", "mouse down", "size after click"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("delivered callbacks = %v, want %v", got, want)
+	}
+
+	got = nil
+	for range maxPendingCallbacks {
+		add(first, callbackMouseMove, "move")
+		add(first, callbackResize, "size")
+	}
+	for _, name := range []string{"key down", "mouse down", "focus", "mouse up", "key up", "close"} {
+		add(first, callbackCritical, name)
+	}
+	if count := len(m.callbackQueue); count != maxPendingCallbacks {
+		t.Fatalf("backlogged callbacks = %d, want %d", count, maxPendingCallbacks)
+	}
+	m.runCallbacks()
+	if want := []string{"key down", "mouse down", "focus", "mouse up", "key up", "close"}; !slices.Equal(got[len(got)-len(want):], want) {
+		t.Fatalf("critical callback order after backlog = %v", got)
+	}
+	got = nil
+	for range maxPendingCallbacks + 1 {
+		add(first, callbackCritical, "key")
+	}
+	add(first, callbackMouseMove, "discarded move")
+	m.runCallbacks()
+	if len(got) != maxPendingCallbacks+1 || slices.Contains(got, "discarded move") {
+		t.Fatalf("unexpected callbacks under critical-only load = %d", len(got))
 	}
 }
 

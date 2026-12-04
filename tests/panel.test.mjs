@@ -1,0 +1,1216 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const repoRoot = path.resolve(__dirname, '..');
+const require = createRequire(import.meta.url);
+const panel = require(path.join(repoRoot, 'panel', 'app.js'));
+
+function createMockHost(handlers = {}, options = {}) {
+  const rpcCalls = [];
+  const winListeners = new Set();
+  const hostOrigin = options.hostOrigin || '';
+
+  const mockWin = {
+    addEventListener(type, fn) {
+      if (type === 'message') winListeners.add(fn);
+    },
+    removeEventListener(type, fn) {
+      if (type === 'message') winListeners.delete(fn);
+    },
+  };
+
+  function dispatchRawEvent(event) {
+    for (const fn of winListeners) {
+      fn(event);
+    }
+  }
+
+  let mockParent = null;
+
+  function dispatchFromHost(data) {
+    dispatchRawEvent({ data, source: mockParent, origin: hostOrigin });
+  }
+
+  mockParent = {
+    postMessage(msg) {
+      assert.equal(msg.type, 'reims:rpc');
+      rpcCalls.push({ id: msg.id, method: msg.method, params: msg.params });
+
+      const handler = handlers[msg.method];
+      Promise.resolve()
+        .then(() => {
+          if (!handler) throw new Error(`Unhandled RPC method: ${msg.method}`);
+          return handler(msg.params, { dispatchFromHost, dispatchRawEvent, id: msg.id });
+        })
+        .then((result) => {
+          dispatchFromHost({
+            type: 'reims:rpc-result',
+            id: msg.id,
+            ok: true,
+            result,
+          });
+        })
+        .catch((err) => {
+          dispatchFromHost({
+            type: 'reims:rpc-result',
+            id: msg.id,
+            ok: false,
+            error: err && err.message ? err.message : String(err),
+            errorDetail: err && err.detail ? err.detail : '',
+          });
+        });
+    },
+  };
+
+  const bridge = panel.createBridgeClient(
+    mockWin,
+    mockParent,
+    options.expectedOrigin ? { expectedOrigin: options.expectedOrigin } : undefined,
+  );
+  return { bridge, rpcCalls, dispatchFromHost, dispatchRawEvent, mockParent };
+}
+
+class MockClassList {
+  constructor(initial = []) {
+    this._set = new Set(initial);
+  }
+  add(...names) {
+    for (const n of names) if (n) this._set.add(n);
+  }
+  remove(...names) {
+    for (const n of names) this._set.delete(n);
+  }
+  toggle(name, force) {
+    if (force === undefined) {
+      if (this._set.has(name)) {
+        this._set.delete(name);
+        return false;
+      }
+      this._set.add(name);
+      return true;
+    }
+    if (force) this._set.add(name);
+    else this._set.delete(name);
+    return Boolean(force);
+  }
+  contains(name) {
+    return this._set.has(name);
+  }
+}
+
+class MockElement {
+  constructor(tagName = 'div', id = '') {
+    this.tagName = tagName.toUpperCase();
+    this.id = id;
+    this.classList = new MockClassList();
+    this.dataset = {};
+    this.attributes = {};
+    this.style = {
+      _props: new Map(),
+      setProperty(k, v) {
+        this._props.set(k, v);
+      },
+      getPropertyValue(k) {
+        return this._props.get(k) || '';
+      },
+    };
+    this.children = [];
+    this.listeners = new Map();
+    this._textContent = '';
+    this.value = '';
+    this.checked = false;
+    this.disabled = false;
+    this.open = false;
+    this.placeholder = '';
+    this.src = '';
+    this.alt = '';
+    this.title = '';
+  }
+
+  get className() {
+    return Array.from(this.classList._set).join(' ');
+  }
+
+  set className(val) {
+    this.classList = new MockClassList(String(val || '').split(/\s+/).filter(Boolean));
+  }
+
+  get textContent() {
+    if (this.children.length === 0) return this._textContent;
+    return this.children.map((c) => c.textContent).join('');
+  }
+
+  set textContent(val) {
+    this._textContent = String(val ?? '');
+    this.children = [];
+  }
+
+  appendChild(child) {
+    this.children.push(child);
+    return child;
+  }
+
+  setAttribute(name, value) {
+    this.attributes[name] = String(value);
+  }
+
+  getAttribute(name) {
+    return this.attributes[name] ?? null;
+  }
+
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+    this.listeners.get(type).add(fn);
+  }
+
+  dispatchEvent(type, event = {}) {
+    const set = this.listeners.get(type);
+    if (!set) return;
+    for (const fn of set) fn(event);
+  }
+
+  querySelectorAll(selector) {
+    const out = [];
+    const matchAttr = selector.match(/^\[([a-z0-9-]+)\]$/i);
+    const visit = (node) => {
+      for (const child of node.children) {
+        if (matchAttr) {
+          const attr = matchAttr[1];
+          const dataKey = attr.startsWith('data-')
+            ? attr.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())
+            : null;
+          if ((dataKey && child.dataset[dataKey] !== undefined) || child.attributes[attr] !== undefined) {
+            out.push(child);
+          }
+        }
+        visit(child);
+      }
+    };
+    visit(this);
+    return out;
+  }
+}
+
+function createMockDocument() {
+  const byId = new Map();
+  const rootEl = new MockElement('html');
+  rootEl.lang = 'zh-CN';
+  rootEl.dir = 'ltr';
+  rootEl.dataset.theme = 'light';
+
+  const make = (id, tag = 'div', i18nKey = '') => {
+    const node = new MockElement(tag, id);
+    if (i18nKey) node.dataset.i18n = i18nKey;
+    byId.set(id, node);
+    rootEl.appendChild(node);
+    return node;
+  };
+
+  make('conn-badge', 'span');
+  make('conn-badge-text', 'span', 'statusWaiting');
+  make('meta-host', 'span');
+  make('meta-sep-1', 'span');
+  make('meta-popped', 'span');
+  make('btn-refresh', 'button');
+  make('status-loading', 'section');
+  make('error-banner', 'section');
+  make('error-banner-title', 'div', 'errorTitle');
+  make('error-banner-text', 'div');
+  make('btn-error-retry', 'button', 'retry');
+  make('btn-error-dismiss', 'button', 'dismiss');
+  make('feedback-banner', 'section');
+  make('feedback-banner-text', 'div');
+  make('btn-feedback-dismiss', 'button', 'dismiss');
+  make('permission-banner', 'section');
+  make('permission-banner-desc', 'div');
+  make('btn-request-permissions', 'button', 'requestPermissions');
+  make('install-details', 'details');
+  make('install-card-title', 'span');
+  make('install-gateway-badge', 'span');
+  make('install-command-code', 'code');
+  make('btn-copy-install', 'button');
+  make('copy-fallback-hint', 'div');
+
+  make('tab-apps', 'button', 'tabApps');
+  make('tab-windows', 'button', 'tabWindows');
+  make('tab-windows-count', 'span');
+  make('tab-settings', 'button', 'tabSettings');
+  make('panel-apps', 'section');
+  make('panel-windows', 'section');
+  make('panel-settings', 'section');
+
+  make('input-app-search', 'input');
+  make('btn-clear-search', 'button');
+  make('btn-refresh-apps', 'button');
+  make('btn-toggle-custom-form', 'button');
+  make('custom-app-card', 'section');
+  make('custom-app-form', 'form');
+  make('input-custom-name', 'input');
+  make('input-custom-bundle', 'input');
+  make('input-custom-path', 'input');
+  make('input-custom-args', 'input');
+  make('custom-form-error', 'div');
+  make('btn-cancel-custom-app', 'button');
+  make('btn-save-custom-app', 'button');
+
+  make('apps-empty-state', 'section');
+  make('apps-empty-title', 'div');
+  make('apps-empty-desc', 'div');
+  make('apps-pinned-section', 'section');
+  make('apps-pinned-count', 'span');
+  make('apps-pinned-list', 'div');
+  make('apps-all-section', 'section');
+  make('apps-all-count', 'span');
+  make('apps-all-list', 'div');
+
+  make('windows-summary', 'div');
+  make('btn-refresh-windows', 'button');
+  make('windows-empty-state', 'section');
+  make('windows-empty-title', 'div');
+  make('windows-empty-desc', 'div');
+  make('windows-list-card', 'section');
+  make('windows-list', 'div');
+
+  make('settings-save-state', 'span');
+  const styleGroup = make('choice-window-style', 'div');
+  for (const val of ['native', 'borderless']) {
+    const btn = new MockElement('button');
+    btn.dataset.windowStyle = val;
+    styleGroup.appendChild(btn);
+  }
+  const inputGroup = make('choice-input-mode', 'div');
+  for (const val of ['host_ime', 'passthrough']) {
+    const btn = new MockElement('button');
+    btn.dataset.inputMode = val;
+    inputGroup.appendChild(btn);
+  }
+  make('toggle-ctrl-to-cmd', 'input');
+
+  return {
+    documentElement: rootEl,
+    getElementById(id) {
+      return byId.get(id) || null;
+    },
+    createElement(tag) {
+      return new MockElement(tag);
+    },
+    querySelectorAll(sel) {
+      return rootEl.querySelectorAll(sel);
+    },
+  };
+}
+
+function sampleDisconnectedStatus() {
+  return {
+    connected: false,
+    agent: null,
+    gateway: {
+      port: 54321,
+      hostForGuest: '10.0.2.2',
+      tokenMasked: 'abcd****wxyz',
+      installCommand: 'curl -fsSL 10.0.2.2:54321/install.sh?token=secret | sh',
+      connectedSince: '',
+    },
+    pinnedBundleIds: [],
+    customApps: [],
+    openWindowIds: [],
+    preferences: {
+      windowStyle: 'native',
+      inputMode: 'host_ime',
+      ctrlToCmd: true,
+    },
+  };
+}
+
+function sampleConnectedStatus(overrides = {}) {
+  return Object.assign({
+    connected: true,
+    agent: {
+      agentVersion: '0.1.0',
+      hostName: 'Reims-Mac',
+      macOSVersion: '15.4',
+      arch: 'x86_64',
+      permissions: {
+        screenRecording: true,
+        accessibility: true,
+      },
+    },
+    gateway: {
+      port: 54321,
+      hostForGuest: '10.0.2.2',
+      tokenMasked: 'abcd****wxyz',
+      installCommand: 'curl -fsSL 10.0.2.2:54321/install.sh?token=secret | sh',
+      connectedSince: '2026-12-04T12:00:00Z',
+    },
+    pinnedBundleIds: ['com.apple.Safari'],
+    customApps: [
+      { id: 'custom-1', name: 'WeChat', bundleId: 'com.tencent.xinWeChat', path: '/Applications/WeChat.app', args: [] },
+    ],
+    openWindowIds: [101],
+    preferences: {
+      windowStyle: 'native',
+      inputMode: 'host_ime',
+      ctrlToCmd: true,
+    },
+  }, overrides);
+}
+
+function sampleApps() {
+  return [
+    {
+      bundleId: 'com.apple.Safari',
+      name: 'Safari',
+      path: '/Applications/Safari.app',
+      iconPngBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    },
+    {
+      bundleId: 'com.apple.Notes',
+      name: 'Notes',
+      path: '/System/Applications/Notes.app',
+      iconPngBase64: '',
+    },
+    {
+      bundleId: 'com.microsoft.VSCode',
+      name: 'Visual Studio Code',
+      path: '/Applications/Visual Studio Code.app',
+      iconPngBase64: '',
+    },
+  ];
+}
+
+function sampleWindows() {
+  return [
+    {
+      id: 101,
+      pid: 2001,
+      bundleId: 'com.apple.Safari',
+      appName: 'Safari',
+      title: 'Apple',
+      x: 100,
+      y: 100,
+      width: 1280,
+      height: 800,
+      layer: 0,
+      isPopup: false,
+      isMain: true,
+    },
+    {
+      id: 102,
+      pid: 2001,
+      bundleId: 'com.apple.Safari',
+      appName: 'Safari',
+      title: 'Context Menu',
+      x: 150,
+      y: 160,
+      width: 240,
+      height: 180,
+      layer: 101,
+      isPopup: true,
+      isMain: false,
+      ownerWindowId: 101,
+    },
+    {
+      id: 103,
+      pid: 2002,
+      bundleId: 'com.apple.Notes',
+      appName: 'Notes',
+      title: 'Daily Notes',
+      x: 300,
+      y: 120,
+      width: 900,
+      height: 640,
+      layer: 0,
+      isPopup: false,
+      isMain: true,
+    },
+  ];
+}
+
+test('static panel assets obey Reims-Go L4 sandbox security rules', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'panel', 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(repoRoot, 'panel', 'styles.css'), 'utf8');
+  const js = fs.readFileSync(path.join(repoRoot, 'panel', 'app.js'), 'utf8');
+
+  for (const [name, content] of [['index.html', html], ['styles.css', css], ['app.js', js]]) {
+    assert.equal(/https?:\/\//i.test(content), false, `${name} must not reference external http(s) URLs`);
+  }
+
+  // No inline event handlers or inline scripts in HTML
+  assert.equal(/\son[a-z]+\s*=/i.test(html), false, 'index.html must not contain inline event handlers');
+  const inlineScriptTagRe = new RegExp('<' + 'script(?![^>]*\\bsrc=)', 'i');
+  assert.equal(inlineScriptTagRe.test(html), false, 'index.html must not contain inline script tags');
+
+  // No dynamic code execution in JS
+  const dynamicExecRe = new RegExp('\\b' + 'ev' + 'al\\s*\\(');
+  assert.equal(dynamicExecRe.test(js), false, 'app.js must not invoke dynamic code evaluation');
+  const dynamicFnRe = new RegExp('\\bnew\\s+' + 'Func' + 'tion\\b');
+  assert.equal(dynamicFnRe.test(js), false, 'app.js must not use dynamic Function constructor');
+  assert.equal(/\binnerHTML\b/.test(js), false, 'app.js must not assign innerHTML');
+
+  // CSS safety rules
+  assert.equal(/@import\b/i.test(css), false, 'styles.css must not use @import');
+  assert.equal(/\burl\s*\(/i.test(css), false, 'styles.css must not use url()');
+  assert.equal(/<\/style/i.test(css), false, 'styles.css must not contain </style');
+  assert.equal(/\bexpression\s*\(/i.test(css), false, 'styles.css must not use expression()');
+});
+
+test('bridge handshake, disconnected state rendering, copy install command and fallback', async () => {
+  let failCopy = false;
+  const copiedTexts = [];
+  const doc = createMockDocument();
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN', dir: 'ltr' }),
+    'events.subscribe': () => ({ ok: true }),
+    'ui.copy': ({ text }) => {
+      if (failCopy) throw new Error('clipboard denied');
+      copiedTexts.push(text);
+      return { ok: true };
+    },
+    'command.invoke': ({ command }) => {
+      if (command === 'status') return sampleDisconnectedStatus();
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+
+  assert.deepEqual(
+    host.rpcCalls.map((c) => c.method),
+    ['hello', 'events.subscribe', 'command.invoke'],
+  );
+  assert.deepEqual(host.rpcCalls[2].params, { command: 'status', args: {} });
+
+  // Disconnected UI checks
+  assert.equal(ctrl.getState().connected, false);
+  assert.equal(doc.getElementById('conn-badge').classList.contains('is-disconnected'), true);
+  assert.equal(doc.getElementById('conn-badge-text').textContent, '等待 macOS 助手连接');
+  assert.equal(doc.getElementById('install-details').open, true);
+  assert.equal(doc.getElementById('permission-banner').classList.contains('is-hidden'), true);
+  assert.equal(doc.getElementById('apps-empty-state').classList.contains('is-hidden'), false);
+  assert.equal(doc.getElementById('apps-empty-title').textContent, '尚未连接到 macOS 助手');
+
+  // Copy install command succeeds via bridge ui.copy
+  const copyOk = await ctrl.copyInstallCommand();
+  assert.deepEqual(copyOk, { ok: true, fallback: false });
+  assert.equal(copiedTexts.length, 1);
+  assert.match(copiedTexts[0], /install\.sh/);
+  assert.equal(doc.getElementById('copy-fallback-hint').classList.contains('is-hidden'), true);
+
+  // Copy install command falls back gracefully when ui.copy fails
+  failCopy = true;
+  const copyFail = await ctrl.copyInstallCommand();
+  assert.deepEqual(copyFail, { ok: false, fallback: true });
+  assert.equal(doc.getElementById('copy-fallback-hint').classList.contains('is-hidden'), false);
+  assert.match(doc.getElementById('copy-fallback-hint').textContent, /Ctrl\+C/);
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('connected state, missing permissions banner, permissions-request, theme and zh-CN/en-US switching', async () => {
+  let permRequests = 0;
+  const doc = createMockDocument();
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN', dir: 'ltr' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command }) => {
+      if (command === 'status') {
+        return sampleConnectedStatus({
+          agent: {
+            agentVersion: '0.1.0',
+            hostName: 'Reims-Mac',
+            macOSVersion: '15.4',
+            arch: 'x86_64',
+            permissions: {
+              screenRecording: false,
+              accessibility: true,
+            },
+          },
+        });
+      }
+      if (command === 'apps-list') {
+        return {
+          connected: true,
+          apps: sampleApps(),
+          pinnedBundleIds: ['com.apple.Safari'],
+          customApps: [],
+        };
+      }
+      if (command === 'windows-list') {
+        return {
+          connected: true,
+          activePid: 2001,
+          windows: sampleWindows(),
+          openWindowIds: [101],
+        };
+      }
+      if (command === 'permissions-request') {
+        permRequests += 1;
+        return { requested: true };
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+
+  assert.equal(ctrl.getState().connected, true);
+  assert.equal(doc.getElementById('conn-badge').classList.contains('is-connected'), true);
+  assert.equal(doc.getElementById('conn-badge-text').textContent, '已连接 macOS 助手');
+  assert.match(doc.getElementById('meta-host').textContent, /Reims-Mac/);
+  assert.match(doc.getElementById('meta-host').textContent, /15\.4/);
+  assert.equal(doc.getElementById('meta-popped').textContent, '已弹出 1 个窗口');
+  // Connected collapses install guide by default
+  assert.equal(doc.getElementById('install-details').open, false);
+
+  // Missing permission banner is visible and names Screen Recording
+  assert.equal(doc.getElementById('permission-banner').classList.contains('is-hidden'), false);
+  assert.match(doc.getElementById('permission-banner-desc').textContent, /屏幕录制/);
+
+  // Request permissions invokes permissions-request
+  await ctrl.requestPermissions();
+  assert.equal(permRequests, 1);
+  assert.equal(doc.getElementById('feedback-banner').classList.contains('is-hidden'), false);
+
+  // Switch theme to dark and inject custom token
+  host.dispatchFromHost({
+    type: 'reims:event',
+    event: 'theme.changed',
+    data: { appearance: 'dark', tokens: { '--accent': '#0a84ff' } },
+  });
+  assert.equal(ctrl.getState().appearance, 'dark');
+  assert.equal(doc.documentElement.dataset.theme, 'dark');
+  assert.equal(doc.documentElement.style.getPropertyValue('--accent'), '#0a84ff');
+
+  // Switch locale to en-US and verify DOM labels update
+  host.dispatchFromHost({
+    type: 'reims:event',
+    event: 'locale.changed',
+    data: { locale: 'en-US', dir: 'ltr' },
+  });
+  assert.equal(ctrl.getState().locale, 'en-US');
+  assert.equal(doc.documentElement.lang, 'en-US');
+  assert.equal(doc.getElementById('conn-badge-text').textContent, 'macOS Agent Connected');
+  assert.equal(doc.getElementById('meta-popped').textContent, '1 popped out');
+  assert.match(doc.getElementById('permission-banner-desc').textContent, /Screen Recording/);
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('apps search, pinning, custom app save/delete, icon sanitization, and launch with autoPopOut', async () => {
+  const doc = createMockDocument();
+  let pinnedBundleIds = ['com.apple.Safari'];
+  let customApps = [
+    { id: 'custom-1', name: 'WeChat', bundleId: 'com.tencent.xinWeChat', path: '/Applications/WeChat.app', args: [] },
+  ];
+  const launchCalls = [];
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command, args }) => {
+      if (command === 'status') {
+        return sampleConnectedStatus({ pinnedBundleIds, customApps });
+      }
+      if (command === 'apps-list') {
+        return { connected: true, apps: sampleApps(), pinnedBundleIds, customApps };
+      }
+      if (command === 'windows-list') {
+        return { connected: true, activePid: 2001, windows: sampleWindows(), openWindowIds: [101] };
+      }
+      if (command === 'apps-pin') {
+        if (args.pinned) {
+          if (!pinnedBundleIds.includes(args.bundleId)) pinnedBundleIds = [...pinnedBundleIds, args.bundleId];
+        } else {
+          pinnedBundleIds = pinnedBundleIds.filter((id) => id !== args.bundleId);
+        }
+        return { pinnedBundleIds };
+      }
+      if (command === 'apps-custom-save') {
+        const saved = { id: 'custom-2', ...args };
+        customApps = [...customApps, saved];
+        return { customApps };
+      }
+      if (command === 'apps-custom-delete') {
+        customApps = customApps.filter((c) => c.id !== args.id);
+        return { customApps };
+      }
+      if (command === 'apps-launch') {
+        launchCalls.push(args);
+        return { launched: true, poppedWindowId: 205 };
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+
+  // Initial partition: 2 pinned/custom (WeChat + Safari), 2 regular (Notes + VSCode)
+  assert.equal(doc.getElementById('apps-pinned-list').children.length, 2);
+  assert.equal(doc.getElementById('apps-all-list').children.length, 2);
+
+  // Search narrows results and handles no-match empty state
+  ctrl.setSearchQuery('vscode');
+  assert.equal(doc.getElementById('apps-pinned-list').children.length, 0);
+  assert.equal(doc.getElementById('apps-all-list').children.length, 1);
+
+  ctrl.setSearchQuery('nonexistent-app-xyz');
+  assert.equal(doc.getElementById('apps-empty-state').classList.contains('is-hidden'), false);
+  assert.equal(doc.getElementById('apps-empty-title').textContent, '没有匹配的应用');
+
+  ctrl.setSearchQuery('');
+
+  // Pin Notes -> moves into pinned section
+  await ctrl.togglePinApp('com.apple.Notes', true);
+  assert.equal(ctrl.getState().pinnedBundleIds.includes('com.apple.Notes'), true);
+  assert.equal(doc.getElementById('apps-pinned-list').children.length, 3);
+  assert.equal(doc.getElementById('apps-all-list').children.length, 1);
+
+  // Unpin Safari -> moves back to all apps
+  await ctrl.togglePinApp('com.apple.Safari', false);
+  assert.equal(ctrl.getState().pinnedBundleIds.includes('com.apple.Safari'), false);
+
+  // Custom app validation rejects missing name or missing bundleId/path
+  const badSave = await ctrl.saveCustomApp({ name: '', bundleId: '', path: '', argsText: '' });
+  assert.equal(badSave, null);
+  assert.equal(ctrl.getState().customForm.errorKey, 'errCustomNameRequired');
+
+  const badTarget = await ctrl.saveCustomApp({ name: 'MyTool', bundleId: '', path: '', argsText: '' });
+  assert.equal(badTarget, null);
+  assert.equal(ctrl.getState().customForm.errorKey, 'errCustomTargetRequired');
+
+  // Valid custom app save with quoted args
+  await ctrl.saveCustomApp({
+    name: 'iTerm2',
+    bundleId: 'com.googlecode.iterm2',
+    path: '/Applications/iTerm.app',
+    argsText: '--profile "Dev Box" --tab',
+  });
+  assert.equal(ctrl.getState().customApps.length, 2);
+  assert.deepEqual(ctrl.getState().customApps[1].args, ['--profile', 'Dev Box', '--tab']);
+
+  // Delete custom app
+  await ctrl.deleteCustomApp('custom-1', 'WeChat');
+  assert.equal(ctrl.getState().customApps.length, 1);
+  assert.equal(ctrl.getState().customApps[0].id, 'custom-2');
+
+  // Launch app sends autoPopOut: true
+  await ctrl.launchApp({
+    name: 'Safari',
+    bundleId: 'com.apple.Safari',
+    path: '/Applications/Safari.app',
+  });
+  assert.deepEqual(launchCalls[0], {
+    bundleId: 'com.apple.Safari',
+    path: '/Applications/Safari.app',
+    autoPopOut: true,
+  });
+
+  // Icon sanitizer accepts valid base64 and rejects scripts/URLs
+  assert.match(panel.sanitizeIconDataUrl('iVBORw0KGgo='), /^data:image\/png;base64,iVBORw0KGgo=$/);
+  assert.equal(panel.sanitizeIconDataUrl('javascript:alert(1)'), '');
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('windows tab filters isPopup, opens, retracts, and closes guest windows', async () => {
+  const doc = createMockDocument();
+  let openWindowIds = [101];
+  const closeCalls = [];
+  const openCalls = [];
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command, args }) => {
+      if (command === 'status') return sampleConnectedStatus({ openWindowIds });
+      if (command === 'apps-list') return { connected: true, apps: [], pinnedBundleIds: [], customApps: [] };
+      if (command === 'windows-list') {
+        return { connected: true, activePid: 2001, windows: sampleWindows(), openWindowIds };
+      }
+      if (command === 'windows-open') {
+        openCalls.push(args);
+        openWindowIds = [...new Set([...openWindowIds, args.windowId])];
+        return { opened: true, openWindowIds };
+      }
+      if (command === 'windows-close') {
+        closeCalls.push(args);
+        openWindowIds = openWindowIds.filter((id) => id !== args.windowId);
+        return { closed: true, openWindowIds };
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+  ctrl.setActiveTab('windows');
+
+  // 3 raw windows with 1 isPopup=true -> only 2 rendered
+  assert.equal(doc.getElementById('windows-list').children.length, 2);
+  assert.equal(doc.getElementById('tab-windows-count').textContent, '2');
+
+  // Pop out window 103
+  await ctrl.openWindow({ id: 103, pid: 2002, appName: 'Notes', title: 'Daily Notes' });
+  assert.deepEqual(openCalls[0], { windowId: 103, pid: 2002 });
+  assert.deepEqual(ctrl.getState().openWindowIds.sort(), [101, 103]);
+
+  // Retract window 101 (closeInGuest: false)
+  await ctrl.closeWindow({ id: 101, pid: 2001, appName: 'Safari', title: 'Apple' }, false);
+  assert.deepEqual(closeCalls[0], { windowId: 101, closeInGuest: false });
+  assert.deepEqual(ctrl.getState().openWindowIds, [103]);
+  assert.equal(doc.getElementById('windows-list').children.length, 2);
+
+  // Close window 103 in guest (closeInGuest: true)
+  await ctrl.closeWindow({ id: 103, pid: 2002, appName: 'Notes', title: 'Daily Notes' }, true);
+  assert.deepEqual(closeCalls[1], { windowId: 103, closeInGuest: true });
+  assert.equal(doc.getElementById('windows-list').children.length, 1);
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('settings updates invoke settings-update, show saved state, and roll back on error with retry', async () => {
+  const doc = createMockDocument();
+  let failNextUpdate = false;
+  let prefs = { windowStyle: 'native', inputMode: 'host_ime', ctrlToCmd: true };
+  const updateCalls = [];
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command, args }) => {
+      if (command === 'status') return sampleConnectedStatus({ preferences: prefs });
+      if (command === 'apps-list') return { connected: true, apps: [], pinnedBundleIds: [], customApps: [] };
+      if (command === 'windows-list') return { connected: true, activePid: 0, windows: [], openWindowIds: [] };
+      if (command === 'settings-update') {
+        updateCalls.push(args);
+        if (failNextUpdate) {
+          failNextUpdate = false;
+          throw new Error('disk full');
+        }
+        prefs = { ...prefs, ...args };
+        return { preferences: prefs };
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+  ctrl.setActiveTab('settings');
+
+  // Switch windowStyle to borderless
+  await ctrl.updateSettings({ windowStyle: 'borderless' });
+  assert.deepEqual(updateCalls[0], { windowStyle: 'borderless' });
+  assert.equal(ctrl.getState().preferences.windowStyle, 'borderless');
+  assert.equal(ctrl.getState().settingsSaved, true);
+  assert.equal(doc.getElementById('settings-save-state').textContent, '已保存');
+
+  // Switch inputMode to passthrough and ctrlToCmd to false
+  await ctrl.updateSettings({ inputMode: 'passthrough' });
+  await ctrl.updateSettings({ ctrlToCmd: false });
+  assert.equal(ctrl.getState().preferences.inputMode, 'passthrough');
+  assert.equal(ctrl.getState().preferences.ctrlToCmd, false);
+  assert.equal(doc.getElementById('toggle-ctrl-to-cmd').checked, false);
+
+  // Failed update rolls back and shows error banner; retry re-invokes settings-update
+  failNextUpdate = true;
+  await ctrl.updateSettings({ ctrlToCmd: true });
+  assert.equal(ctrl.getState().preferences.ctrlToCmd, false);
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), false);
+  assert.equal(doc.getElementById('error-banner-text').textContent, 'disk full');
+
+  await ctrl.retryLastAction();
+  assert.equal(ctrl.getState().preferences.ctrlToCmd, true);
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), true);
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('#12 bridge ignores forged RPC replies and theme.changed events from other windows or wrong origins', async () => {
+  const expectedOrigin = 'wails://wails.localhost';
+  let resolveRealRpc;
+  let capturedRpcId = '';
+  const themeEvents = [];
+
+  const host = createMockHost(
+    {
+      hello: (_params, ctx) => {
+        capturedRpcId = ctx.id;
+        return new Promise((resolve) => {
+          resolveRealRpc = resolve;
+        });
+      },
+    },
+    { hostOrigin: expectedOrigin, expectedOrigin },
+  );
+
+  host.bridge.on('theme.changed', (data) => {
+    themeEvents.push(data);
+  });
+
+  const helloPromise = host.bridge.call('hello', {});
+  await new Promise((r) => setImmediate(r));
+  assert.ok(capturedRpcId, 'RPC id should be captured');
+
+  const otherWindow = { name: 'attacker-frame' };
+
+  // Forged RPC reply with matching ID from another window must be ignored
+  host.dispatchRawEvent({
+    source: otherWindow,
+    origin: expectedOrigin,
+    data: {
+      type: 'reims:rpc-result',
+      id: capturedRpcId,
+      ok: true,
+      result: { bridgeApi: 'forged', locale: 'en-US' },
+    },
+  });
+
+  // Forged RPC reply from parent with wrong origin must also be ignored
+  host.dispatchRawEvent({
+    source: host.mockParent,
+    origin: 'wails://evil.localhost',
+    data: {
+      type: 'reims:rpc-result',
+      id: capturedRpcId,
+      ok: true,
+      result: { bridgeApi: 'forged-origin', locale: 'en-US' },
+    },
+  });
+
+  // Forged theme.changed event from another window must be ignored
+  host.dispatchRawEvent({
+    source: otherWindow,
+    origin: expectedOrigin,
+    data: {
+      type: 'reims:event',
+      event: 'theme.changed',
+      data: { appearance: 'dark', tokens: { '--accent': '#ff0000' } },
+    },
+  });
+  host.dispatchRawEvent({
+    source: otherWindow,
+    origin: expectedOrigin,
+    data: {
+      type: 'reims:theme',
+      appearance: 'dark',
+      tokens: { '--accent': '#ff0000' },
+    },
+  });
+  assert.equal(themeEvents.length, 0);
+
+  // Authentic host theme event is accepted
+  host.dispatchFromHost({
+    type: 'reims:event',
+    event: 'theme.changed',
+    data: { appearance: 'dark', tokens: { '--accent': '#0a84ff' } },
+  });
+  assert.equal(themeEvents.length, 1);
+  assert.equal(themeEvents[0].appearance, 'dark');
+
+  // Authentic host RPC reply resolves the pending call
+  resolveRealRpc({ bridgeApi: '1.1.0', locale: 'zh-CN' });
+  const result = await helloPromise;
+  assert.equal(result.bridgeApi, '1.1.0');
+  assert.equal(result.locale, 'zh-CN');
+
+  host.bridge.destroy();
+});
+
+test('#16 stale apps-list and status responses do not roll back newer pin or settings writes', async () => {
+  const doc = createMockDocument();
+  let pinnedBundleIds = ['com.apple.Safari'];
+  let prefs = { windowStyle: 'native', inputMode: 'host_ime', ctrlToCmd: true };
+  let delayNextAppsList = false;
+  let releaseDelayedAppsList = null;
+  let delayNextStatus = false;
+  let releaseDelayedStatus = null;
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command, args }) => {
+      if (command === 'status') {
+        const snapshot = sampleConnectedStatus({ pinnedBundleIds: pinnedBundleIds.slice(), preferences: { ...prefs } });
+        if (delayNextStatus) {
+          delayNextStatus = false;
+          return new Promise((resolve) => {
+            releaseDelayedStatus = () => resolve(snapshot);
+          });
+        }
+        return snapshot;
+      }
+      if (command === 'apps-list') {
+        const snapshot = {
+          connected: true,
+          apps: sampleApps(),
+          pinnedBundleIds: pinnedBundleIds.slice(),
+          customApps: [],
+        };
+        if (delayNextAppsList) {
+          delayNextAppsList = false;
+          return new Promise((resolve) => {
+            releaseDelayedAppsList = () => resolve(snapshot);
+          });
+        }
+        return snapshot;
+      }
+      if (command === 'windows-list') {
+        return { connected: true, activePid: 2001, windows: sampleWindows(), openWindowIds: [101] };
+      }
+      if (command === 'apps-pin') {
+        if (args.pinned && !pinnedBundleIds.includes(args.bundleId)) {
+          pinnedBundleIds = [...pinnedBundleIds, args.bundleId];
+        } else if (!args.pinned) {
+          pinnedBundleIds = pinnedBundleIds.filter((id) => id !== args.bundleId);
+        }
+        return { pinnedBundleIds: pinnedBundleIds.slice() };
+      }
+      if (command === 'settings-update') {
+        prefs = { ...prefs, ...args };
+        return { preferences: { ...prefs } };
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+
+  // Start an apps-list request that captures old pinnedBundleIds and stalls
+  delayNextAppsList = true;
+  const staleAppsPromise = ctrl.refreshApps({ refresh: false });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(typeof releaseDelayedAppsList, 'function');
+
+  // While apps-list is in flight, pin Notes
+  await ctrl.togglePinApp('com.apple.Notes', true);
+  assert.deepEqual(ctrl.getState().pinnedBundleIds, ['com.apple.Safari', 'com.apple.Notes']);
+
+  // Deliver the stale apps-list response -> must NOT roll back Notes pin
+  releaseDelayedAppsList();
+  await staleAppsPromise;
+  assert.deepEqual(ctrl.getState().pinnedBundleIds, ['com.apple.Safari', 'com.apple.Notes']);
+
+  // Start a status poll that captures old preferences and stalls
+  delayNextStatus = true;
+  const staleStatusPromise = ctrl.refreshStatus();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(typeof releaseDelayedStatus, 'function');
+
+  // Update settings to borderless while stale status is in flight
+  await ctrl.updateSettings({ windowStyle: 'borderless' });
+  assert.equal(ctrl.getState().preferences.windowStyle, 'borderless');
+
+  // Deliver stale status -> must NOT roll back preferences
+  releaseDelayedStatus();
+  await staleStatusPromise;
+  assert.equal(ctrl.getState().preferences.windowStyle, 'borderless');
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('#17 parseArgsString and custom app validation preserve empty args and reject unclosed quotes', async () => {
+  // Explicit empty string arguments are preserved
+  assert.deepEqual(panel.parseArgsString('--label "" --tail ok'), ['--label', '', '--tail', 'ok']);
+  assert.deepEqual(panel.parseArgsString("--label '' --tail ok"), ['--label', '', '--tail', 'ok']);
+  assert.deepEqual(panel.parseArgsString('""'), ['']);
+  assert.deepEqual(panel.parseArgsString('--profile "Dev Box" --empty "" --end'), [
+    '--profile',
+    'Dev Box',
+    '--empty',
+    '',
+    '--end',
+  ]);
+  assert.deepEqual(panel.parseArgsString('   '), []);
+
+  // Unclosed quotes throw with UNCLOSED_QUOTE code
+  assert.throws(
+    () => panel.parseArgsString('--label "unclosed'),
+    (err) => err && err.code === 'UNCLOSED_QUOTE',
+  );
+  assert.throws(
+    () => panel.parseArgsString("--label 'unclosed"),
+    (err) => err && err.code === 'UNCLOSED_QUOTE',
+  );
+
+  // Array input in validateCustomAppInput also preserves explicit empty string
+  const arrayCheck = panel.validateCustomAppInput({
+    name: 'CLI Tool',
+    path: '/Applications/CLI.app',
+    args: ['--label', '', '--tail', 'ok'],
+  });
+  assert.equal(arrayCheck.ok, true);
+  assert.deepEqual(arrayCheck.payload.args, ['--label', '', '--tail', 'ok']);
+
+  // Form validation surfaces bilingual error message on unclosed quote
+  const doc = createMockDocument();
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command }) => {
+      if (command === 'status') return sampleConnectedStatus();
+      if (command === 'apps-list') return { connected: true, apps: [], pinnedBundleIds: [], customApps: [] };
+      if (command === 'windows-list') return { connected: true, activePid: 0, windows: [], openWindowIds: [] };
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+
+  const res = await ctrl.saveCustomApp({
+    name: 'BrokenArgsApp',
+    bundleId: 'com.example.broken',
+    path: '',
+    argsText: '--title "missing end quote',
+  });
+  assert.equal(res, null);
+  assert.equal(ctrl.getState().customForm.errorKey, 'errCustomArgsUnclosedQuote');
+  assert.equal(doc.getElementById('custom-form-error').classList.contains('is-hidden'), false);
+  assert.match(doc.getElementById('custom-form-error').textContent, /未闭合/);
+
+  // Switch to en-US and verify English error message
+  host.dispatchFromHost({
+    type: 'reims:event',
+    event: 'locale.changed',
+    data: { locale: 'en-US', dir: 'ltr' },
+  });
+  assert.match(doc.getElementById('custom-form-error').textContent, /unclosed quote/i);
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('#2 & #7 failed closeInGuest preserves row with error banner, and launch without pop-out gives clear hint', async () => {
+  const doc = createMockDocument();
+  let closeMode = 'reject';
+  let launchResponse = { launched: true };
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command }) => {
+      if (command === 'status') return sampleConnectedStatus({ openWindowIds: [101] });
+      if (command === 'apps-list') return { connected: true, apps: sampleApps(), pinnedBundleIds: [], customApps: [] };
+      if (command === 'windows-list') {
+        return { connected: true, activePid: 2001, windows: sampleWindows(), openWindowIds: [101] };
+      }
+      if (command === 'windows-close') {
+        if (closeMode === 'reject') {
+          throw new Error('Accessibility permission required to close window');
+        }
+        return { closed: false, error: 'Window has no close button' };
+      }
+      if (command === 'apps-launch') {
+        return launchResponse;
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+  ctrl.setActiveTab('windows');
+
+  // 2 normal windows rendered initially
+  assert.equal(doc.getElementById('windows-list').children.length, 2);
+
+  // Rejecting windows-close(closeInGuest: true) preserves the row and shows error banner
+  const failedReject = await ctrl.closeWindow({ id: 103, pid: 2002, appName: 'Notes', title: 'Daily Notes' }, true);
+  assert.equal(failedReject, null);
+  assert.equal(doc.getElementById('windows-list').children.length, 2);
+  assert.equal(ctrl.getState().windows.some((w) => w.id === 103), true);
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), false);
+  assert.match(doc.getElementById('error-banner-text').textContent, /Accessibility permission/);
+
+  // Explicit { closed: false } response also preserves the row and shows error banner
+  closeMode = 'false';
+  const failedFalse = await ctrl.closeWindow({ id: 103, pid: 2002, appName: 'Notes', title: 'Daily Notes' }, true);
+  assert.equal(failedFalse, null);
+  assert.equal(doc.getElementById('windows-list').children.length, 2);
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), false);
+  assert.match(doc.getElementById('error-banner-text').textContent, /no close button/);
+
+  // Launch succeeds without poppedWindowId -> clear hint to switch to Running Windows
+  launchResponse = { launched: true };
+  await ctrl.launchApp({ name: 'Notes', bundleId: 'com.apple.Notes' });
+  assert.match(doc.getElementById('feedback-banner-text').textContent, /暂未检测到可弹出窗口/);
+  assert.match(doc.getElementById('feedback-banner-text').textContent, /运行中窗口/);
+
+  // Launch succeeds without poppedWindowId with reason -> includes reason
+  launchResponse = { launched: true, reason: '等待窗口超时' };
+  await ctrl.launchApp({ name: 'Notes', bundleId: 'com.apple.Notes' });
+  assert.match(doc.getElementById('feedback-banner-text').textContent, /等待窗口超时/);
+
+  // Launch succeeds with poppedWindowId -> shows popped window ID
+  launchResponse = { launched: true, poppedWindowId: 309 };
+  await ctrl.launchApp({ name: 'Safari', bundleId: 'com.apple.Safari' });
+  assert.match(doc.getElementById('feedback-banner-text').textContent, /#309/);
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('#1 hidden panel keeps low-frequency status keepalive when windows are popped out, and pauses when none are open', async () => {
+  let statusCalls = 0;
+  let openWindowIds = [101];
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command }) => {
+      if (command === 'status') {
+        statusCalls += 1;
+        return sampleConnectedStatus({ openWindowIds: openWindowIds.slice() });
+      }
+      if (command === 'apps-list') return { connected: true, apps: [], pinnedBundleIds: [], customApps: [] };
+      if (command === 'windows-list') return { connected: true, activePid: 2001, windows: sampleWindows(), openWindowIds: openWindowIds.slice() };
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({
+    bridge: host.bridge,
+    pollIntervalMs: 0,
+    keepAliveIntervalMs: 25,
+  });
+  await ctrl.init();
+  const initialStatusCalls = statusCalls;
+
+  // Hide panel while window 101 is still popped out -> keepalive status calls should fire
+  host.dispatchFromHost({
+    type: 'reims:event',
+    event: 'view.visibilityChanged',
+    data: { visible: false },
+  });
+  await new Promise((r) => setTimeout(r, 90));
+  assert.ok(statusCalls > initialStatusCalls, `expected keepalive status calls while hidden with open windows (got ${statusCalls} vs ${initialStatusCalls})`);
+
+  // When popped windows drop to 0, keepalive stops after next tick observes empty openWindowIds
+  openWindowIds = [];
+  await new Promise((r) => setTimeout(r, 60));
+  const afterCloseStatusCalls = statusCalls;
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(statusCalls, afterCloseStatusCalls, 'keepalive should pause once no windows are popped out');
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});

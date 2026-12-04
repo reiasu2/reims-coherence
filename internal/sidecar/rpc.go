@@ -16,6 +16,8 @@ const PluginAPI = "1.2.0"
 const MethodNotFound = -32601
 const maxFrameBytes = 8 << 20
 
+var errFrameTooLarge = errors.New("JSON-RPC response exceeds the 8 MiB frame limit")
+
 type RPCError struct {
 	Code    int             `json:"code"`
 	Message string          `json:"message"`
@@ -117,11 +119,20 @@ func (s *Server) Call(ctx context.Context, method string, params, result any) er
 
 // Serve handles one connection until shutdown, EOF, or a framing error.
 func (s *Server) Serve(handle CommandHandler, closeWorkflow func()) error {
+	return s.ServeWithInitialize(nil, handle, closeWorkflow)
+}
+
+func (s *Server) ServeWithInitialize(initialize func(context.Context, string) error, handle CommandHandler, closeWorkflow func()) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	var invoked sync.WaitGroup
+	var initialized chan struct{}
+	var initializeErr error
 	shutdown := sync.OnceFunc(func() {
 		cancel()
 		close(s.done)
+		if initialized != nil {
+			<-initialized
+		}
 		if closeWorkflow != nil {
 			closeWorkflow()
 		}
@@ -153,6 +164,7 @@ func (s *Server) Serve(handle CommandHandler, closeWorkflow func()) error {
 
 	writeErr := make(chan error, 1)
 	var reportWriteErr sync.Once
+	report := func(err error) { reportWriteErr.Do(func() { writeErr <- err }) }
 	for {
 		select {
 		case next <- struct{}{}:
@@ -225,6 +237,16 @@ func (s *Server) Serve(handle CommandHandler, closeWorkflow func()) error {
 			}{PluginAPI: PluginAPI}, nil); err != nil {
 				return err
 			}
+			if initialize != nil && initialized == nil {
+				initialized = make(chan struct{})
+				go func() {
+					defer close(initialized)
+					initializeErr = initialize(ctx, init.DataDir)
+					if initializeErr != nil && ctx.Err() == nil {
+						report(initializeErr)
+					}
+				}()
+			}
 		case "plugin/shutdown":
 			shutdown()
 			select {
@@ -244,14 +266,25 @@ func (s *Server) Serve(handle CommandHandler, closeWorkflow func()) error {
 				}
 				continue
 			}
+			ready := initialized
 			invoked.Go(func() {
-				result, err := handle(ctx, cmd.Command, cmd.Args)
+				var result any
+				var err error
+				if ready != nil {
+					<-ready
+					err = initializeErr
+				} else if initialize != nil {
+					err = errors.New("Coherence has not been initialized")
+				}
+				if err == nil {
+					result, err = handle(ctx, cmd.Command, cmd.Args)
+				}
 				var rpcErr *RPCError
 				if err != nil && !errors.As(err, &rpcErr) {
 					rpcErr = &RPCError{Code: -32000, Message: err.Error()}
 				}
 				if err := s.respond(req.ID, result, rpcErr); err != nil {
-					reportWriteErr.Do(func() { writeErr <- err })
+					report(err)
 				}
 			})
 		default:
@@ -288,7 +321,11 @@ func (s *Server) respond(id json.RawMessage, result any, rpcErr *RPCError) error
 			reply.Result = raw
 		}
 	}
-	return s.write(reply)
+	err := s.write(reply)
+	if errors.Is(err, errFrameTooLarge) {
+		return s.write(message{Version: "2.0", ID: id, Error: &RPCError{Code: -32603, Message: err.Error()}})
+	}
+	return err
 }
 
 func (s *Server) write(msg message) error {
@@ -297,7 +334,7 @@ func (s *Server) write(msg message) error {
 		return err
 	}
 	if len(body) > maxFrameBytes {
-		return errors.New("JSON-RPC body exceeds size limit")
+		return errFrameTooLarge
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()

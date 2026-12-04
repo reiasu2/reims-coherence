@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -225,6 +226,41 @@ func (f *fixture) finish(result <-chan invocation) fields {
 	}
 }
 
+func (f *fixture) acceptSubscribe() *protocol.SubscribeWindow {
+	f.t.Helper()
+	req := expect[*protocol.SubscribeWindow](f)
+	if req.RequestID == "" {
+		f.t.Fatal("subscribe_window has no requestId")
+	}
+	f.send(protocol.CommandAckMessage{RequestID: req.RequestID, OK: true, PID: req.PID, WindowID: req.WindowID})
+	return req
+}
+
+func (f *fixture) openWindowForTest(id uint32, pid int32) fields {
+	f.t.Helper()
+	result := f.begin("windows-open", fmt.Sprintf(`{"windowId":%d,"pid":%d}`, id, pid))
+	equal(f.t, f.acceptSubscribe().WindowID, id)
+	return f.finish(result)
+}
+
+func (f *fixture) waitForHost(ready func() bool) {
+	f.t.Helper()
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	for !ready() {
+		select {
+		case <-ticker.C:
+		case <-f.ctx.Done():
+			f.t.Fatal(f.ctx.Err())
+		}
+	}
+}
+
+func (f *fixture) waitForHostIDs(ids ...uint32) {
+	f.t.Helper()
+	f.waitForHost(func() bool { return slices.Equal(f.host.OpenWindowIDs(), ids) })
+}
+
 func equal(t *testing.T, got, want any) {
 	t.Helper()
 	if !reflect.DeepEqual(got, want) {
@@ -289,8 +325,10 @@ func TestSidecarCommands(t *testing.T) {
 	f.send(protocol.WindowsSnapshot{RequestID: listWindows.RequestID, Windows: []protocol.GuestWindow{w}, ActivePID: 7})
 	equal(t, f.finish(refreshWindows)["windows"], []protocol.GuestWindow{w})
 
-	equal(t, f.invoke("windows-open", `{"windowId":40,"pid":7}`)["openWindowIds"], []uint32{40})
-	equal(t, expect[*protocol.SubscribeWindow](f), &protocol.SubscribeWindow{WindowID: 40, PID: 7, FollowPopups: true, MaxFPS: 20, Format: "png"})
+	opened := f.begin("windows-open", `{"windowId":40,"pid":7}`)
+	subscribe := f.acceptSubscribe()
+	equal(t, subscribe, &protocol.SubscribeWindow{RequestID: subscribe.RequestID, WindowID: 40, PID: 7, FollowPopups: true, MaxFPS: 20, Format: "png"})
+	equal(t, f.finish(opened)["openWindowIds"], []uint32{40})
 	prefs := protocol.Preferences{WindowStyle: "borderless", InputMode: "passthrough", CtrlToCmd: false}
 	equal(t, f.invoke("settings-update", `{"windowStyle":"borderless","inputMode":"passthrough","ctrlToCmd":false}`)["preferences"], prefs)
 	state, err := f.store.LoadState()
@@ -304,9 +342,12 @@ func TestSidecarCommands(t *testing.T) {
 
 	equal(t, f.invoke("permissions-request", "{}")["requested"], true)
 	_ = expect[*protocol.RequestPermissions](f)
-	equal(t, f.invoke("windows-close", `{"windowId":40,"closeInGuest":true}`)["openWindowIds"], []uint32{})
+	closed := f.begin("windows-close", `{"windowId":40,"closeInGuest":true}`)
+	closeReq := expect[*protocol.CloseWindow](f)
+	equal(t, closeReq, &protocol.CloseWindow{RequestID: closeReq.RequestID, WindowID: 40, PID: 7})
+	f.send(protocol.CommandAckMessage{RequestID: closeReq.RequestID, OK: true, PID: 7, WindowID: 40})
 	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, uint32(40))
-	equal(t, expect[*protocol.CloseWindow](f), &protocol.CloseWindow{WindowID: 40, PID: 7})
+	equal(t, f.finish(closed)["openWindowIds"], []uint32{})
 
 	launch := f.begin("apps-launch", `{"path":"/Applications/Test.app","args":["one"],"autoPopOut":true}`)
 	baseline := expect[*protocol.ListWindows](f)
@@ -314,14 +355,13 @@ func TestSidecarCommands(t *testing.T) {
 	launchCmd := expect[*protocol.LaunchApp](f)
 	equal(t, launchCmd.Path, "/Applications/Test.app")
 	equal(t, launchCmd.Args, []string{"one"})
-	barrier := expect[*protocol.ListWindows](f)
-	f.send(protocol.WindowsSnapshot{RequestID: barrier.RequestID, Windows: []protocol.GuestWindow{w}})
+	f.send(protocol.CommandAckMessage{RequestID: launchCmd.RequestID, OK: true, PID: w.PID})
 	unrelated := protocol.GuestWindow{ID: 60, PID: 17, BundleID: "com.other", IsMain: true}
 	newWindow := w
 	newWindow.ID = 41
 	f.snapshot(8, w, unrelated, newWindow)
+	equal(t, f.acceptSubscribe().WindowID, uint32(41))
 	equal(t, f.finish(launch), fields{"launched": true, "poppedWindowId": uint32(41)})
-	equal(t, expect[*protocol.SubscribeWindow](f).WindowID, uint32(41))
 	equal(t, f.invoke("apps-pin", `{"bundleId":"com.test.app","pinned":false}`)["pinnedBundleIds"], []string{})
 }
 
@@ -333,13 +373,12 @@ func TestWindowFollowingCallbacksAndDisconnect(t *testing.T) {
 	popup := protocol.GuestWindow{ID: 3, PID: 12, IsPopup: true, X: 24, Y: 39, Width: 150, Height: 100}
 	other := protocol.GuestWindow{ID: 4, PID: 13, Width: 150, Height: 100}
 	f.snapshot(1, main)
-	f.invoke("windows-open", `{"windowId":1,"pid":12}`)
-	equal(t, expect[*protocol.SubscribeWindow](f).WindowID, main.ID)
+	f.openWindowForTest(main.ID, main.PID)
 
 	main.Title, main.X, main.Y, main.Width, main.Height = "Renamed", 15, 20, 650, 350
 	f.snapshot(2, main, child, popup, other)
-	equal(t, expect[*protocol.SubscribeWindow](f).WindowID, child.ID)
-	equal(t, expect[*protocol.SubscribeWindow](f).WindowID, popup.ID)
+	equal(t, f.acceptSubscribe().WindowID, child.ID)
+	equal(t, f.acceptSubscribe().WindowID, popup.ID)
 	equal(t, f.host.OpenWindowIDs(), []uint32{1, 2, 3})
 	spec := f.host.spec(1)
 	equal(t, spec.Title, "Renamed")
@@ -381,37 +420,155 @@ func TestWindowFollowingCallbacksAndDisconnect(t *testing.T) {
 
 	popup.ID = 5
 	f.snapshot(5, main, popup, other)
-	equal(t, expect[*protocol.SubscribeWindow](f).WindowID, popup.ID)
+	equal(t, f.acceptSubscribe().WindowID, popup.ID)
 	equal(t, f.invoke("windows-close", `{"windowId":1}`)["closed"], true)
 	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, main.ID)
 	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, popup.ID)
 	equal(t, f.host.OpenWindowIDs(), []uint32{})
 
-	f.invoke("windows-open", `{"windowId":1,"pid":12}`)
-	equal(t, expect[*protocol.SubscribeWindow](f).WindowID, main.ID)
+	f.openWindowForTest(main.ID, main.PID)
 	f.snapshot(6, main, popup, other)
-	equal(t, expect[*protocol.SubscribeWindow](f).WindowID, popup.ID)
+	equal(t, f.acceptSubscribe().WindowID, popup.ID)
 	if err := f.host.CloseWindow(main.ID); err != nil {
 		t.Fatal(err)
 	}
-	f.host.callbacks.OnClose(main.ID, main.PID, true)
+	nativeClose := make(chan struct{})
+	go func() {
+		f.host.callbacks.OnClose(main.ID, main.PID, true)
+		close(nativeClose)
+	}()
+	closeReq := expect[*protocol.CloseWindow](f)
+	equal(t, closeReq.WindowID, main.ID)
+	f.send(protocol.CommandAckMessage{RequestID: closeReq.RequestID, OK: true, PID: main.PID, WindowID: main.ID})
 	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, main.ID)
-	equal(t, expect[*protocol.CloseWindow](f).WindowID, main.ID)
 	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, popup.ID)
+	<-nativeClose
 	equal(t, f.host.OpenWindowIDs(), []uint32{})
 
-	f.invoke("windows-open", `{"windowId":1,"pid":12}`)
-	equal(t, expect[*protocol.SubscribeWindow](f).WindowID, main.ID)
+	f.openWindowForTest(main.ID, main.PID)
 	f.snapshot(7, main, popup, other)
-	equal(t, expect[*protocol.SubscribeWindow](f).WindowID, popup.ID)
+	equal(t, f.acceptSubscribe().WindowID, popup.ID)
 	if err := f.agent.Close(); err != nil {
 		t.Fatal(err)
 	}
 	f.waitFor(func(c *Controller) bool { return c.session == nil })
+	f.waitForHostIDs()
 	equal(t, f.invoke("status", "{}")["openWindowIds"], []uint32{})
 	equal(t, f.invoke("windows-list", "{}")["windows"], []protocol.GuestWindow{})
 
 	f.connect()
 	f.snapshot(8, main, popup)
 	equal(t, f.host.OpenWindowIDs(), []uint32{})
+}
+
+func TestWindowCommandsRespectGuestRejectionAndDisappearance(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	w := protocol.GuestWindow{ID: 1, PID: 12, IsMain: true}
+	f.snapshot(1, w)
+	for _, previouslyOpen := range []bool{false, true} {
+		if previouslyOpen {
+			f.openWindowForTest(w.ID, w.PID)
+		}
+		open := f.begin("windows-open", `{"windowId":1,"pid":12}`)
+		req := expect[*protocol.SubscribeWindow](f)
+		equal(t, f.host.HasWindow(w.ID), true)
+		f.send(protocol.Error{RequestID: req.RequestID, Code: "screen_recording_denied", Message: "Allow Screen Recording"})
+		if previouslyOpen {
+			equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, w.ID)
+		}
+		outcome := <-open
+		if outcome.err == nil || !strings.Contains(outcome.err.Error(), "Allow Screen Recording") {
+			t.Fatalf("open result: %+v", outcome)
+		}
+		equal(t, f.host.HasWindow(w.ID), false)
+		equal(t, f.invoke("status", "{}")["openWindowIds"], []uint32{})
+	}
+
+	f.openWindowForTest(w.ID, w.PID)
+	closeInGuest := f.begin("windows-close", `{"windowId":1,"closeInGuest":true}`)
+	closeReq := expect[*protocol.CloseWindow](f)
+	equal(t, f.finish(f.begin("status", "{}"))["openWindowIds"], []uint32{1})
+	f.send(protocol.CommandAckMessage{
+		RequestID: closeReq.RequestID, Code: "ambiguous_window", Message: "Cannot identify the window",
+	})
+	outcome := <-closeInGuest
+	if outcome.err == nil || !strings.Contains(outcome.err.Error(), "ambiguous_window") {
+		t.Fatalf("close result: %+v", outcome)
+	}
+	equal(t, f.host.HasWindow(w.ID), true)
+
+	closeInGuest = f.begin("windows-close", `{"windowId":1,"closeInGuest":true}`)
+	_ = expect[*protocol.CloseWindow](f)
+	f.snapshot(2)
+	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, w.ID)
+	equal(t, f.finish(closeInGuest), fields{"closed": true, "openWindowIds": []uint32{}})
+}
+
+func TestPopupsFollowTheirOwnMainWindow(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	first := protocol.GuestWindow{ID: 1, PID: 12, IsMain: true, X: 10.1, Y: 30.8}
+	second := protocol.GuestWindow{ID: 2, PID: 12, X: 70.8, Y: 45.1}
+	firstPopup := protocol.GuestWindow{ID: 3, PID: 12, OwnerWindowID: 1, IsPopup: true, X: 8.5, Y: 40.4}
+	secondPopup := protocol.GuestWindow{ID: 4, PID: 12, OwnerWindowID: 2, IsPopup: true, X: 101.3, Y: 42.6}
+	f.snapshot(1, first, second)
+	f.openWindowForTest(first.ID, first.PID)
+	f.openWindowForTest(second.ID, second.PID)
+	f.snapshot(2, first, second, firstPopup, secondPopup)
+	equal(t, f.acceptSubscribe().WindowID, firstPopup.ID)
+	equal(t, f.acceptSubscribe().WindowID, secondPopup.ID)
+	f.waitFor(func(c *Controller) bool { return len(c.open) == 4 })
+	a, b := f.host.spec(firstPopup.ID), f.host.spec(secondPopup.ID)
+	equal(t, a.OwnerWindowID, first.ID)
+	equal(t, []int{a.OffsetX, a.OffsetY}, []int{-2, 10})
+	equal(t, b.OwnerWindowID, second.ID)
+	equal(t, []int{b.OffsetX, b.OffsetY}, []int{31, -3})
+
+	second.X += 9
+	f.snapshot(3, first, second, firstPopup, secondPopup)
+	f.waitForHost(func() bool { return f.host.spec(secondPopup.ID).OffsetX == 22 })
+	equal(t, f.invoke("windows-close", `{"windowId":1}`)["openWindowIds"], []uint32{2, 4})
+	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, first.ID)
+	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, firstPopup.ID)
+	f.snapshot(4, first, second, firstPopup, secondPopup)
+	f.waitForHostIDs(second.ID, secondPopup.ID)
+}
+
+func TestLaunchPopsOutReusedMainWindowForAcknowledgedPID(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	windows := []protocol.GuestWindow{
+		{ID: 9, PID: 12, BundleID: "wrong.app", IsMain: true},
+		{ID: 10, PID: 13, BundleID: "target.app"},
+		{ID: 11, PID: 13, BundleID: "target.app", IsMain: true},
+	}
+	launch := f.begin("apps-launch", `{"bundleId":"wrong.app","path":"/Applications/Target.app","autoPopOut":true}`)
+	baseline := expect[*protocol.ListWindows](f)
+	f.send(protocol.WindowsSnapshot{RequestID: baseline.RequestID, Windows: windows})
+	request := expect[*protocol.LaunchApp](f)
+	f.send(protocol.CommandAckMessage{RequestID: request.RequestID, OK: true, PID: 13})
+	equal(t, f.acceptSubscribe().WindowID, uint32(11))
+	equal(t, f.finish(launch), fields{"launched": true, "poppedWindowId": uint32(11)})
+}
+
+func TestAppsListDropsOnlyUnpinnedIconsAboveBudget(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	f.invoke("apps-pin", `{"bundleId":"pinned","pinned":true}`)
+	refresh := f.begin("apps-list", `{"refresh":true}`)
+	req := expect[*protocol.ListApps](f)
+	apps := []protocol.GuestApp{
+		{BundleID: "pinned", IconPNGBase64: "saved"},
+		{BundleID: "unpinned", IconPNGBase64: strings.Repeat("A", 5<<20)},
+	}
+	f.send(protocol.AppsSnapshot{RequestID: req.RequestID, Apps: apps})
+	result := f.finish(refresh)
+	returned := result["apps"].([]protocol.GuestApp)
+	equal(t, returned[0].IconPNGBase64, "saved")
+	equal(t, returned[1].IconPNGBase64, "")
+	f.mu.Lock()
+	cachedSize := len(f.apps[1].IconPNGBase64)
+	f.mu.Unlock()
+	equal(t, cachedSize, 5<<20)
 }

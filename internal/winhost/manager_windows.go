@@ -24,6 +24,21 @@ type uiCall struct {
 	result chan error
 }
 
+type callbackKind uint8
+
+const (
+	callbackCritical callbackKind = iota
+	callbackMouseMove
+	callbackResize
+	maxPendingCallbacks = 256
+)
+
+type callbackEntry struct {
+	run      func()
+	windowID uint32
+	kind     callbackKind
+}
+
 type windowsManager struct {
 	cb   Callbacks
 	done chan struct{}
@@ -38,7 +53,7 @@ type windowsManager struct {
 	open map[uint32]*nativeWindow
 
 	callbackCond   *sync.Cond
-	callbackQueue  []func()
+	callbackQueue  []callbackEntry
 	callbacksEnded bool
 }
 
@@ -101,8 +116,9 @@ func (m *windowsManager) run(ready chan<- struct{}) {
 		}
 		if entry, ok := windows.Load(msg.hwnd); ok && (msg.message == wmKeyDown || msg.message == wmSysKeyDown) {
 			w := entry.(*nativeWindow)
-			if w.keyUsesText(uint32(msg.wParam), currentModifiers()) {
+			if w.keyUsesText(messageKey(uint32(msg.wParam), msg.lParam), currentModifiers()) {
 				translateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+				continue
 			}
 		}
 		dispatchMessage.Call(uintptr(unsafe.Pointer(&msg)))
@@ -189,10 +205,31 @@ func (m *windowsManager) dispatch() {
 
 // Callbacks can call back into the manager, so they execute in order off the UI thread.
 func (m *windowsManager) notify(callback func()) {
+	m.enqueueCallback(callbackEntry{run: callback})
+}
+
+func (m *windowsManager) enqueueCallback(callback callbackEntry) {
 	m.callbackCond.L.Lock()
+	defer m.callbackCond.L.Unlock()
+	if last := len(m.callbackQueue) - 1; last >= 0 && callback.kind != callbackCritical &&
+		m.callbackQueue[last].kind == callback.kind && m.callbackQueue[last].windowID == callback.windowID {
+		m.callbackQueue[last] = callback
+		return
+	}
+	if len(m.callbackQueue) >= maxPendingCallbacks {
+		oldest := slices.IndexFunc(m.callbackQueue, func(entry callbackEntry) bool {
+			return entry.kind != callbackCritical
+		})
+		if oldest >= 0 {
+			m.callbackQueue = slices.Delete(m.callbackQueue, oldest, oldest+1)
+		} else if callback.kind != callbackCritical {
+			return
+		}
+		// Critical-only bursts may exceed the cap. Blocking the UI thread here
+		// can deadlock a callback that is waiting for the UI thread.
+	}
 	m.callbackQueue = append(m.callbackQueue, callback)
 	m.callbackCond.Signal()
-	m.callbackCond.L.Unlock()
 }
 
 func (m *windowsManager) runCallbacks() {
@@ -201,15 +238,15 @@ func (m *windowsManager) runCallbacks() {
 		for len(m.callbackQueue) == 0 && !m.callbacksEnded {
 			m.callbackCond.Wait()
 		}
-		callbacks := m.callbackQueue
-		m.callbackQueue = nil
-		m.callbackCond.L.Unlock()
-		if len(callbacks) == 0 {
+		if len(m.callbackQueue) == 0 {
+			m.callbackCond.L.Unlock()
 			return
 		}
-		for _, callback := range callbacks {
-			callback()
-		}
+		callback := m.callbackQueue[0]
+		m.callbackQueue[0] = callbackEntry{}
+		m.callbackQueue = m.callbackQueue[1:]
+		m.callbackCond.L.Unlock()
+		callback.run()
 	}
 }
 

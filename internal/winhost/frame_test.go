@@ -3,10 +3,13 @@ package winhost
 import (
 	"bytes"
 	"compress/zlib"
+	"encoding/binary"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"strings"
 	"testing"
 
 	"github.com/reiasu2/reims-coherence/internal/protocol"
@@ -94,6 +97,57 @@ func TestDecodeFrame(t *testing.T) {
 				t.Fatal("invalid frame was accepted")
 			}
 		})
+	}
+}
+
+func TestDecodeFrameBudget(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	var pngData, jpegData bytes.Buffer
+	if err := png.Encode(&pngData, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := jpeg.Encode(&jpegData, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	sof := bytes.Index(jpegData.Bytes(), []byte{0xff, 0xc0})
+	if sof < 0 {
+		t.Fatal("JPEG fixture has no frame header")
+	}
+	for _, tc := range []struct {
+		name          string
+		width, height uint32
+	}{
+		{"width", 8193, 1},
+		{"height", 1, 8193},
+		{"pixels", 4097, 2160},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, format := range []uint32{protocol.FrameFormatPNG, protocol.FrameFormatJPEG,
+				protocol.FrameFormatBGRA32, protocol.FrameFormatZlibBGRA32} {
+				_, err := decodeFrame(protocol.FramePacket{Format: format, Width: tc.width, Height: tc.height, ScaleMilli: 1000})
+				if err == nil || !strings.Contains(err.Error(), "frame dimensions") {
+					t.Errorf("format %d oversized packet: %v", format, err)
+				}
+			}
+			pngHeader := bytes.Clone(pngData.Bytes())
+			binary.BigEndian.PutUint32(pngHeader[16:], tc.width)
+			binary.BigEndian.PutUint32(pngHeader[20:], tc.height)
+			binary.BigEndian.PutUint32(pngHeader[29:], crc32.ChecksumIEEE(pngHeader[12:29]))
+			jpegHeader := bytes.Clone(jpegData.Bytes())
+			binary.BigEndian.PutUint16(jpegHeader[sof+5:], uint16(tc.height))
+			binary.BigEndian.PutUint16(jpegHeader[sof+7:], uint16(tc.width))
+			for format, payload := range map[uint32][]byte{protocol.FrameFormatPNG: pngHeader, protocol.FrameFormatJPEG: jpegHeader} {
+				_, err := decodeFrame(protocol.FramePacket{Format: format, Width: 1, Height: 1, ScaleMilli: 1000, Payload: payload})
+				if err == nil || !strings.Contains(err.Error(), "frame image: frame dimensions") {
+					t.Errorf("format %d oversized image header: %v", format, err)
+				}
+			}
+		})
+	}
+	for _, size := range [][2]uint64{{8192, 1}, {1, 8192}, {4096, 2160}} {
+		if err := checkFrameDimensions(size[0], size[1]); err != nil {
+			t.Errorf("valid frame size %v: %v", size, err)
+		}
 	}
 }
 

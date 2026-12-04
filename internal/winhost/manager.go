@@ -3,15 +3,18 @@ package winhost
 import "github.com/reiasu2/reims-coherence/internal/protocol"
 
 type WindowSpec struct {
-	WindowID uint32
-	PID      int32
-	Title    string
-	AppName  string
-	// Width and Height are logical units. X and Y are desktop coordinates when positioned.
+	WindowID      uint32
+	PID           int32
+	OwnerWindowID uint32
+	Title         string
+	AppName       string
+	// Width and Height are logical units. OffsetX/OffsetY are logical offsets relative to owner client origin for popups.
 	Width       int
 	Height      int
 	X           int
 	Y           int
+	OffsetX     int
+	OffsetY     int
 	HasPosition bool
 	IsPopup     bool
 	Borderless  bool

@@ -6,6 +6,11 @@ import (
 	"fmt"
 )
 
+const (
+	MaxFrameDim    = 8192
+	MaxFramePixels = 4096 * 2160
+)
+
 func EncodeFrame(f FramePacket) []byte {
 	raw := make([]byte, FrameHeaderBytes+len(f.Payload))
 	copy(raw[:4], FrameMagic)
@@ -35,6 +40,10 @@ func DecodeFrame(raw []byte) (FramePacket, error) {
 		ScaleMilli: binary.BigEndian.Uint32(raw[20:24]),
 		Flags:      binary.BigEndian.Uint32(raw[24:28]),
 		Payload:    raw[FrameHeaderBytes:],
+	}
+	if f.Width == 0 || f.Height == 0 || f.Width > MaxFrameDim || f.Height > MaxFrameDim ||
+		f.Width*f.Height > MaxFramePixels {
+		return FramePacket{}, fmt.Errorf("RCFR dimensions %dx%d exceed frame limits", f.Width, f.Height)
 	}
 	switch f.Format {
 	case FrameFormatPNG, FrameFormatBGRA32, FrameFormatJPEG, FrameFormatZlibBGRA32:

@@ -35,10 +35,25 @@ func TestDecodeFrameRejectsInvalidHeader(t *testing.T) {
 		nil,
 		[]byte(FrameMagic),
 		make([]byte, FrameHeaderBytes),
-		EncodeFrame(FramePacket{Format: 5}),
+		EncodeFrame(FramePacket{Width: 1, Height: 1, Format: 5}),
 	} {
 		if _, err := DecodeFrame(raw); err == nil {
 			t.Errorf("accepted %x", raw)
+		}
+	}
+}
+
+func TestDecodeFramePixelBudget(t *testing.T) {
+	frame := FramePacket{Width: 4096, Height: 2160, Format: FrameFormatPNG}
+	if _, err := DecodeFrame(EncodeFrame(frame)); err != nil {
+		t.Fatalf("rejected frame at pixel limit: %v", err)
+	}
+	for _, dimensions := range [][2]uint32{
+		{MaxFrameDim + 1, 1}, {1, MaxFrameDim + 1}, {4096, 2161}, {0, 1},
+	} {
+		frame.Width, frame.Height = dimensions[0], dimensions[1]
+		if _, err := DecodeFrame(EncodeFrame(frame)); err == nil {
+			t.Errorf("accepted %dx%d", frame.Width, frame.Height)
 		}
 	}
 }
@@ -54,17 +69,18 @@ func TestMessageWireFormat(t *testing.T) {
 		{&WindowClosed{42}, `{"type":"window_closed","windowId":42}`},
 		{&Pong{1733300000}, `{"type":"pong","ts":1733300000}`},
 		{&Error{"launch", "failed", "error text"}, `{"type":"error","requestId":"launch","code":"failed","message":"error text"}`},
+		{&CommandAckMessage{"command", true, 123, 42, "", ""}, `{"type":"command_ack","requestId":"command","ok":true,"pid":123,"windowId":42}`},
 		{&Ping{1733300000}, `{"type":"ping","ts":1733300000}`},
 		{&ListApps{"list", true}, `{"type":"list_apps","requestId":"list","includeIcons":true}`},
 		{&LaunchApp{"launch", "com.apple.Safari", "", []string{}}, `{"type":"launch_app","requestId":"launch","bundleId":"com.apple.Safari","path":"","args":[]}`},
 		{&ListWindows{"list"}, `{"type":"list_windows","requestId":"list"}`},
-		{&SubscribeWindow{42, 123, true, 20, "png"}, `{"type":"subscribe_window","windowId":42,"pid":123,"followPopups":true,"maxFps":20,"format":"png"}`},
+		{&SubscribeWindow{"subscribe", 42, 123, true, 20, "png"}, `{"type":"subscribe_window","requestId":"subscribe","windowId":42,"pid":123,"followPopups":true,"maxFps":20,"format":"png"}`},
 		{&UnsubscribeWindow{42}, `{"type":"unsubscribe_window","windowId":42}`},
 		{&FocusWindow{42, 123}, `{"type":"focus_window","windowId":42,"pid":123}`},
 		{&ResizeWindow{42, 123, 1024, 768}, `{"type":"resize_window","windowId":42,"pid":123,"width":1024,"height":768}`},
-		{&CloseWindow{42, 123}, `{"type":"close_window","windowId":42,"pid":123}`},
+		{&CloseWindow{"close", 42, 123}, `{"type":"close_window","requestId":"close","windowId":42,"pid":123}`},
 		{&InputMouse{MouseEvent{WindowID: 42, PID: 123, Kind: "down", X: 120.5, Y: 80, Button: "left", ClickCount: 1}}, `{"type":"input_mouse","windowId":42,"pid":123,"kind":"down","x":120.5,"y":80,"button":"left","clickCount":1}`},
-		{&InputKey{KeyEvent{42, 123, "down", 67, "c", []string{"cmd"}}}, `{"type":"input_key","windowId":42,"pid":123,"kind":"down","vkCode":67,"text":"c","modifiers":["cmd"]}`},
+		{&InputKey{KeyEvent{42, 123, "down", 67, 46, true, "c", []string{"cmd"}}}, `{"type":"input_key","windowId":42,"pid":123,"kind":"down","vkCode":67,"scanCode":46,"extended":true,"text":"c","modifiers":["cmd"]}`},
 		{&InputText{TextEvent{42, 123, "你好"}}, `{"type":"input_text","windowId":42,"pid":123,"text":"你好"}`},
 		{&RequestPermissions{}, `{"type":"request_permissions"}`},
 	} {

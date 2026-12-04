@@ -5,6 +5,7 @@ package winhost
 import (
 	"fmt"
 	"unicode"
+	"unicode/utf16"
 	"unsafe"
 
 	"github.com/reiasu2/reims-coherence/internal/protocol"
@@ -22,36 +23,84 @@ func messagePoint(lParam uintptr) winPoint {
 	return winPoint{int32(int16(lParam)), int32(int16(lParam >> 16))}
 }
 
-func (w *nativeWindow) keyUsesText(vk uint32, mods keyModifiers) bool {
-	if w.spec.InputMode != "host_ime" {
-		return false
-	}
-	if _, sent := w.keys[vk]; sent {
-		return false
-	}
-	character, _, _ := mapVirtualKey.Call(uintptr(vk), 2) // MAPVK_VK_TO_CHAR
-	printable := character&0x80000000 != 0 || unicode.IsPrint(rune(character))
-	return usesText(w.spec.InputMode, vk, printable, mods)
+type physicalKey struct {
+	vk, scanCode uint32
+	extended     bool
 }
 
-func (w *nativeWindow) key(vk uint32, down bool) {
+func messageKey(vk uint32, lParam uintptr) physicalKey {
+	key := physicalKey{vk: vk, scanCode: uint32(lParam>>16) & 0xff, extended: lParam&(1<<24) != 0}
+	switch vk {
+	case 0x10: // Shift uses distinct scan codes.
+		key.vk = 0xa0
+		if key.scanCode == 0x36 {
+			key.vk = 0xa1
+		}
+	case 0x11: // Ctrl
+		key.vk = 0xa2
+		if key.extended {
+			key.vk = 0xa3
+		}
+	case 0x12: // Alt
+		key.vk = 0xa4
+		if key.extended {
+			key.vk = 0xa5
+		}
+	}
+	return key
+}
+
+func (w *nativeWindow) keyUsesText(key physicalKey, mods keyModifiers) bool {
+	if !usesText(w.spec.InputMode, key.vk, true, mods) {
+		return false
+	}
+	if _, sent := w.keys[key]; sent {
+		return false
+	}
+	if key.vk == 0xe5 { // VK_PROCESSKEY
+		return true
+	}
+	var state [256]byte
+	if ok, _, err := getKeyboardState.Call(uintptr(unsafe.Pointer(&state))); ok == 0 {
+		w.manager.recordError(fmt.Errorf("get keyboard state: %w", err))
+		return false
+	}
+	var chars [8]uint16
+	// Probe the layout without consuming its dead-key state before TranslateMessage.
+	count, _, _ := toUnicode.Call(uintptr(key.vk), uintptr(key.scanCode), uintptr(unsafe.Pointer(&state)),
+		uintptr(unsafe.Pointer(&chars[0])), uintptr(len(chars)), 4)
+	if int32(count) < 0 {
+		return true
+	}
+	for _, r := range utf16.Decode(chars[:min(int32(count), int32(len(chars)))]) {
+		if unicode.IsPrint(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *nativeWindow) key(key physicalKey, down bool) {
 	mods := currentModifiers()
 	if down {
-		if !w.keyUsesText(vk, mods) {
-			w.keys[vk] = struct{}{}
-			w.emitKey(vk, "down", mods)
+		if !w.keyUsesText(key, mods) {
+			w.keys[key] = struct{}{}
+			w.emitKey(key, "down", mods)
 		}
 		return
 	}
-	if _, sent := w.keys[vk]; sent {
-		delete(w.keys, vk)
-		w.emitKey(vk, "up", mods)
+	if _, sent := w.keys[key]; sent {
+		delete(w.keys, key)
+		w.emitKey(key, "up", mods)
 	}
 }
 
-func (w *nativeWindow) emitKey(vk uint32, kind string, mods keyModifiers) {
+func (w *nativeWindow) emitKey(key physicalKey, kind string, mods keyModifiers) {
 	if cb := w.manager.cb.OnKey; cb != nil {
-		ev := protocol.KeyEvent{WindowID: w.spec.WindowID, PID: w.spec.PID, Kind: kind, VKCode: vk, Modifiers: mods.names(w.spec.CtrlToCmd)}
+		ev := protocol.KeyEvent{
+			WindowID: w.spec.WindowID, PID: w.spec.PID, Kind: kind, VKCode: key.vk,
+			ScanCode: key.scanCode, Extended: key.extended, Modifiers: mods.names(w.spec.CtrlToCmd && !isModifierKey(key.vk)),
+		}
 		w.manager.notify(func() { cb(ev) })
 	}
 }
@@ -136,9 +185,14 @@ func (w *nativeWindow) emitMouse(pt winPoint, kind, button string, clicks, delta
 		ev := protocol.MouseEvent{
 			WindowID: w.spec.WindowID, PID: w.spec.PID, Kind: kind, X: x, Y: y,
 			Button: button, ClickCount: clicks, DeltaX: deltaX, DeltaY: deltaY,
-			Modifiers: currentModifiers().names(w.spec.CtrlToCmd),
+			Modifiers: currentModifiers().names(false),
 		}
-		w.manager.notify(func() { cb(ev) })
+		callback := func() { cb(ev) }
+		if kind == "move" {
+			w.manager.enqueueCallback(callbackEntry{run: callback, windowID: ev.WindowID, kind: callbackMouseMove})
+		} else {
+			w.manager.notify(callback)
+		}
 	}
 }
 

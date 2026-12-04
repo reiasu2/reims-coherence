@@ -1,0 +1,5 @@
+/bin/*.exe
+/dist/
+/internal/agentembed/prebuilt/*.bin
+.agents/
+*.tmp

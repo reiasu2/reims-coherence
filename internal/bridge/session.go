@@ -120,6 +120,8 @@ func (s *Session) deliver(msg protocol.Message) {
 		id = msg.RequestID
 	case *protocol.WindowsSnapshot:
 		id = msg.RequestID
+	case *protocol.CommandAckMessage:
+		id = msg.RequestID
 	case *protocol.Error:
 		id = msg.RequestID
 	case *protocol.Pong:
@@ -183,58 +185,28 @@ func (s *Session) RequestWindows(ctx context.Context) (*protocol.WindowsSnapshot
 	return request[*protocol.WindowsSnapshot](s, ctx, id, protocol.ListWindows{RequestID: id})
 }
 
-func (s *Session) LaunchApp(ctx context.Context, bundleID, path string, args []string) error {
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
-	defer cancel()
+func (s *Session) command(ctx context.Context, id string, msg protocol.Message) (*protocol.CommandAckMessage, error) {
+	ack, err := request[*protocol.CommandAckMessage](s, ctx, id, msg)
+	if err != nil {
+		return nil, err
+	}
+	if !ack.OK {
+		return ack, fmt.Errorf("macOS agent %s: %s", ack.Code, ack.Message)
+	}
+	return ack, nil
+}
+
+func (s *Session) LaunchApp(ctx context.Context, bundleID, path string, args []string) (*protocol.CommandAckMessage, error) {
 	id := s.requestID()
-	launchReply, unregisterLaunch := s.register(id)
-	defer unregisterLaunch()
 	if args == nil {
 		args = []string{}
 	}
-	if err := s.send(ctx, protocol.LaunchApp{RequestID: id, BundleID: bundleID, Path: path, Args: args}); err != nil {
-		return err
-	}
-
-	// The agent handles commands in order and reports launch success through the next list response.
-	listID := s.requestID()
-	listReply, unregisterList := s.register(listID)
-	defer unregisterList()
-	if err := s.send(ctx, protocol.ListWindows{RequestID: listID}); err != nil {
-		return err
-	}
-	launchResult := func(msg protocol.Message) error {
-		if failure, ok := msg.(*protocol.Error); ok {
-			return fmt.Errorf("macOS agent %s: %s", failure.Code, failure.Message)
-		}
-		return fmt.Errorf("unexpected launch response %T", msg)
-	}
-	select {
-	case msg := <-launchReply:
-		return launchResult(msg)
-	case msg := <-listReply:
-		select {
-		case launch := <-launchReply:
-			return launchResult(launch)
-		default:
-		}
-		switch reply := msg.(type) {
-		case *protocol.WindowsSnapshot:
-			return nil
-		case *protocol.Error:
-			return fmt.Errorf("macOS agent %s: %s", reply.Code, reply.Message)
-		default:
-			return fmt.Errorf("unexpected response %T for list_windows", msg)
-		}
-	case <-s.done:
-		return ErrDisconnected
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return s.command(ctx, id, protocol.LaunchApp{RequestID: id, BundleID: bundleID, Path: path, Args: args})
 }
 
-func (s *Session) SubscribeWindow(ctx context.Context, id uint32, pid int32) error {
-	return s.send(ctx, protocol.SubscribeWindow{WindowID: id, PID: pid, FollowPopups: true, MaxFPS: 20, Format: "png"})
+func (s *Session) SubscribeWindow(ctx context.Context, windowID uint32, pid int32) (*protocol.CommandAckMessage, error) {
+	id := s.requestID()
+	return s.command(ctx, id, protocol.SubscribeWindow{RequestID: id, WindowID: windowID, PID: pid, FollowPopups: true, MaxFPS: 20, Format: "png"})
 }
 
 func (s *Session) UnsubscribeWindow(ctx context.Context, id uint32) error {
@@ -249,8 +221,9 @@ func (s *Session) ResizeWindow(ctx context.Context, id uint32, pid int32, width,
 	return s.send(ctx, protocol.ResizeWindow{WindowID: id, PID: pid, Width: width, Height: height})
 }
 
-func (s *Session) CloseWindow(ctx context.Context, id uint32, pid int32) error {
-	return s.send(ctx, protocol.CloseWindow{WindowID: id, PID: pid})
+func (s *Session) CloseWindow(ctx context.Context, windowID uint32, pid int32) (*protocol.CommandAckMessage, error) {
+	id := s.requestID()
+	return s.command(ctx, id, protocol.CloseWindow{RequestID: id, WindowID: windowID, PID: pid})
 }
 
 func (s *Session) SendMouse(ctx context.Context, ev protocol.MouseEvent) error {

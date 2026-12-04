@@ -112,7 +112,7 @@ func TestHTTPAuthorizationAndContent(t *testing.T) {
 }
 
 func TestOccupiedPort(t *testing.T) {
-	listener, err := net.Listen("tcp4", "0.0.0.0:0")
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,6 +128,30 @@ func TestOccupiedPort(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("port %d", port)) {
 		t.Fatalf("wanted a listen error naming port %d, got %v", port, err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("port retry ended before the deadline: %v", err)
+	}
+}
+
+func TestGatewayTakesOverReleasedLoopbackPort(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	released := make(chan error, 1)
+	time.AfterFunc(125*time.Millisecond, func() { released <- listener.Close() })
+	g, err := Start(agentembed.InstallOptions{Port: port}, Callbacks{})
+	if closeErr := <-released; closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	if got := g.server.Addr; got != fmt.Sprintf("127.0.0.1:%d", port) {
+		t.Fatalf("gateway bound to %s", got)
 	}
 }
 
@@ -260,11 +284,12 @@ func TestMatchedLaunchErrorAndCanceledRequest(t *testing.T) {
 	agent := dialAgent(t, ctx, fmt.Sprintf("ws://127.0.0.1:%d/ws?token=%s", g.Port(), testToken), nil)
 	s := receive(t, ctx, sessions)
 	done := make(chan error, 1)
-	go func() { done <- s.LaunchApp(ctx, "test.app", "", nil) }()
+	go func() {
+		_, err := s.LaunchApp(ctx, "test.app", "", nil)
+		done <- err
+	}()
 	launch := readMessage[*protocol.LaunchApp](t, agent)
-	list := readMessage[*protocol.ListWindows](t, agent)
 	writeMessage(t, agent, protocol.Error{RequestID: launch.RequestID, Code: "launch_failed", Message: "no such application"})
-	writeMessage(t, agent, protocol.WindowsSnapshot{RequestID: list.RequestID})
 	if err := receive(t, ctx, done); err == nil || !strings.Contains(err.Error(), "launch_failed") {
 		t.Fatalf("launch result: %v", err)
 	}

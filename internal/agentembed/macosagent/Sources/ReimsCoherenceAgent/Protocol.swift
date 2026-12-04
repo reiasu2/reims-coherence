@@ -37,6 +37,8 @@ struct Command: Decodable {
     let deltaY: Int32?
     let modifiers: [String]?
     let vkCode: UInt32?
+    let scanCode: UInt32?
+    let extended: Bool?
     let text: String?
 
     func require<T>(_ value: T?, _ field: String) throws -> T {
@@ -57,7 +59,7 @@ struct GuestApp: Encodable {
     let iconPngBase64: String?
 }
 
-struct GuestWindow: Encodable, Equatable {
+struct GuestWindow: Encodable, Equatable, Sendable {
     let id: UInt32
     let pid: Int32
     let bundleId: String?
@@ -88,6 +90,16 @@ struct AgentMessage: Encodable {
     var windows: [GuestWindow]? = nil
     var windowId: UInt32? = nil
     var ts: Int64? = nil
+    var code: String? = nil
+    var message: String? = nil
+}
+
+struct CommandAckMessage: Encodable {
+    let type = "command_ack"
+    let requestId: String
+    let ok = true
+    var pid: Int32? = nil
+    var windowId: UInt32? = nil
     var code: String? = nil
     var message: String? = nil
 }

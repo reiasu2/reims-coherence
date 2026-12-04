@@ -90,6 +90,8 @@ type KeyEvent struct {
 	PID       int32    `json:"pid"`
 	Kind      string   `json:"kind"` // "down" | "up"
 	VKCode    uint32   `json:"vkCode"`
+	ScanCode  uint32   `json:"scanCode,omitempty"`
+	Extended  bool     `json:"extended,omitempty"`
 	Text      string   `json:"text,omitempty"`
 	Modifiers []string `json:"modifiers,omitempty"`
 }

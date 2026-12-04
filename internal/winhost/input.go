@@ -31,7 +31,15 @@ func usesText(inputMode string, vk uint32, printable bool, mods keyModifiers) bo
 		return false
 	}
 	const vkProcessKey = 0xe5 // The IME owns this keystroke.
-	return vk == vkProcessKey || printable && !mods.ctrl && !mods.alt && !mods.cmd
+	return vk == vkProcessKey || printable && !isModifierKey(vk) && mods.ctrl == mods.alt && !mods.cmd
+}
+
+func isModifierKey(vk uint32) bool {
+	switch vk {
+	case 0x10, 0x11, 0x12, 0x14, 0x5b, 0x5c, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5:
+		return true
+	}
+	return false
 }
 
 func textInput(inputMode string, unit uint16, pending *uint16) string {

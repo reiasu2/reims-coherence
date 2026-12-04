@@ -10,7 +10,6 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
-	"math"
 
 	"github.com/reiasu2/reims-coherence/internal/protocol"
 )
@@ -21,10 +20,16 @@ type bitmap struct {
 	pixels        []byte
 }
 
+func checkFrameDimensions(width, height uint64) error {
+	if width == 0 || height == 0 || width > protocol.MaxFrameDim || height > protocol.MaxFrameDim || width*height > protocol.MaxFramePixels {
+		return fmt.Errorf("frame dimensions %dx%d outside limits (%d per side, %d pixels)", width, height, protocol.MaxFrameDim, protocol.MaxFramePixels)
+	}
+	return nil
+}
+
 func decodeFrame(frame protocol.FramePacket) (bitmap, error) {
-	if frame.Width == 0 || frame.Height == 0 || frame.Width > math.MaxInt32 || frame.Height > math.MaxInt32 ||
-		uint64(frame.Width)*uint64(frame.Height) > uint64((math.MaxInt-1)/4) {
-		return bitmap{}, fmt.Errorf("invalid frame dimensions %dx%d", frame.Width, frame.Height)
+	if err := checkFrameDimensions(uint64(frame.Width), uint64(frame.Height)); err != nil {
+		return bitmap{}, err
 	}
 	if frame.ScaleMilli == 0 {
 		return bitmap{}, errors.New("invalid frame scale 0")
@@ -60,6 +65,9 @@ func decodeFrame(frame protocol.FramePacket) (bitmap, error) {
 		config, err := decodeConfig(reader)
 		if err != nil {
 			return bitmap{}, fmt.Errorf("read frame image dimensions: %w", err)
+		}
+		if err := checkFrameDimensions(uint64(config.Width), uint64(config.Height)); err != nil {
+			return bitmap{}, fmt.Errorf("frame image: %w", err)
 		}
 		if config.Width != b.width || config.Height != b.height {
 			return bitmap{}, fmt.Errorf("image dimensions %dx%d do not match frame %dx%d", config.Width, config.Height, b.width, b.height)

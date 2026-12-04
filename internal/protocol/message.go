@@ -40,6 +40,15 @@ type Error struct {
 	Message   string `json:"message"`
 }
 
+type CommandAckMessage struct {
+	RequestID string `json:"requestId"`
+	OK        bool   `json:"ok"`
+	PID       int32  `json:"pid,omitempty"`
+	WindowID  uint32 `json:"windowId,omitempty"`
+	Code      string `json:"code,omitempty"`
+	Message   string `json:"message,omitempty"`
+}
+
 type Ping struct {
 	TS int64 `json:"ts"`
 }
@@ -61,6 +70,7 @@ type ListWindows struct {
 }
 
 type SubscribeWindow struct {
+	RequestID    string `json:"requestId"`
 	WindowID     uint32 `json:"windowId"`
 	PID          int32  `json:"pid"`
 	FollowPopups bool   `json:"followPopups"`
@@ -85,8 +95,9 @@ type ResizeWindow struct {
 }
 
 type CloseWindow struct {
-	WindowID uint32 `json:"windowId"`
-	PID      int32  `json:"pid"`
+	RequestID string `json:"requestId"`
+	WindowID  uint32 `json:"windowId"`
+	PID       int32  `json:"pid"`
 }
 
 type InputMouse struct {
@@ -109,6 +120,7 @@ func (WindowsSnapshot) messageType() string    { return "windows_snapshot" }
 func (WindowClosed) messageType() string       { return "window_closed" }
 func (Pong) messageType() string               { return "pong" }
 func (Error) messageType() string              { return "error" }
+func (CommandAckMessage) messageType() string  { return "command_ack" }
 func (Ping) messageType() string               { return "ping" }
 func (ListApps) messageType() string           { return "list_apps" }
 func (LaunchApp) messageType() string          { return "launch_app" }
@@ -160,6 +172,8 @@ func DecodeMessage(raw []byte) (Message, error) {
 		msg = &Pong{}
 	case (Error{}).messageType():
 		msg = &Error{}
+	case (CommandAckMessage{}).messageType():
+		msg = &CommandAckMessage{}
 	case (Ping{}).messageType():
 		msg = &Ping{}
 	case (ListApps{}).messageType():

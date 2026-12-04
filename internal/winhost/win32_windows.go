@@ -21,6 +21,7 @@ var (
 	createWindow     = user32.NewProc("CreateWindowExW")
 	destroyWindow    = user32.NewProc("DestroyWindow")
 	defWindowProc    = user32.NewProc("DefWindowProcW")
+	sendMessage      = user32.NewProc("SendMessageW")
 	postMessage      = user32.NewProc("PostMessageW")
 	postQuitMessage  = user32.NewProc("PostQuitMessage")
 	getMessage       = user32.NewProc("GetMessageW")
@@ -31,6 +32,7 @@ var (
 	setWindowText    = user32.NewProc("SetWindowTextW")
 	getWindowLong    = user32.NewProc("GetWindowLongW")
 	setWindowLong    = user32.NewProc("SetWindowLongW")
+	setWindowLongPtr = user32.NewProc("SetWindowLongPtrW")
 	setWindowPos     = user32.NewProc("SetWindowPos")
 	getWindowRect    = user32.NewProc("GetWindowRect")
 	getClientRect    = user32.NewProc("GetClientRect")
@@ -47,7 +49,9 @@ var (
 	endPaint         = user32.NewProc("EndPaint")
 	fillRect         = user32.NewProc("FillRect")
 	getKeyState      = user32.NewProc("GetKeyState")
-	mapVirtualKey    = user32.NewProc("MapVirtualKeyW")
+	getKeyboardState = user32.NewProc("GetKeyboardState")
+	toUnicode        = user32.NewProc("ToUnicode")
+	clientToScreen   = user32.NewProc("ClientToScreen")
 	screenToClient   = user32.NewProc("ScreenToClient")
 	setCapture       = user32.NewProc("SetCapture")
 	getCapture       = user32.NewProc("GetCapture")
@@ -72,6 +76,7 @@ const (
 	cwUseDefault       = 0x80000000
 	gwlStyle           = ^uintptr(15) // -16
 	gwlExStyle         = ^uintptr(19) // -20
+	gwlpOwner          = ^uintptr(7)  // GWLP_HWNDPARENT
 
 	swpNoSize       = 0x0001
 	swpNoMove       = 0x0002
@@ -79,7 +84,9 @@ const (
 	swpNoActivate   = 0x0010
 	swpFrameChanged = 0x0020
 	swpShowWindow   = 0x0040
+	swpHideWindow   = 0x0080
 
+	wmMove           = 0x0003
 	wmSize           = 0x0005
 	wmSetFocus       = 0x0007
 	wmKillFocus      = 0x0008
@@ -91,11 +98,13 @@ const (
 	wmNCHitTest      = 0x0084
 	wmNCPaint        = 0x0085
 	wmNCActivate     = 0x0086
+	wmNCLeftDown     = 0x00a1
 	wmKeyDown        = 0x0100
 	wmKeyUp          = 0x0101
 	wmChar           = 0x0102
 	wmSysKeyDown     = 0x0104
 	wmSysKeyUp       = 0x0105
+	wmSysChar        = 0x0106
 	wmIMEChar        = 0x0286
 	wmMouseMove      = 0x0200
 	wmLeftDown       = 0x0201
@@ -113,16 +122,8 @@ const (
 	wmDPIChanged     = 0x02e0
 	wmRun            = 0x8001
 
-	htClient      = 1
-	htCaption     = 2
-	htLeft        = 10
-	htRight       = 11
-	htTop         = 12
-	htTopLeft     = 13
-	htTopRight    = 14
-	htBottom      = 15
-	htBottomLeft  = 16
-	htBottomRight = 17
+	htClient  = 1
+	htCaption = 2
 )
 
 type winClass struct {

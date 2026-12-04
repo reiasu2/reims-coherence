@@ -10,33 +10,38 @@ final class GuestInput {
         buttonsDown.removeValue(forKey: id)
     }
 
-    func focus(_ window: GuestWindow) throws {
-        let element = try WindowAccessibility(pid: window.pid).resolve(window)
-        guard let app = NSRunningApplication(processIdentifier: window.pid),
-              app.isActive || app.activate(options: [.activateIgnoringOtherApps]) else {
+    func focus(_ window: GuestWindow) async throws {
+        guard let app = NSRunningApplication(processIdentifier: window.pid) else {
             throw AgentFailure("focus_failed", "Could not activate process \(window.pid).")
         }
-        try check(AXUIElementPerformAction(element, kAXRaiseAction as CFString), operation: "raise", window: window)
+        try await WindowAccessibility.control(window) { element in
+            try check(AXUIElementPerformAction(element, kAXRaiseAction as CFString), operation: "raise", window: window)
+        }
+        guard app.isActive || app.activate(options: [.activateIgnoringOtherApps]) else {
+            throw AgentFailure("focus_failed", "Could not activate process \(window.pid).")
+        }
     }
 
-    func resize(_ window: GuestWindow, width: Double, height: Double) throws {
+    func resize(_ window: GuestWindow, width: Double, height: Double) async throws {
         guard width > 0, height > 0 else {
             throw AgentFailure("invalid_request", "Window dimensions must be positive.")
         }
-        let element = try WindowAccessibility(pid: window.pid).resolve(window)
-        var size = CGSize(width: width, height: height)
-        guard let value = AXValueCreate(.cgSize, &size) else {
-            throw AgentFailure("resize_failed", "Could not encode the requested window size.")
+        try await WindowAccessibility.control(window) { element in
+            var size = CGSize(width: width, height: height)
+            guard let value = AXValueCreate(.cgSize, &size) else {
+                throw AgentFailure("resize_failed", "Could not encode the requested window size.")
+            }
+            try check(AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value), operation: "resize", window: window)
         }
-        try check(AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value), operation: "resize", window: window)
     }
 
-    func close(_ window: GuestWindow) throws {
-        let element = try WindowAccessibility(pid: window.pid).resolve(window)
-        guard let button = WindowAccessibility.closeButton(of: element) else {
-            throw AgentFailure("close_failed", "Window \(window.id) has no accessible close button.")
+    func close(_ window: GuestWindow) async throws {
+        try await WindowAccessibility.control(window) { element in
+            guard let button = WindowAccessibility.closeButton(of: element) else {
+                throw AgentFailure("close_failed", "Window \(window.id) has no accessible close button.")
+            }
+            try check(AXUIElementPerformAction(button, kAXPressAction as CFString), operation: "close", window: window)
         }
-        try check(AXUIElementPerformAction(button, kAXPressAction as CFString), operation: "close", window: window)
     }
 
     func mouse(_ command: Command, window: GuestWindow) throws {
@@ -90,7 +95,15 @@ final class GuestInput {
             throw AgentFailure("invalid_request", "Unknown key event \(kind).")
         }
         let vk = try command.require(command.vkCode, "vkCode")
-        guard let key = windowsKeys[vk] else {
+        let key: Int?
+        switch vk {
+        case 0x0D: key = command.extended == true ? kVK_ANSI_KeypadEnter : kVK_Return
+        case 0x10: key = command.scanCode == 0x36 ? kVK_RightShift : kVK_Shift
+        case 0x11: key = command.extended == true ? kVK_RightControl : kVK_Control
+        case 0x12: key = command.extended == true ? kVK_RightOption : kVK_Option
+        default: key = windowsKeys[vk]
+        }
+        guard let key else {
             throw AgentFailure("unsupported_key", "Windows virtual key \(vk) has no macOS mapping.")
         }
         guard let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(key), keyDown: kind == "down") else {
@@ -125,11 +138,11 @@ final class GuestInput {
             start = end
         }
     }
+}
 
-    private func check(_ result: AXError, operation: String, window: GuestWindow) throws {
-        guard result == .success else {
-            throw AgentFailure("window_control_failed", "Could not \(operation) window \(window.id) (AX error \(result.rawValue)).")
-        }
+private func check(_ result: AXError, operation: String, window: GuestWindow) throws {
+    guard result == .success else {
+        throw AgentFailure("window_control_failed", "Could not \(operation) window \(window.id) (AX error \(result.rawValue)).")
     }
 }
 
@@ -148,8 +161,7 @@ private func eventFlags(_ modifiers: [String]) -> CGEventFlags {
 }
 
 private let windowsKeys: [UInt32: Int] = [
-    0x08: kVK_Delete, 0x09: kVK_Tab, 0x0C: kVK_ANSI_KeypadClear, 0x0D: kVK_Return,
-    0x10: kVK_Shift, 0x11: kVK_Control, 0x12: kVK_Option, 0x14: kVK_CapsLock, 0x1B: kVK_Escape,
+    0x08: kVK_Delete, 0x09: kVK_Tab, 0x0C: kVK_ANSI_KeypadClear, 0x14: kVK_CapsLock, 0x1B: kVK_Escape,
     0x20: kVK_Space, 0x21: kVK_PageUp, 0x22: kVK_PageDown, 0x23: kVK_End, 0x24: kVK_Home,
     0x25: kVK_LeftArrow, 0x26: kVK_UpArrow, 0x27: kVK_RightArrow, 0x28: kVK_DownArrow,
     0x2D: kVK_Help, 0x2E: kVK_ForwardDelete,

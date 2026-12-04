@@ -17,6 +17,8 @@ func TestInputRoutes(t *testing.T) {
 		{"shifted letter", "host_ime", 'A', true, keyModifiers{shift: true}, true},
 		{"control shortcut", "host_ime", 'C', true, keyModifiers{ctrl: true}, false},
 		{"alt shortcut", "host_ime", 'A', true, keyModifiers{alt: true}, false},
+		{"AltGr character", "host_ime", 'Q', true, keyModifiers{ctrl: true, alt: true}, true},
+		{"Ctrl+Alt shortcut", "host_ime", 0x70, false, keyModifiers{ctrl: true, alt: true}, false},
 		{"command shortcut", "host_ime", 'A', true, keyModifiers{cmd: true}, false},
 		{"function key", "host_ime", 0x70, false, keyModifiers{}, false},
 		{"control character key", "host_ime", 0x0d, false, keyModifiers{}, false},

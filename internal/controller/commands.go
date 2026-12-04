@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"path"
 	"slices"
 	"strings"
 	"time"
@@ -56,19 +55,17 @@ func (c *Controller) Invoke(ctx context.Context, command string, raw json.RawMes
 			return nil, err
 		}
 		c.mu.Lock()
-		defer c.mu.Unlock()
-		if c.session == nil || c.closed {
+		session := c.session
+		c.mu.Unlock()
+		if session == nil {
 			return nil, bridge.ErrDisconnected
 		}
-		for _, w := range c.windows {
-			if w.ID == args.WindowID && w.PID == args.PID {
-				if err := c.openWindow(ctx, c.session, w, true); err != nil {
-					return nil, err
-				}
-				return fields{"opened": true, "openWindowIds": c.openIDs()}, nil
-			}
+		if err := c.openWindow(ctx, session, args.WindowID, args.PID); err != nil {
+			return nil, err
 		}
-		return nil, fmt.Errorf("window %d not found for process %d", args.WindowID, args.PID)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return fields{"opened": true, "openWindowIds": c.openIDs()}, nil
 	case "windows-close":
 		args, err := decodeArgs[struct {
 			WindowID     uint32
@@ -82,11 +79,12 @@ func (c *Controller) Invoke(ctx context.Context, command string, raw json.RawMes
 		return c.updateSettings(raw)
 	case "permissions-request":
 		c.mu.Lock()
-		defer c.mu.Unlock()
-		if c.session == nil || c.closed {
+		session, closed := c.session, c.closed
+		c.mu.Unlock()
+		if session == nil || closed {
 			return nil, bridge.ErrDisconnected
 		}
-		if err := c.session.RequestPermissions(ctx); err != nil {
+		if err := session.RequestPermissions(ctx); err != nil {
 			return nil, err
 		}
 		return fields{"requested": true}, nil
@@ -96,8 +94,6 @@ func (c *Controller) Invoke(ctx context.Context, command string, raw json.RawMes
 }
 
 func (c *Controller) status() (fields, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	state, err := c.store.LoadState()
 	if err != nil {
 		return nil, err
@@ -105,6 +101,8 @@ func (c *Controller) status() (fields, error) {
 	token := c.store.Config().Token
 	port := c.gateway.Port()
 	since := ""
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.session != nil {
 		since = c.session.ConnectedSince().Format(time.RFC3339Nano)
 	}
@@ -137,21 +135,43 @@ func (c *Controller) list(ctx context.Context, command string, refresh bool) (fi
 	}
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if command == "windows-list" {
-		return fields{
+		result := fields{
 			"connected": c.session != nil, "activePid": c.activePID,
 			"windows": append([]protocol.GuestWindow{}, c.windows...), "openWindowIds": c.openIDs(),
-		}, nil
+		}
+		c.mu.Unlock()
+		return result, nil
 	}
+	connected, apps := c.session != nil, append([]protocol.GuestApp{}, c.apps...)
+	c.mu.Unlock()
 	state, err := c.store.LoadState()
 	if err != nil {
 		return nil, err
 	}
-	return fields{
-		"connected": c.session != nil, "apps": append([]protocol.GuestApp{}, c.apps...),
+	result := fields{
+		"connected": connected, "apps": apps,
 		"pinnedBundleIds": state.PinnedBundleIDs, "customApps": state.CustomApps,
-	}, nil
+	}
+	payload, err := json.Marshal(result)
+	if err != nil {
+		return nil, err
+	}
+	if len(payload) > 5<<20 {
+		for i := range apps {
+			if !slices.Contains(state.PinnedBundleIDs, apps[i].BundleID) {
+				apps[i].IconPNGBase64 = ""
+			}
+		}
+		payload, err := json.Marshal(result)
+		if err != nil {
+			return nil, err
+		}
+		if len(payload) > 6<<20 {
+			return nil, errors.New("app list exceeds the 6 MiB response budget after removing unpinned icons")
+		}
+	}
+	return result, nil
 }
 
 func (c *Controller) updateApps(command string, raw json.RawMessage) (fields, error) {
@@ -218,35 +238,68 @@ func (c *Controller) updateApps(command string, raw json.RawMessage) (fields, er
 
 func (c *Controller) closeWindow(ctx context.Context, id uint32, closeInGuest bool) (fields, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
+	s, closed := c.session, c.closed
+	entry, open := c.open[id]
+	w, exists := c.guestWindow(id, 0)
+	c.mu.Unlock()
+	if closed || closeInGuest && s == nil {
 		return nil, bridge.ErrDisconnected
 	}
-	if entry, exists := c.open[id]; exists {
-		err := c.removeWindow(ctx, c.session, id)
-		if _, stillOpen := c.open[id]; stillOpen {
-			return nil, err
+	pid := w.PID
+	if open {
+		pid = entry.spec.PID
+	}
+	if closeInGuest && exists {
+		if w.PID != pid {
+			return nil, fmt.Errorf("window %d now belongs to process %d", id, w.PID)
 		}
-		c.dismissed[id] = entry.window.PID
-		if closeInGuest {
-			err = errors.Join(err, c.session.CloseWindow(ctx, id, entry.window.PID))
-		}
-		if err := errors.Join(err, c.closeFollowers(ctx, c.session, entry.window.PID)); err != nil {
-			return nil, err
-		}
-	} else if closeInGuest {
-		if c.session == nil {
-			return nil, bridge.ErrDisconnected
-		}
-		i := slices.IndexFunc(c.windows, func(w protocol.GuestWindow) bool { return w.ID == id })
-		if i < 0 {
-			return nil, fmt.Errorf("window %d not found", id)
-		}
-		if err := c.session.CloseWindow(ctx, id, c.windows[i].PID); err != nil {
+		if err := c.closeWindowInGuest(ctx, s, id, pid); err != nil {
 			return nil, err
 		}
 	}
+	if open {
+		if err := c.withdraw(ctx, s, id, pid); err != nil {
+			return nil, err
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return fields{"closed": true, "openWindowIds": c.openIDs()}, nil
+}
+
+func (c *Controller) closeWindowInGuest(ctx context.Context, s *bridge.Session, id uint32, pid int32) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	reply := make(chan error, 1)
+	go func() {
+		_, err := s.CloseWindow(ctx, id, pid)
+		reply <- err
+	}()
+
+	var closeErr error
+	for {
+		c.mu.Lock()
+		current, changed := !c.closed && c.session == s, c.changed
+		_, exists := c.guestWindow(id, pid)
+		c.mu.Unlock()
+		switch {
+		case !current:
+			return bridge.ErrDisconnected
+		case !exists:
+			return nil
+		case closeErr != nil:
+			return closeErr
+		}
+		select {
+		case closeErr = <-reply:
+			if closeErr == nil {
+				return nil
+			}
+		case <-changed:
+		case <-ctx.Done():
+			closeErr = ctx.Err()
+		}
+	}
 }
 
 func (c *Controller) updateSettings(raw json.RawMessage) (fields, error) {
@@ -264,8 +317,8 @@ func (c *Controller) updateSettings(raw json.RawMessage) (fields, error) {
 	if args.InputMode != nil && *args.InputMode != "host_ime" && *args.InputMode != "passthrough" {
 		return nil, errors.New("inputMode must be host_ime or passthrough")
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.windowOps.Lock()
+	defer c.windowOps.Unlock()
 	state, err := c.store.UpdateState(func(s *store.State) error {
 		if args.WindowStyle != nil {
 			s.Preferences.WindowStyle = *args.WindowStyle
@@ -281,8 +334,11 @@ func (c *Controller) updateSettings(raw json.RawMessage) (fields, error) {
 	if err != nil {
 		return nil, err
 	}
+	c.mu.Lock()
 	c.preferences = state.Preferences
-	if !c.closed {
+	closed := c.closed
+	c.mu.Unlock()
+	if !closed {
 		c.host.SetPreferences(state.Preferences)
 	}
 	return fields{"preferences": state.Preferences}, nil
@@ -300,18 +356,9 @@ func (c *Controller) launch(ctx context.Context, args launchArgs) (fields, error
 		return nil, errors.New("bundleId or path is required")
 	}
 	c.mu.Lock()
-	s := c.session
-	bundleID := args.BundleID
-	if bundleID == "" {
-		for _, app := range c.apps {
-			if app.Path == args.Path {
-				bundleID = app.BundleID
-				break
-			}
-		}
-	}
+	s, closed := c.session, c.closed
 	c.mu.Unlock()
-	if s == nil {
+	if s == nil || closed {
 		return nil, bridge.ErrDisconnected
 	}
 	var baseline *protocol.WindowsSnapshot
@@ -322,57 +369,69 @@ func (c *Controller) launch(ctx context.Context, args launchArgs) (fields, error
 			return nil, err
 		}
 	}
-	if err := s.LaunchApp(ctx, args.BundleID, args.Path, args.Args); err != nil {
+	ack, err := s.LaunchApp(ctx, args.BundleID, args.Path, args.Args)
+	if err != nil {
 		return nil, err
 	}
 	result := fields{"launched": true}
 	if !args.AutoPopOut {
 		return result, nil
 	}
-
-	known := make(map[uint32]int32, len(baseline.Windows))
-	for _, w := range baseline.Windows {
-		known[w.ID] = w.PID
+	if ack.PID <= 0 {
+		result["popOutError"] = "macOS agent did not return the launched process ID"
+		return result, nil
 	}
-	appName := strings.TrimSuffix(path.Base(strings.TrimRight(args.Path, "/")), ".app")
+
+	known := make(map[uint32]bool, len(baseline.Windows))
+	for _, w := range baseline.Windows {
+		if w.PID == ack.PID && !w.IsPopup {
+			known[w.ID] = true
+		}
+	}
 	timer := time.NewTimer(4 * time.Second)
 	defer timer.Stop()
+	waiting := true
 	for {
 		c.mu.Lock()
 		if c.session != s || c.closed {
 			c.mu.Unlock()
 			return nil, bridge.ErrDisconnected
 		}
-		var candidate protocol.GuestWindow
+		var newWindow, existingWindow protocol.GuestWindow
 		for _, w := range c.windows {
-			matches := w.BundleID == bundleID
-			if bundleID == "" {
-				matches = strings.EqualFold(w.AppName, appName)
+			if w.PID != ack.PID || w.IsPopup {
+				continue
 			}
-			if pid, existed := known[w.ID]; (!existed || pid != w.PID) && !w.IsPopup && matches {
-				if candidate.ID == 0 || w.IsMain {
-					candidate = w
+			if known[w.ID] {
+				if existingWindow.ID == 0 || w.IsMain {
+					existingWindow = w
 				}
-				if w.IsMain {
-					break
-				}
+			} else if newWindow.ID == 0 || w.IsMain {
+				newWindow = w
 			}
 		}
+		changed := c.changed
+		c.mu.Unlock()
+
+		candidate := newWindow
+		if candidate.ID == 0 && !waiting {
+			candidate = existingWindow
+		}
 		if candidate.ID != 0 {
-			err := c.openWindow(ctx, s, candidate, true)
-			c.mu.Unlock()
-			if err != nil {
+			if err := c.openWindow(ctx, s, candidate.ID, candidate.PID); err != nil {
 				return nil, err
 			}
 			result["poppedWindowId"] = candidate.ID
 			return result, nil
 		}
-		changed := c.changed
-		c.mu.Unlock()
+		if !waiting {
+			result["popOutError"] = fmt.Sprintf("no window found for process %d", ack.PID)
+			return result, nil
+		}
 		select {
 		case <-changed:
 		case <-timer.C:
-			return result, nil
+			waiting = false
 		case <-s.Done():
 			return nil, bridge.ErrDisconnected
 		case <-ctx.Done():

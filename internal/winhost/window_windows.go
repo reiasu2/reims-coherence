@@ -13,6 +13,7 @@ import (
 type nativeWindow struct {
 	manager *windowsManager
 	spec    WindowSpec
+	owner   *nativeWindow
 	hwnd    uintptr
 	dpi     int
 	client  winRect
@@ -20,7 +21,7 @@ type nativeWindow struct {
 
 	updating   bool
 	pendingUTF uint16
-	keys       map[uint32]struct{}
+	keys       map[physicalKey]struct{}
 	buttons    [3]int
 	lastPoint  winPoint
 }
@@ -42,6 +43,26 @@ func (spec WindowSpec) title() string {
 	return spec.AppName
 }
 
+func (m *windowsManager) popupOwner(spec WindowSpec) *nativeWindow {
+	if spec.IsPopup && spec.OwnerWindowID != 0 && spec.OwnerWindowID != spec.WindowID {
+		if owner := m.open[spec.OwnerWindowID]; owner != nil && !owner.spec.IsPopup {
+			return owner
+		}
+	}
+	return nil
+}
+
+func (spec WindowSpec) screenPosition(owner *nativeWindow) (int, int, error) {
+	if owner == nil {
+		return spec.X, spec.Y, nil
+	}
+	var origin winPoint
+	if ok, _, err := clientToScreen.Call(owner.hwnd, uintptr(unsafe.Pointer(&origin))); ok == 0 {
+		return 0, 0, fmt.Errorf("get popup %d owner client origin: %w", spec.WindowID, err)
+	}
+	return int(origin.x) + owner.toPixels(spec.OffsetX), int(origin.y) + owner.toPixels(spec.OffsetY), nil
+}
+
 func (m *windowsManager) create(spec WindowSpec) error {
 	if spec.Width <= 0 || spec.Height <= 0 || spec.Width > math.MaxInt32 || spec.Height > math.MaxInt32 {
 		return fmt.Errorf("invalid window %d dimensions %dx%d", spec.WindowID, spec.Width, spec.Height)
@@ -52,20 +73,30 @@ func (m *windowsManager) create(spec WindowSpec) error {
 	}
 	class, _ := registerWindowClass()
 	style, exStyle := spec.styles()
+	owner := m.popupOwner(spec)
+	var ownerHWND uintptr
+	if owner != nil {
+		ownerHWND = owner.hwnd
+		exStyle &^= wsExTopmost
+	}
 	x, y := uintptr(cwUseDefault), uintptr(cwUseDefault)
 	if spec.IsPopup || spec.HasPosition {
-		x, y = uintptr(spec.X), uintptr(spec.Y)
+		screenX, screenY, err := spec.screenPosition(owner)
+		if err != nil {
+			return err
+		}
+		x, y = uintptr(screenX), uintptr(screenY)
 	} else if spec.Borderless {
 		// CW_USEDEFAULT placement only works for overlapped windows.
 		style = wsOverlappedWindow
 	}
 	hwnd, _, callErr := createWindow.Call(exStyle, class.atom, uintptr(unsafe.Pointer(title)), style,
-		x, y, uintptr(spec.Width), uintptr(spec.Height), 0, 0, class.instance, 0)
+		x, y, uintptr(spec.Width), uintptr(spec.Height), ownerHWND, 0, class.instance, 0)
 	if hwnd == 0 {
 		return fmt.Errorf("create window %d: %w", spec.WindowID, callErr)
 	}
 	dpi, _, callErr := getWindowDPI.Call(hwnd)
-	w := &nativeWindow{manager: m, spec: spec, hwnd: hwnd, dpi: int(dpi), updating: true, keys: make(map[uint32]struct{})}
+	w := &nativeWindow{manager: m, spec: spec, owner: owner, hwnd: hwnd, dpi: int(dpi), updating: true, keys: make(map[physicalKey]struct{})}
 	windows.Store(hwnd, w)
 	if dpi == 0 {
 		return errors.Join(fmt.Errorf("get window %d DPI: %w", spec.WindowID, callErr), w.destroy())
@@ -81,7 +112,12 @@ func (m *windowsManager) create(spec WindowSpec) error {
 			return errors.Join(err, w.destroy())
 		}
 	}
-	if err := w.place(false, true, true, spec.IsPopup); err != nil {
+	showPopup := spec.IsPopup
+	if owner != nil {
+		iconic, _, _ := isIconic.Call(owner.hwnd)
+		showPopup = iconic == 0
+	}
+	if err := w.place(false, true, true, showPopup); err != nil {
 		return errors.Join(err, w.destroy())
 	}
 	if err := w.sizeChanged(); err != nil {
@@ -120,11 +156,26 @@ func (w *nativeWindow) update(spec WindowSpec) error {
 	}
 	style, exStyle := spec.styles()
 	oldStyle, oldExStyle := old.styles()
+	owner := w.manager.popupOwner(spec)
+	ownerChanged := owner != w.owner
+	if owner != nil {
+		exStyle &^= wsExTopmost
+	}
+	if w.owner != nil {
+		oldExStyle &^= wsExTopmost
+	}
 	w.updating = true
 	defer func() { w.updating = false }()
 	if exStyle != oldExStyle {
-		showWindow.Call(w.hwnd, 0)       // SW_HIDE before changing taskbar presence.
-		defer showWindow.Call(w.hwnd, 8) // SW_SHOWNA
+		showWindow.Call(w.hwnd, 0) // SW_HIDE before changing taskbar presence.
+		defer func() {
+			if w.owner != nil {
+				if iconic, _, _ := isIconic.Call(w.owner.hwnd); iconic != 0 {
+					return
+				}
+			}
+			showWindow.Call(w.hwnd, 8) // SW_SHOWNA
+		}()
 		if err := w.setStyle(gwlExStyle, exStyle); err != nil {
 			return err
 		}
@@ -135,18 +186,44 @@ func (w *nativeWindow) update(spec WindowSpec) error {
 			return err
 		}
 	}
+	if ownerChanged {
+		setOwner := setWindowLongPtr
+		if unsafe.Sizeof(uintptr(0)) == 4 {
+			setOwner = setWindowLong
+		}
+		var hwnd uintptr
+		if owner != nil {
+			hwnd = owner.hwnd
+		}
+		if previous, _, err := setOwner.Call(w.hwnd, gwlpOwner, hwnd); previous == 0 && !errors.Is(err, syscall.Errno(0)) {
+			return fmt.Errorf("set window %d owner: %w", w.spec.WindowID, err)
+		}
+		w.owner = owner
+	}
 	w.spec = spec
 	move := (spec.IsPopup || spec.HasPosition) && (spec.X != old.X || spec.Y != old.Y || spec.IsPopup != old.IsPopup || !old.HasPosition && !old.IsPopup)
+	if owner != nil {
+		move = spec.OffsetX != old.OffsetX || spec.OffsetY != old.OffsetY
+	}
+	move = move || ownerChanged && (spec.IsPopup || spec.HasPosition)
 	resize := spec.Width != old.Width || spec.Height != old.Height
 	reframe := style != oldStyle || exStyle != oldExStyle
-	if !move && !resize && !reframe {
-		return nil
-	}
+	var err error
 	if !resize && reframe {
 		// Keep the current client size when switching chrome after a local resize.
-		return w.placeClient(move, true, true, false, w.client.width(), w.client.height())
+		err = w.placeClient(move, true, true, false, w.client.width(), w.client.height())
+	} else if move || resize || reframe {
+		err = w.place(move, resize, reframe, false)
 	}
-	return w.place(move, resize, reframe, false)
+	if err == nil && ownerChanged && owner != nil {
+		iconic, _, _ := isIconic.Call(owner.hwnd)
+		if iconic != 0 {
+			showWindow.Call(w.hwnd, 0)
+		} else {
+			showWindow.Call(w.hwnd, 8)
+		}
+	}
+	return err
 }
 
 func (w *nativeWindow) setStyle(index, style uintptr) error {
@@ -174,8 +251,15 @@ func (w *nativeWindow) place(move, resize, reframe, show bool) error {
 
 func (w *nativeWindow) placeClient(move, resize, reframe, show bool, width, height int) error {
 	flags := uintptr(swpNoActivate | swpNoZOrder)
+	var x, y int
 	if !move {
 		flags |= swpNoMove
+	} else {
+		var err error
+		x, y, err = w.spec.screenPosition(w.owner)
+		if err != nil {
+			return err
+		}
 	}
 	var outer winRect
 	iconic, _, _ := isIconic.Call(w.hwnd)
@@ -196,21 +280,48 @@ func (w *nativeWindow) placeClient(move, resize, reframe, show bool, width, heig
 		flags |= swpFrameChanged
 		flags &^= swpNoZOrder
 		order = ^uintptr(1) // HWND_NOTOPMOST
-		if w.spec.IsPopup {
+		if w.spec.IsPopup && w.owner == nil {
 			order = ^uintptr(0) // HWND_TOPMOST
 		}
 	}
 	if show {
 		flags |= swpShowWindow
 	}
-	if ok, _, err := setWindowPos.Call(w.hwnd, order, uintptr(w.spec.X), uintptr(w.spec.Y), uintptr(outer.width()), uintptr(outer.height()), flags); ok == 0 {
+	if ok, _, err := setWindowPos.Call(w.hwnd, order, uintptr(x), uintptr(y), uintptr(outer.width()), uintptr(outer.height()), flags); ok == 0 {
 		return fmt.Errorf("place window %d: %w", w.spec.WindowID, err)
 	}
 	return nil
 }
 
 func (w *nativeWindow) toPixels(logical int) int {
-	return int((int64(logical)*int64(w.dpi) + 48) / 96)
+	scaled := int64(logical) * int64(w.dpi)
+	if scaled < 0 {
+		return int((scaled - 48) / 96)
+	}
+	return int((scaled + 48) / 96)
+}
+
+func (w *nativeWindow) syncPopups(visibility uintptr) {
+	for _, popup := range w.manager.open {
+		if popup.owner != w {
+			continue
+		}
+		flags := uintptr(swpNoActivate|swpNoZOrder|swpNoSize) | visibility
+		var x, y int
+		if visibility == swpHideWindow {
+			flags |= swpNoMove
+		} else {
+			var err error
+			x, y, err = popup.spec.screenPosition(w)
+			if err != nil {
+				w.manager.recordError(err)
+				continue
+			}
+		}
+		if ok, _, err := setWindowPos.Call(popup.hwnd, 0, uintptr(x), uintptr(y), 0, 0, flags); ok == 0 {
+			w.manager.recordError(fmt.Errorf("follow owner for popup %d: %w", popup.spec.WindowID, err))
+		}
+	}
 }
 
 func (w *nativeWindow) destroy() error {
@@ -222,6 +333,13 @@ func (w *nativeWindow) destroy() error {
 }
 
 func (w *nativeWindow) close(byUser bool) error {
+	for _, popup := range w.manager.open {
+		if popup.owner == w {
+			if err := popup.close(false); err != nil {
+				return err
+			}
+		}
+	}
 	w.releaseInputs()
 	if err := w.destroy(); err != nil {
 		return err
@@ -255,9 +373,22 @@ func (w *nativeWindow) message(message uint32, wParam, lParam uintptr) uintptr {
 		}
 	case wmKillFocus:
 		w.releaseInputs()
+	case wmMove:
+		if !w.spec.IsPopup {
+			if iconic, _, _ := isIconic.Call(w.hwnd); iconic == 0 {
+				w.syncPopups(0)
+			}
+		}
 	case wmSize:
 		if wParam != 1 { // SIZE_MINIMIZED
 			w.manager.recordError(w.sizeChanged())
+		}
+		if !w.spec.IsPopup {
+			if wParam == 1 {
+				w.syncPopups(swpHideWindow)
+			} else {
+				w.syncPopups(swpShowWindow)
+			}
 		}
 	case wmDPIChanged:
 		w.manager.recordError(w.dpiChanged(int(uint16(wParam)), lParam))
@@ -269,7 +400,12 @@ func (w *nativeWindow) message(message uint32, wParam, lParam uintptr) uintptr {
 		}
 	case wmNCHitTest:
 		if w.spec.Borderless && !w.spec.IsPopup {
-			return w.hitTest(messagePoint(lParam))
+			pt := messagePoint(lParam)
+			if ok, _, err := screenToClient.Call(w.hwnd, uintptr(unsafe.Pointer(&pt))); ok == 0 {
+				w.manager.recordError(fmt.Errorf("convert window %d hit-test position: %w", w.spec.WindowID, err))
+			} else if pt.x >= 0 && pt.y >= 0 && pt.x < w.client.right && pt.y < w.client.bottom {
+				return htClient
+			}
 		}
 	case wmNCPaint:
 		if w.spec.Borderless && !w.spec.IsPopup {
@@ -280,15 +416,20 @@ func (w *nativeWindow) message(message uint32, wParam, lParam uintptr) uintptr {
 			lParam = ^uintptr(0) // Change activation without redrawing the native frame.
 		}
 	case wmKeyDown, wmSysKeyDown, wmKeyUp, wmSysKeyUp:
-		w.key(uint32(wParam), message == wmKeyDown || message == wmSysKeyDown)
+		w.key(messageKey(uint32(wParam), lParam), message == wmKeyDown || message == wmSysKeyDown)
 		return 0
-	case wmChar, wmIMEChar:
+	case wmChar, wmSysChar, wmIMEChar:
 		if s := textInput(w.spec.InputMode, uint16(wParam), &w.pendingUTF); s != "" {
 			w.emitText(s)
 		}
 		return 0
 	case wmMouseMove, wmLeftDown, wmLeftUp, wmLeftDouble, wmRightDown, wmRightUp, wmRightDouble,
 		wmMiddleDown, wmMiddleUp, wmMiddleDouble, wmMouseWheel, wmMouseHWheel:
+		if (message == wmLeftDown || message == wmLeftDouble) && w.spec.Borderless && !w.spec.IsPopup && currentModifiers().alt {
+			w.releaseMouseCapture()
+			sendMessage.Call(w.hwnd, wmNCLeftDown, htCaption, 0)
+			return 0
+		}
 		w.mouse(message, wParam, messagePoint(lParam))
 		return 0
 	case wmCaptureChanged:
@@ -346,7 +487,7 @@ func (w *nativeWindow) sizeChanged() error {
 		id, pid := w.spec.WindowID, w.spec.PID
 		width := (client.width()*96 + w.dpi/2) / w.dpi
 		height := (client.height()*96 + w.dpi/2) / w.dpi
-		w.manager.notify(func() { cb(id, pid, width, height) })
+		w.manager.enqueueCallback(callbackEntry{run: func() { cb(id, pid, width, height) }, windowID: id, kind: callbackResize})
 	}
 	return nil
 }
@@ -354,13 +495,26 @@ func (w *nativeWindow) sizeChanged() error {
 func (w *nativeWindow) dpiChanged(dpi int, rect uintptr) error {
 	var suggested winRect
 	moveMemory.Call(uintptr(unsafe.Pointer(&suggested)), rect, unsafe.Sizeof(suggested))
+	x, y := int(suggested.left), int(suggested.top)
+	if w.owner != nil {
+		var err error
+		x, y, err = w.spec.screenPosition(w.owner)
+		if err != nil {
+			return err
+		}
+	}
 	w.dpi = dpi
 	updating := w.updating
 	w.updating = true
 	defer func() { w.updating = updating }()
-	if ok, _, err := setWindowPos.Call(w.hwnd, 0, uintptr(suggested.left), uintptr(suggested.top),
+	if ok, _, err := setWindowPos.Call(w.hwnd, 0, uintptr(x), uintptr(y),
 		uintptr(suggested.width()), uintptr(suggested.height()), swpNoZOrder|swpNoActivate); ok == 0 {
 		return fmt.Errorf("apply window %d DPI bounds: %w", w.spec.WindowID, err)
+	}
+	if !w.spec.IsPopup {
+		if iconic, _, _ := isIconic.Call(w.hwnd); iconic == 0 {
+			w.syncPopups(0)
+		}
 	}
 	return nil
 }
@@ -381,38 +535,4 @@ func (w *nativeWindow) maximizedClient(rect uintptr) {
 		return
 	}
 	moveMemory.Call(rect, uintptr(unsafe.Pointer(&info.work)), unsafe.Sizeof(info.work))
-}
-
-func (w *nativeWindow) hitTest(pt winPoint) uintptr {
-	var rect winRect
-	if ok, _, err := getWindowRect.Call(w.hwnd, uintptr(unsafe.Pointer(&rect))); ok == 0 {
-		w.manager.recordError(fmt.Errorf("get window %d bounds: %w", w.spec.WindowID, err))
-		return htClient
-	}
-	if zoomed, _, _ := isZoomed.Call(w.hwnd); zoomed == 0 {
-		edge := int32(w.toPixels(6))
-		left, right := pt.x < rect.left+edge, pt.x >= rect.right-edge
-		switch {
-		case pt.y < rect.top+edge && left:
-			return htTopLeft
-		case pt.y < rect.top+edge && right:
-			return htTopRight
-		case pt.y < rect.top+edge:
-			return htTop
-		case pt.y >= rect.bottom-edge && left:
-			return htBottomLeft
-		case pt.y >= rect.bottom-edge && right:
-			return htBottomRight
-		case pt.y >= rect.bottom-edge:
-			return htBottom
-		case left:
-			return htLeft
-		case right:
-			return htRight
-		}
-	}
-	if pt.y < rect.top+int32(w.toPixels(32)) && currentModifiers() == (keyModifiers{}) && w.buttons == [3]int{} {
-		return htCaption
-	}
-	return htClient
 }

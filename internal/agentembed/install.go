@@ -61,7 +61,7 @@ agent="$work/prebuilt/ReimsCoherenceAgent"
 arch=$(uname -m)
 if [ ! -f "$agent" ] || ! file -b "$agent" | grep -q "Mach-O.*$arch"; then
     if ! xcrun --find swift >/dev/null 2>&1; then
-        printf '%%s\n' 'Swift is required to build Reims Coherence. Install Xcode Command Line Tools with xcode-select --install and run this installer again.' >&2
+        printf '%%s\n' 'Building Reims Coherence from source requires macOS 13.5 or later and Swift 5.9 or later. Install Xcode Command Line Tools with xcode-select --install, or use a plugin build with the CI-prebuilt macOS agent.' >&2
         exit 1
     fi
     swift build --package-path "$work/macosagent" -c release
