@@ -8,6 +8,7 @@ private struct QuartzWindow {
     let pid: Int32
     let bounds: CGRect
     let layer: Int32
+    let ownerName: String
     let title: String
     let onScreen: Bool
 
@@ -23,6 +24,7 @@ private struct QuartzWindow {
         self.pid = pid
         self.layer = layer
         self.bounds = bounds
+        ownerName = entry[kCGWindowOwnerName as String] as? String ?? ""
         title = entry[kCGWindowName as String] as? String ?? ""
         onScreen = entry[kCGWindowIsOnscreen as String] as? Bool ?? false
     }
@@ -42,6 +44,11 @@ private struct CatalogApplication: Sendable {
 
 struct WindowCatalog: Equatable, Sendable {
     private static let scanQueue = DispatchQueue(label: "com.reims.coherence.window-scan", qos: .userInitiated)
+    private static let shellBundleIDs: Set<String> = [
+        "com.apple.dock", "com.apple.controlcenter", "com.apple.notificationcenterui",
+        "com.apple.windowmanager", "com.apple.wallpaper.agent",
+    ]
+    private static let shellOwnerNames: Set<String> = ["Window Server", "Dock", "Control Center", "Notification Center"]
     let windows: [GuestWindow]
     let activePID: Int32
 
@@ -80,8 +87,14 @@ struct WindowCatalog: Equatable, Sendable {
         let budget = AXBudget()
         let excludedLayers = Set([CGWindowLevelForKey(.mainMenuWindow), CGWindowLevelForKey(.statusWindow),
                                   CGWindowLevelForKey(.dockWindow), CGWindowLevelForKey(.desktopIconWindow)])
+        let ownPID = ProcessInfo.processInfo.processIdentifier
         let candidates = try quartzWindows().filter { window in
-            window.layer == 0 || (window.layer > 0 && window.onScreen && !excludedLayers.contains(window.layer))
+            if window.layer == 0 {
+                let bundleID = apps[window.pid]?.bundleID?.lowercased() ?? ""
+                return window.pid != ownPID && !Self.shellBundleIDs.contains(bundleID)
+                    && !Self.shellOwnerNames.contains(window.ownerName) && window.bounds.height > 40
+            }
+            return window.layer > 0 && window.onScreen && !excludedLayers.contains(window.layer)
         }
         let byProcess = Dictionary(grouping: candidates, by: \.pid)
         func classify(usingAX: Bool) -> [GuestWindow] {
@@ -95,18 +108,26 @@ struct WindowCatalog: Equatable, Sendable {
     }
 
     private static func classify(_ entries: [QuartzWindow], app: CatalogApplication, budget: AXBudget?) -> [GuestWindow] {
-        let normal = entries.filter { $0.layer == 0 }
-        guard let firstNormal = normal.first else { return [] }
-        let ax = budget.map { WindowAccessibility(pid: firstNormal.pid, budget: $0) }
+        guard let pid = entries.first(where: { $0.layer == 0 })?.pid else { return [] }
+        let ax = budget.map { WindowAccessibility(pid: pid, budget: $0) }
         let sheets = ax?.sheets ?? []
         let matches = ax?.match(entries, sheets: sheets.map(\.element)) ?? [:]
+        let visible = entries.compactMap { window -> (window: QuartzWindow, title: String)? in
+            let title = window.title.isEmpty ? matches[window.id].flatMap { ax?.title(of: $0) } ?? "" : window.title
+            if window.layer == 0 && title.isEmpty && (window.bounds.width < 160 || window.bounds.height < 120) {
+                return nil
+            }
+            return (window, title)
+        }
+        let normal = visible.map(\.window).filter { $0.layer == 0 }
+        guard let firstNormal = normal.first else { return [] }
         let main = ax?.main
         let mainID = normal.first { window in
             guard let element = matches[window.id], let main else { return false }
             return CFEqual(element, main)
         }?.id ?? normal.first(where: \.onScreen)?.id ?? firstNormal.id
 
-        return entries.map { window in
+        return visible.map { window, title in
             let popup = window.layer > 0
             let parent = matches[window.id].flatMap { element in
                 sheets.first { CFEqual($0.element, element) }?.parent ?? ax?.parent(of: element)
@@ -120,7 +141,6 @@ struct WindowCatalog: Equatable, Sendable {
                 let b = ownerDistance(from: window.bounds, to: rhs.bounds)
                 return a == b ? lhs.id == mainID && rhs.id != mainID : a < b
             }?.id : nil
-            let title = window.title.isEmpty ? matches[window.id].flatMap { ax?.title(of: $0) } ?? "" : window.title
             return GuestWindow(id: window.id, pid: window.pid, bundleId: app.bundleID,
                                appName: app.name, title: title,
                                x: window.bounds.minX, y: window.bounds.minY, width: window.bounds.width,

@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Dispatch
 import Foundation
@@ -243,7 +244,21 @@ final class AgentConnection {
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(options)
             _ = CGRequestScreenCaptureAccess()
-            updatePermissions(readPermissions())
+            let current = readPermissions()
+            updatePermissions(current)
+            if !current.screenRecording || !current.accessibility {
+                let page = current.screenRecording ? "Privacy_Accessibility" : "Privacy_ScreenCapture"
+                let pane: String
+                if #available(macOS 13, *) {
+                    pane = "com.apple.settings.PrivacySecurity.extension"
+                } else {
+                    pane = "com.apple.preference.security"
+                }
+                let url = URL(string: "x-apple.systempreferences:\(pane)?\(page)")!
+                if !NSWorkspace.shared.open(url) {
+                    logAgentError("Could not open System Settings for \(page).")
+                }
+            }
             return hello()
         default:
             throw AgentFailure("unknown_message", "Unsupported message type \(command.type).")

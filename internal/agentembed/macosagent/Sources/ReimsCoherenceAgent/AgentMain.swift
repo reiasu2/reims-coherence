@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 
@@ -29,6 +30,9 @@ struct AgentMain {
 
     @MainActor
     static func main() async {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+
         let endpoint: URL
         do {
             let path = FileManager.default.homeDirectoryForCurrentUser

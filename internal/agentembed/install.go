@@ -46,6 +46,10 @@ umask 077
 
 support="$HOME/Library/Application Support/ReimsCoherence"
 agents="$HOME/Library/LaunchAgents"
+app="$HOME/Applications/ReimsCoherenceAgent.app"
+executable="$app/Contents/MacOS/ReimsCoherenceAgent"
+logs="$HOME/Library/Logs"
+logpath="$logs/reims-coherence-agent.log"
 label=com.reims.coherence.agent
 plist="$agents/$label.plist"
 domain="gui/$(id -u)"
@@ -73,7 +77,28 @@ cat > "$work/config.json" <<'REIMS_CONFIG'
 %s
 REIMS_CONFIG
 
-program=$(printf '%%s' "$support/ReimsCoherenceAgent" | sed -e 's/\&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
+cat > "$work/Info.plist" <<'REIMS_INFO'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>com.reims.coherence.agent</string>
+    <key>CFBundleName</key><string>Reims Coherence Agent</string>
+    <key>CFBundleDisplayName</key><string>Reims Coherence Agent</string>
+    <key>CFBundleExecutable</key><string>ReimsCoherenceAgent</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.1.1</string>
+    <key>CFBundleVersion</key><string>2</string>
+    <key>LSMinimumSystemVersion</key><string>12.3</string>
+    <key>LSUIElement</key><true/>
+    <key>NSScreenCaptureUsageDescription</key><string>Reims Coherence Agent captures individual macOS application windows to display them on Windows.</string>
+</dict></plist>
+REIMS_INFO
+
+xml_escape() {
+    printf '%%s' "$1" | sed -e 's/\&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+program=$(xml_escape "$executable")
+log=$(xml_escape "$logpath")
 cat > "$work/agent.plist" <<REIMS_PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -82,16 +107,23 @@ cat > "$work/agent.plist" <<REIMS_PLIST
     <key>ProgramArguments</key><array><string>$program</string></array>
     <key>LimitLoadToSessionType</key><string>Aqua</string>
     <key>KeepAlive</key><true/>
+    <key>RunAtLoad</key><true/>
+    <key>StandardOutPath</key><string>$log</string>
+    <key>StandardErrorPath</key><string>$log</string>
 </dict></plist>
 REIMS_PLIST
 
-mkdir -p "$support" "$agents"
-if launchctl print "$service" >/dev/null 2>&1; then
-    launchctl bootout "$service"
+mkdir -p "$support" "$agents" "$app/Contents/MacOS" "$logs"
+launchctl bootout "$service" >/dev/null 2>&1 || true
+install -m 755 "$agent" "$executable"
+install -m 644 "$work/Info.plist" "$app/Contents/Info.plist"
+if command -v codesign >/dev/null 2>&1; then
+    codesign --force --deep --sign - "$app"
 fi
-install -m 755 "$agent" "$support/ReimsCoherenceAgent"
+rm -f "$support/ReimsCoherenceAgent"
 install -m 600 "$work/config.json" "$support/config.json"
 install -m 644 "$work/agent.plist" "$plist"
 launchctl bootstrap "$domain" "$plist"
 launchctl kickstart -k "$service"
+printf 'Installed Reims Coherence Agent at %%s (log: %%s). On first use, enable Screen & System Audio Recording and Accessibility for Reims Coherence Agent in System Settings → Privacy & Security, then run: launchctl kickstart -k %%s\n' "$app" "$logpath" "$service"
 `
