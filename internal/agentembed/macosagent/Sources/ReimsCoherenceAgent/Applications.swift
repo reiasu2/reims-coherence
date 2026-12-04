@@ -59,13 +59,14 @@ enum GuestApplications {
     private static func iconPNG(_ icon: NSImage) -> String? {
         guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 48, pixelsHigh: 48,
                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
-                                           colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+                                           isPlanar: false, colorSpaceName: .deviceRGB,
+                                           bytesPerRow: 0, bitsPerPixel: 0),
               let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         NSGraphicsContext.current = context
         icon.draw(in: NSRect(x: 0, y: 0, width: 48, height: 48),
                   from: .zero, operation: .copy, fraction: 1)
-        return bitmap.representation(using: .png, properties: [:])?.base64EncodedString()
+        return bitmap.representation(using: NSBitmapImageRep.FileType.png, properties: [:])?.base64EncodedString()
     }
 }

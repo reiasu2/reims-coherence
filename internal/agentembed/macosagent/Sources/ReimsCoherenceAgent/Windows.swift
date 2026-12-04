@@ -171,7 +171,7 @@ struct WindowAccessibility {
     private let windows: [AXUIElement]
     fileprivate var sheets: [(element: AXUIElement, parent: AXUIElement)] {
         windows.flatMap { parent in
-            (attribute(parent, kAXSheetsAttribute) as? [AXUIElement] ?? []).map { ($0, parent) }
+            (attribute(parent, "AXSheets") as? [AXUIElement] ?? []).map { ($0, parent) }
         }
     }
 
