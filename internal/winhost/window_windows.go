@@ -11,15 +11,17 @@ import (
 )
 
 type nativeWindow struct {
-	manager   *windowsManager
-	spec      WindowSpec
-	owner     *nativeWindow
-	hwnd      uintptr
-	dpi       int
-	client    winRect
-	frame     bitmap
-	bigIcon   uintptr
-	smallIcon uintptr
+	manager           *windowsManager
+	spec              WindowSpec
+	owner             *nativeWindow
+	hwnd              uintptr
+	dpi               int
+	client            winRect
+	frame             bitmap
+	bigIcon           uintptr
+	smallIcon         uintptr
+	hasAppUserModelID bool
+	dwmMaximized      bool
 
 	updating    bool
 	pendingUTF  uint16
@@ -120,6 +122,7 @@ func (m *windowsManager) create(spec WindowSpec) error {
 	if spec.IconPNGBase64 != "" {
 		w.updateIcons(spec.IconPNGBase64)
 	}
+	w.setAppUserModelID(windowAppUserModelID(spec.BundleID, spec.AppName))
 	showPopup := spec.IsPopup
 	if owner != nil {
 		iconic, _, _ := isIconic.Call(owner.hwnd)
@@ -128,6 +131,8 @@ func (m *windowsManager) create(spec WindowSpec) error {
 	if err := w.place(false, true, true, showPopup); err != nil {
 		return errors.Join(err, w.destroy())
 	}
+	zoomed, _, _ := isZoomed.Call(hwnd)
+	w.refreshDWM(zoomed != 0)
 	if err := w.sizeChanged(); err != nil {
 		return errors.Join(err, w.destroy())
 	}
@@ -208,9 +213,15 @@ func (w *nativeWindow) update(spec WindowSpec) error {
 		}
 		w.owner = owner
 	}
+	if !spec.WinToCmd || spec.IsPopup {
+		w.releaseWinKeys()
+	}
 	w.spec = spec
 	if spec.IconPNGBase64 != old.IconPNGBase64 {
 		w.updateIcons(spec.IconPNGBase64)
+	}
+	if id := windowAppUserModelID(spec.BundleID, spec.AppName); id != windowAppUserModelID(old.BundleID, old.AppName) {
+		w.setAppUserModelID(id)
 	}
 	if !spec.Borderless || spec.IsPopup {
 		w.cancelPendingDrag()
@@ -228,6 +239,10 @@ func (w *nativeWindow) update(spec WindowSpec) error {
 		err = w.placeClient(move, true, true, false, w.client.width(), w.client.height())
 	} else if move || resize || reframe {
 		err = w.place(move, resize, reframe, false)
+	}
+	if reframe {
+		zoomed, _, _ := isZoomed.Call(w.hwnd)
+		w.refreshDWM(zoomed != 0)
 	}
 	if err == nil && ownerChanged && owner != nil {
 		iconic, _, _ := isIconic.Call(owner.hwnd)
@@ -353,6 +368,9 @@ func (w *nativeWindow) syncPopups(visibility uintptr) {
 }
 
 func (w *nativeWindow) destroy() error {
+	if w.hasAppUserModelID {
+		w.setAppUserModelID("")
+	}
 	if ok, _, err := destroyWindow.Call(w.hwnd); ok == 0 {
 		return fmt.Errorf("destroy window %d: %w", w.spec.WindowID, err)
 	}
@@ -375,6 +393,7 @@ func (w *nativeWindow) close(byUser bool) error {
 	}
 	id, pid := w.spec.WindowID, w.spec.PID
 	delete(w.manager.open, id)
+	w.manager.refreshKeyboardHook()
 	if cb := w.manager.cb.OnClose; cb != nil {
 		w.manager.notify(func() { cb(id, pid, byUser) })
 	}
@@ -388,6 +407,11 @@ func (w *nativeWindow) message(message uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case wmErase:
 		return 1
+	case wmSetCursor:
+		if uint16(lParam) == htClient {
+			setNativeCursor.Call(w.manager.cursor)
+			return 1
+		}
 	case wmClose:
 		w.manager.recordError(w.close(true))
 		return 0
@@ -410,6 +434,12 @@ func (w *nativeWindow) message(message uint32, wParam, lParam uintptr) uintptr {
 		}
 	case wmSize:
 		if wParam != 1 { // SIZE_MINIMIZED
+			if w.spec.Borderless && !w.spec.IsPopup {
+				zoomed, _, _ := isZoomed.Call(w.hwnd)
+				if (zoomed != 0) != w.dwmMaximized {
+					w.refreshDWM(zoomed != 0)
+				}
+			}
 			w.manager.recordError(w.sizeChanged())
 		} else {
 			w.cancelPendingDrag()
@@ -439,7 +469,7 @@ func (w *nativeWindow) message(message uint32, wParam, lParam uintptr) uintptr {
 			}
 		}
 	case wmNCLeftDown, wmNCLeftDouble:
-		if w.spec.Borderless && !w.spec.IsPopup && wParam >= htLeft && wParam <= htBottomRight && currentModifiers().alt {
+		if w.spec.Borderless && !w.spec.IsPopup && wParam >= htLeft && wParam <= htBottomRight && w.currentModifiers().alt {
 			w.pendingDrag = false
 			w.releaseMouseCapture()
 			sendMessage.Call(w.hwnd, wmNCLeftDown, htCaption, 0)
@@ -467,7 +497,7 @@ func (w *nativeWindow) message(message uint32, wParam, lParam uintptr) uintptr {
 		switch message {
 		case wmLeftDown, wmLeftDouble:
 			if w.spec.Borderless && !w.spec.IsPopup {
-				if currentModifiers().alt {
+				if w.currentModifiers().alt {
 					w.pendingDrag = false
 					w.releaseMouseCapture()
 					sendMessage.Call(w.hwnd, wmNCLeftDown, htCaption, 0)

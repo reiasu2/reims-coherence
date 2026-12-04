@@ -28,6 +28,8 @@ var (
 	translateMessage = user32.NewProc("TranslateMessage")
 	dispatchMessage  = user32.NewProc("DispatchMessageW")
 	loadCursor       = user32.NewProc("LoadCursorW")
+	setNativeCursor  = user32.NewProc("SetCursor")
+	getCursorPos     = user32.NewProc("GetCursorPos")
 	showWindow       = user32.NewProc("ShowWindow")
 	setWindowText    = user32.NewProc("SetWindowTextW")
 	getWindowLong    = user32.NewProc("GetWindowLongW")
@@ -104,6 +106,7 @@ const (
 	wmPaint          = 0x000f
 	wmClose          = 0x0010
 	wmErase          = 0x0014
+	wmSetCursor      = 0x0020
 	wmMouseActivate  = 0x0021
 	wmGetIcon        = 0x007f
 	wmSetIcon        = 0x0080
@@ -158,6 +161,15 @@ type winClass struct {
 type winPoint struct{ x, y int32 }
 type winRect struct{ left, top, right, bottom int32 }
 
+func windowAtPoint(pt winPoint) uintptr {
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		hwnd, _, _ := windowFromPoint.Call(uintptr(uint64(uint32(pt.x)) | uint64(uint32(pt.y))<<32))
+		return hwnd
+	}
+	hwnd, _, _ := windowFromPoint.Call(uintptr(pt.x), uintptr(pt.y))
+	return hwnd
+}
+
 func (r winRect) width() int  { return int(r.right - r.left) }
 func (r winRect) height() int { return int(r.bottom - r.top) }
 
@@ -191,7 +203,7 @@ type winBitmapHeader struct {
 }
 
 type windowClass struct {
-	atom, instance uintptr
+	atom, instance, cursor uintptr
 }
 
 var registerWindowClass = sync.OnceValues(func() (windowClass, error) {
@@ -199,7 +211,7 @@ var registerWindowClass = sync.OnceValues(func() (windowClass, error) {
 	if instance == 0 {
 		return windowClass{}, fmt.Errorf("get window module: %w", err)
 	}
-	cursor, _, err := loadCursor.Call(0, 32512) // IDC_ARROW
+	cursor, _, err := loadCursor.Call(0, cursorResourceID("arrow"))
 	if cursor == 0 {
 		return windowClass{}, fmt.Errorf("load window cursor: %w", err)
 	}
@@ -214,7 +226,7 @@ var registerWindowClass = sync.OnceValues(func() (windowClass, error) {
 	if atom == 0 {
 		return windowClass{}, fmt.Errorf("register window class: %w", err)
 	}
-	return windowClass{atom: atom, instance: instance}, nil
+	return windowClass{atom: atom, instance: instance, cursor: cursor}, nil
 })
 
 func windowProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {

@@ -9,6 +9,16 @@ type keyModifiers struct {
 	ctrl, alt, shift, cmd bool
 }
 
+const (
+	vkLeftWin  = 0x5b
+	vkRightWin = 0x5c
+)
+
+func (m keyModifiers) withWinToCmd(enabled, winDown bool) keyModifiers {
+	m.cmd = m.cmd || enabled && winDown
+	return m
+}
+
 func (m keyModifiers) names(ctrlToCmd bool) []string {
 	var names []string
 	if m.cmd || m.ctrl && ctrlToCmd && !m.alt {
@@ -36,7 +46,7 @@ func usesText(inputMode string, vk uint32, printable bool, mods keyModifiers) bo
 
 func isModifierKey(vk uint32) bool {
 	switch vk {
-	case 0x10, 0x11, 0x12, 0x14, 0x5b, 0x5c, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5:
+	case 0x10, 0x11, 0x12, 0x14, vkLeftWin, vkRightWin, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5:
 		return true
 	}
 	return false

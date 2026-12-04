@@ -86,8 +86,8 @@ cat > "$work/Info.plist" <<'REIMS_INFO'
     <key>CFBundleDisplayName</key><string>Reims Coherence Agent</string>
     <key>CFBundleExecutable</key><string>ReimsCoherenceAgent</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.10</string>
-    <key>CFBundleVersion</key><string>11</string>
+    <key>CFBundleShortVersionString</key><string>0.1.11</string>
+    <key>CFBundleVersion</key><string>12</string>
     <key>LSMinimumSystemVersion</key><string>12.3</string>
     <key>LSUIElement</key><true/>
     <key>NSScreenCaptureUsageDescription</key><string>Reims Coherence Agent captures individual macOS application windows to display them on Windows.</string>

@@ -50,7 +50,14 @@ type windowsManager struct {
 	wake    uintptr
 
 	// Only the UI thread accesses the windows and their state.
-	open map[uint32]*nativeWindow
+	open         map[uint32]*nativeWindow
+	threadID     uintptr
+	instance     uintptr
+	keyboardHook uintptr
+	winDown      [2]physicalKey
+	winOwner     *nativeWindow
+	cursor       uintptr
+	cursorID     uintptr
 
 	callbackCond   *sync.Cond
 	callbackQueue  []callbackEntry
@@ -82,6 +89,12 @@ func (m *windowsManager) run(ready chan<- struct{}) {
 		m.callbackCond.L.Unlock()
 	}()
 
+	m.threadID, _, _ = getCurrentThreadID.Call()
+	if hr, _, _ := coInitializeEx.Call(0, 2); int32(hr) < 0 { // COINIT_APARTMENTTHREADED
+		m.recordError(fmt.Errorf("CoInitializeEx: HRESULT %#08x", uint32(hr)))
+	} else {
+		defer coUninitialize.Call()
+	}
 	if ok, _, processErr := setProcessDPI.Call(perMonitorAwareV2); ok == 0 {
 		dpiContext, _, threadErr := setThreadDPI.Call(perMonitorAwareV2)
 		if dpiContext == 0 {
@@ -100,6 +113,8 @@ func (m *windowsManager) run(ready chan<- struct{}) {
 		close(ready)
 		return
 	}
+	m.instance = class.instance
+	m.cursor, m.cursorID = class.cursor, cursorResourceID("arrow")
 	wake, _, err := createWindow.Call(0, class.atom, 0, 0, 0, 0, 0, 0, ^uintptr(2), 0, class.instance, 0) // HWND_MESSAGE
 	if wake == 0 {
 		m.recordError(fmt.Errorf("create window dispatcher: %w", err))
@@ -121,7 +136,7 @@ func (m *windowsManager) run(ready chan<- struct{}) {
 		}
 		if entry, ok := windows.Load(msg.hwnd); ok && (msg.message == wmKeyDown || msg.message == wmSysKeyDown) {
 			w := entry.(*nativeWindow)
-			if w.keyUsesText(messageKey(uint32(msg.wParam), msg.lParam), currentModifiers()) {
+			if w.keyUsesText(messageKey(uint32(msg.wParam), msg.lParam), w.currentModifiers()) {
 				translateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 				continue
 			}
@@ -136,6 +151,7 @@ func (m *windowsManager) run(ready chan<- struct{}) {
 	for _, w := range m.open {
 		m.recordError(w.close(false))
 	}
+	m.stopKeyboardHook()
 	dispatchers.Delete(wake)
 	if ok, _, err := destroyWindow.Call(wake); ok == 0 {
 		m.recordError(fmt.Errorf("destroy window dispatcher: %w", err))
@@ -257,6 +273,7 @@ func (m *windowsManager) runCallbacks() {
 
 func (m *windowsManager) OpenWindow(spec WindowSpec) error {
 	return m.submit(func() error {
+		defer m.refreshKeyboardHook()
 		if w := m.open[spec.WindowID]; w != nil {
 			return w.update(spec)
 		}
@@ -266,6 +283,7 @@ func (m *windowsManager) OpenWindow(spec WindowSpec) error {
 
 func (m *windowsManager) UpdateWindow(spec WindowSpec) error {
 	return m.submit(func() error {
+		defer m.refreshKeyboardHook()
 		w := m.open[spec.WindowID]
 		if w == nil {
 			return fmt.Errorf("window %d is not open", spec.WindowID)
@@ -329,15 +347,47 @@ func (m *windowsManager) OpenWindowIDs() []uint32 {
 
 func (m *windowsManager) SetPreferences(prefs protocol.Preferences) {
 	err := m.submit(func() error {
+		defer m.refreshKeyboardHook()
 		var err error
 		for _, w := range m.open {
 			spec := w.spec
 			spec.Borderless = prefs.WindowStyle == "borderless"
 			spec.InputMode = prefs.InputMode
 			spec.CtrlToCmd = prefs.CtrlToCmd
+			spec.WinToCmd = prefs.WinToCmd
 			err = errors.Join(err, w.update(spec))
 		}
 		return err
+	}, false)
+	if !errors.Is(err, errClosed) {
+		m.recordError(err)
+	}
+}
+
+func (m *windowsManager) SetCursor(name string) {
+	err := m.submit(func() error {
+		id := cursorResourceID(name)
+		if id == m.cursorID {
+			return nil
+		}
+		cursor, _, err := loadCursor.Call(0, id)
+		if cursor == 0 {
+			return fmt.Errorf("load cursor %q: %w", name, err)
+		}
+		m.cursor, m.cursorID = cursor, id
+		var pt winPoint
+		if ok, _, err := getCursorPos.Call(uintptr(unsafe.Pointer(&pt))); ok == 0 {
+			return fmt.Errorf("get cursor position: %w", err)
+		}
+		hwnd := windowAtPoint(pt)
+		if entry, ok := windows.Load(hwnd); ok && entry.(*nativeWindow).manager == m {
+			position := uintptr(uint32(uint16(pt.x)) | uint32(uint16(pt.y))<<16)
+			hit, _, _ := sendMessage.Call(hwnd, wmNCHitTest, 0, position)
+			if hit == htClient {
+				setNativeCursor.Call(cursor)
+			}
+		}
+		return nil
 	}, false)
 	if !errors.Is(err, errClosed) {
 		m.recordError(err)

@@ -295,6 +295,7 @@ function createMockDocument() {
     inputGroup.appendChild(btn);
   }
   make('toggle-ctrl-to-cmd', 'input');
+  make('pref-win-to-cmd', 'input');
 
   return {
     documentElement: rootEl,
@@ -1720,6 +1721,93 @@ test('install-type shows bilingual authorization guidance when VM is unauthorize
   await ctrl.typeInstallCommand();
   assert.equal(typeAttempts, 2);
   assert.match(doc.getElementById('error-banner-text').textContent, /Allow auto-typing commands into this VM.*"Rei"/i);
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('winToCmd defaults to false, toggles via pref-win-to-cmd, rolls back on error, and retries', async () => {
+  assert.equal(panel.DEFAULT_PREFERENCES.winToCmd, false);
+  assert.equal(
+    panel.normalizePreferences({ windowStyle: 'native', inputMode: 'host_ime', ctrlToCmd: true }).winToCmd,
+    false,
+  );
+  assert.equal(panel.normalizePreferences({ winToCmd: true }).winToCmd, true);
+
+  const doc = createMockDocument();
+  let failNextUpdate = false;
+  let prefs = { windowStyle: 'native', inputMode: 'host_ime', ctrlToCmd: true };
+  const updateCalls = [];
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command, args }) => {
+      if (command === 'status') return sampleConnectedStatus({ preferences: prefs });
+      if (command === 'apps-list') return { connected: true, apps: [], pinnedBundleIds: [], customApps: [] };
+      if (command === 'windows-list') return { connected: true, activePid: 0, windows: [], openWindowIds: [] };
+      if (command === 'settings-update') {
+        updateCalls.push(args);
+        if (failNextUpdate) {
+          failNextUpdate = false;
+          throw new Error('failed to save winToCmd');
+        }
+        prefs = { ...prefs, ...args };
+        return { preferences: prefs };
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+  ctrl.setActiveTab('settings');
+
+  // Legacy preferences without winToCmd fall back to false
+  const winToggle = doc.getElementById('pref-win-to-cmd');
+  assert.equal(ctrl.getState().preferences.winToCmd, false);
+  assert.equal(winToggle.checked, false);
+  assert.equal(winToggle.disabled, false);
+
+  // Toggle pref-win-to-cmd on -> invokes settings-update with { winToCmd: true }
+  winToggle.checked = true;
+  winToggle.dispatchEvent('change', { target: winToggle });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(updateCalls[0], { winToCmd: true });
+  assert.equal(ctrl.getState().preferences.winToCmd, true);
+  assert.equal(winToggle.checked, true);
+  assert.equal(winToggle.disabled, false);
+
+  // Toggle pref-win-to-cmd off -> succeeds
+  winToggle.checked = false;
+  winToggle.dispatchEvent('change', { target: winToggle });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(updateCalls[1], { winToCmd: false });
+  assert.equal(ctrl.getState().preferences.winToCmd, false);
+  assert.equal(winToggle.checked, false);
+
+  // Toggle pref-win-to-cmd on when backend errors -> rolls back to false and shows error
+  failNextUpdate = true;
+  winToggle.checked = true;
+  winToggle.dispatchEvent('change', { target: winToggle });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(updateCalls[2], { winToCmd: true });
+  assert.equal(ctrl.getState().preferences.winToCmd, false);
+  assert.equal(winToggle.checked, false);
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), false);
+  assert.equal(doc.getElementById('error-banner-text').textContent, 'failed to save winToCmd');
+
+  // Retry succeeds and persists winToCmd: true
+  await ctrl.retryLastAction();
+  assert.deepEqual(updateCalls[3], { winToCmd: true });
+  assert.equal(ctrl.getState().preferences.winToCmd, true);
+  assert.equal(winToggle.checked, true);
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), true);
 
   ctrl.destroy();
   host.bridge.destroy();

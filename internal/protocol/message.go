@@ -30,6 +30,10 @@ type WindowClosed struct {
 	WindowID uint32 `json:"windowId"`
 }
 
+type CursorChanged struct {
+	Cursor string `json:"cursor"`
+}
+
 type Pong struct {
 	TS int64 `json:"ts"`
 }
@@ -118,6 +122,8 @@ func (Hello) messageType() string              { return "hello" }
 func (AppsSnapshot) messageType() string       { return "apps_snapshot" }
 func (WindowsSnapshot) messageType() string    { return "windows_snapshot" }
 func (WindowClosed) messageType() string       { return "window_closed" }
+func (m CursorChanged) messageType() string    { return m.Type() }
+func (CursorChanged) Type() string             { return "cursor_changed" }
 func (Pong) messageType() string               { return "pong" }
 func (Error) messageType() string              { return "error" }
 func (CommandAckMessage) messageType() string  { return "command_ack" }
@@ -168,6 +174,8 @@ func DecodeMessage(raw []byte) (Message, error) {
 		msg = &WindowsSnapshot{}
 	case (WindowClosed{}).messageType():
 		msg = &WindowClosed{}
+	case (CursorChanged{}).Type():
+		msg = &CursorChanged{}
 	case (Pong{}).messageType():
 		msg = &Pong{}
 	case (Error{}).messageType():

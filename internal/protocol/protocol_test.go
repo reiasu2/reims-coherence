@@ -67,6 +67,7 @@ func TestMessageWireFormat(t *testing.T) {
 		{&AppsSnapshot{"list", []GuestApp{{"com.apple.Safari", "Safari", "/Applications/Safari.app", ""}}}, `{"type":"apps_snapshot","requestId":"list","apps":[{"bundleId":"com.apple.Safari","name":"Safari","path":"/Applications/Safari.app"}]}`},
 		{&WindowsSnapshot{ActivePID: 123, Windows: []GuestWindow{}}, `{"type":"windows_snapshot","activePid":123,"windows":[]}`},
 		{&WindowClosed{42}, `{"type":"window_closed","windowId":42}`},
+		{&CursorChanged{Cursor: "ibeam"}, `{"type":"cursor_changed","cursor":"ibeam"}`},
 		{&Pong{1733300000}, `{"type":"pong","ts":1733300000}`},
 		{&Error{"launch", "failed", "error text"}, `{"type":"error","requestId":"launch","code":"failed","message":"error text"}`},
 		{&CommandAckMessage{"command", true, 123, 42, "", ""}, `{"type":"command_ack","requestId":"command","ok":true,"pid":123,"windowId":42}`},

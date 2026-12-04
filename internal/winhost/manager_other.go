@@ -21,4 +21,5 @@ func (unsupportedManager) CloseWindow(uint32) error             { return nil }
 func (unsupportedManager) HasWindow(uint32) bool                { return false }
 func (unsupportedManager) OpenWindowIDs() []uint32              { return []uint32{} }
 func (unsupportedManager) SetPreferences(protocol.Preferences)  {}
+func (unsupportedManager) SetCursor(string)                     {}
 func (unsupportedManager) Close() error                         { return nil }

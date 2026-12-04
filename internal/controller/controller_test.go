@@ -26,6 +26,7 @@ type memoryHost struct {
 	windows       map[uint32]winhost.WindowSpec
 	callbacks     winhost.Callbacks
 	preferences   protocol.Preferences
+	cursorChanged chan string
 	frames        []protocol.FramePacket
 	framePushed   chan struct{}
 	windowUpdated chan winhost.WindowSpec
@@ -96,7 +97,15 @@ func (m *memoryHost) SetPreferences(prefs protocol.Preferences) {
 	m.preferences = prefs
 	for id, spec := range m.windows {
 		spec.Borderless, spec.InputMode, spec.CtrlToCmd = prefs.WindowStyle == "borderless", prefs.InputMode, prefs.CtrlToCmd
+		spec.WinToCmd = prefs.WinToCmd
 		m.windows[id] = spec
+	}
+}
+
+func (m *memoryHost) SetCursor(name string) {
+	select {
+	case m.cursorChanged <- name:
+	default:
 	}
 }
 
@@ -128,7 +137,7 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	host := &memoryHost{windows: make(map[uint32]winhost.WindowSpec), framePushed: make(chan struct{}, 1)}
+	host := &memoryHost{windows: make(map[uint32]winhost.WindowSpec), framePushed: make(chan struct{}, 1), cursorChanged: make(chan string, 1)}
 	c, err := start(data, 0, func(cb winhost.Callbacks) winhost.Manager {
 		host.callbacks = cb
 		return host
@@ -433,6 +442,13 @@ func TestSidecarCommands(t *testing.T) {
 	subscribe := f.acceptSubscribe()
 	equal(t, subscribe, &protocol.SubscribeWindow{RequestID: subscribe.RequestID, WindowID: 40, PID: 7, FollowPopups: true, MaxFPS: 60, Format: "png"})
 	equal(t, f.finish(opened)["openWindowIds"], []uint32{40})
+	f.send(protocol.CursorChanged{Cursor: "ibeam"})
+	select {
+	case got := <-f.host.cursorChanged:
+		equal(t, got, "ibeam")
+	case <-f.ctx.Done():
+		t.Fatal(f.ctx.Err())
+	}
 	prefs := protocol.Preferences{WindowStyle: "borderless", InputMode: "passthrough", CtrlToCmd: false}
 	equal(t, f.invoke("settings-update", `{"windowStyle":"borderless","inputMode":"passthrough","ctrlToCmd":false}`)["preferences"], prefs)
 	state, err := f.store.LoadState()
@@ -442,6 +458,18 @@ func TestSidecarCommands(t *testing.T) {
 	equal(t, state.Preferences, prefs)
 	if spec := f.host.spec(40); !spec.Borderless || spec.InputMode != "passthrough" || spec.CtrlToCmd {
 		t.Fatalf("preferences did not reach the window: %+v", spec)
+	}
+	for _, enabled := range []bool{true, false} {
+		prefs.WinToCmd = enabled
+		equal(t, f.invoke("settings-update", fmt.Sprintf(`{"winToCmd":%t}`, enabled))["preferences"], prefs)
+		saved, err := f.store.LoadState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		equal(t, saved.Preferences, prefs)
+		spec := f.host.spec(40)
+		equal(t, spec.BundleID, w.BundleID)
+		equal(t, spec.WinToCmd, enabled)
 	}
 
 	equal(t, f.invoke("permissions-request", "{}")["requested"], true)

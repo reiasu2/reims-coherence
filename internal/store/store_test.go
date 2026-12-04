@@ -30,7 +30,7 @@ func TestStoreEmptyAndReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, err := json.Marshal(state)
-	if err != nil || string(raw) != `{"pinnedBundleIds":[],"customApps":[],"preferences":{"windowStyle":"native","inputMode":"host_ime","ctrlToCmd":true}}` {
+	if err != nil || string(raw) != `{"pinnedBundleIds":[],"customApps":[],"preferences":{"windowStyle":"native","inputMode":"host_ime","ctrlToCmd":true,"winToCmd":false}}` {
 		t.Fatalf("empty state = %s, %v", raw, err)
 	}
 	if _, err := s.UpdateState(func(state *State) error {

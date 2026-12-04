@@ -254,7 +254,7 @@ func (g *Gateway) dispatch(s *Session, op ws.Opcode, raw []byte) {
 		return
 	}
 	switch msg.(type) {
-	case *protocol.Hello, *protocol.AppsSnapshot, *protocol.WindowsSnapshot, *protocol.WindowClosed, *protocol.Error:
+	case *protocol.Hello, *protocol.AppsSnapshot, *protocol.WindowsSnapshot, *protocol.WindowClosed, *protocol.CursorChanged, *protocol.Error:
 		if g.cb.OnMessage != nil {
 			g.cb.OnMessage(s, msg)
 		}

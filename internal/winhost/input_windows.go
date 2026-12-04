@@ -11,12 +11,13 @@ import (
 	"github.com/reiasu2/reims-coherence/internal/protocol"
 )
 
-func currentModifiers() keyModifiers {
+func (w *nativeWindow) currentModifiers() keyModifiers {
 	pressed := func(vk uintptr) bool {
 		state, _, _ := getKeyState.Call(vk)
 		return int16(state) < 0
 	}
-	return keyModifiers{ctrl: pressed(0x11), alt: pressed(0x12), shift: pressed(0x10), cmd: pressed(0x5b) || pressed(0x5c)}
+	mods := keyModifiers{ctrl: pressed(0x11), alt: pressed(0x12), shift: pressed(0x10), cmd: pressed(vkLeftWin) || pressed(vkRightWin)}
+	return mods.withWinToCmd(w.spec.WinToCmd, w.manager.winOwner == w || w.owner != nil && w.manager.winOwner == w.owner)
 }
 
 func messagePoint(lParam uintptr) winPoint {
@@ -81,7 +82,7 @@ func (w *nativeWindow) keyUsesText(key physicalKey, mods keyModifiers) bool {
 }
 
 func (w *nativeWindow) key(key physicalKey, down bool) {
-	mods := currentModifiers()
+	mods := w.currentModifiers()
 	if down {
 		if !w.keyUsesText(key, mods) {
 			w.keys[key] = struct{}{}
@@ -119,14 +120,7 @@ func (w *nativeWindow) mouse(message uint32, wParam uintptr, pt winPoint) {
 	case wmMouseWheel, wmMouseHWheel:
 		// Wheel messages can arrive at the focused window beneath a no-activate popup.
 		if !w.spec.IsPopup {
-			var target uintptr
-			if unsafe.Sizeof(uintptr(0)) == 8 {
-				point := uint64(uint32(pt.x)) | uint64(uint32(pt.y))<<32
-				target, _, _ = windowFromPoint.Call(uintptr(point))
-			} else {
-				target, _, _ = windowFromPoint.Call(uintptr(pt.x), uintptr(pt.y))
-			}
-			if entry, ok := windows.Load(target); ok {
+			if entry, ok := windows.Load(windowAtPoint(pt)); ok {
 				if popup := entry.(*nativeWindow); popup.manager == w.manager && popup.spec.IsPopup {
 					w = popup
 				}
@@ -187,7 +181,7 @@ func (w *nativeWindow) emitMouse(pt winPoint, kind, button string, clicks, delta
 		ev := protocol.MouseEvent{
 			WindowID: w.spec.WindowID, PID: w.spec.PID, Kind: kind, X: x, Y: y,
 			Button: button, ClickCount: clicks, DeltaX: deltaX, DeltaY: deltaY,
-			Modifiers: currentModifiers().names(false),
+			Modifiers: w.currentModifiers().names(false),
 		}
 		callback := func() { cb(ev) }
 		if kind == "move" {
@@ -225,6 +219,7 @@ func (w *nativeWindow) releaseMouseCapture() {
 func (w *nativeWindow) releaseInputs() {
 	w.pendingDrag = false
 	w.releaseKeys()
+	w.releaseWinKeys()
 	w.releaseButtons()
 	w.releaseMouseCapture()
 	w.pendingUTF = 0

@@ -326,6 +326,7 @@ func (c *Controller) updateSettings(raw json.RawMessage) (fields, error) {
 		WindowStyle *string
 		InputMode   *string
 		CtrlToCmd   *bool
+		WinToCmd    *bool `json:"winToCmd"`
 	}](raw)
 	if err != nil {
 		return nil, err
@@ -347,6 +348,9 @@ func (c *Controller) updateSettings(raw json.RawMessage) (fields, error) {
 		}
 		if args.CtrlToCmd != nil {
 			s.Preferences.CtrlToCmd = *args.CtrlToCmd
+		}
+		if args.WinToCmd != nil {
+			s.Preferences.WinToCmd = *args.WinToCmd
 		}
 		return nil
 	})

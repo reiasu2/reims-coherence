@@ -19,6 +19,147 @@ import (
 	"github.com/reiasu2/reims-coherence/internal/protocol"
 )
 
+func TestWindowsAppUserModelIDAndDWM(t *testing.T) {
+	m := NewManager(Callbacks{}).(*windowsManager)
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	spec := WindowSpec{
+		WindowID: 1, Title: "Coherence appearance test", Width: 260, Height: 180,
+		BundleID: "com.example.First", Borderless: true,
+	}
+	if err := m.OpenWindow(spec); err != nil {
+		t.Fatal(err)
+	}
+	clearVariant := ole32.NewProc("PropVariantClear")
+	checkID := func(want string) {
+		t.Helper()
+		if err := m.submit(func() error {
+			store, err := windowPropertyStore(m.open[spec.WindowID].hwnd)
+			if err != nil {
+				return err
+			}
+			defer store.release()
+			var value propVariant
+			hr, _, _ := syscall.SyscallN(store.vtable.getValue, uintptr(unsafe.Pointer(store)),
+				uintptr(unsafe.Pointer(&appUserModelIDKey)), uintptr(unsafe.Pointer(&value)))
+			if int32(hr) < 0 {
+				return fmt.Errorf("get AppUserModelID: HRESULT %#08x", uint32(hr))
+			}
+			defer clearVariant.Call(uintptr(unsafe.Pointer(&value)))
+			if want == "" && value.kind == 0 {
+				return nil
+			}
+			if value.kind != vtLPWSTR {
+				return fmt.Errorf("unexpected AppUserModelID variant type %d", value.kind)
+			}
+			for i, wantUnit := range syscall.StringToUTF16(want) {
+				got := *(*uint16)(unsafe.Add(unsafe.Pointer(value.text), i*2))
+				if got != wantUnit {
+					return fmt.Errorf("AppUserModelID UTF-16 unit %d = %#x, want %#x (%q)", i, got, wantUnit, want)
+				}
+			}
+			return nil
+		}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkID("ReimsCoherence.com.example.First")
+	spec.BundleID = "com.example.Second"
+	if err := m.UpdateWindow(spec); err != nil {
+		t.Fatal(err)
+	}
+	checkID("ReimsCoherence.com.example.Second")
+	if err := m.submit(func() error {
+		w := m.open[spec.WindowID]
+		for _, tc := range []struct {
+			command   uintptr
+			maximized bool
+		}{{3, true}, {9, false}} { // SW_MAXIMIZE and SW_RESTORE
+			showWindow.Call(w.hwnd, tc.command)
+			if w.dwmMaximized != tc.maximized {
+				return fmt.Errorf("DWM maximized = %t, want %t", w.dwmMaximized, tc.maximized)
+			}
+		}
+		return nil
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	spec.Borderless = false
+	if err := m.UpdateWindow(spec); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.submit(func() error {
+		m.open[spec.WindowID].setAppUserModelID("")
+		return nil
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	checkID("")
+}
+
+func TestWindowsWinToCmdHookLifecycle(t *testing.T) {
+	var events []protocol.KeyEvent
+	m := NewManager(Callbacks{OnKey: func(ev protocol.KeyEvent) { events = append(events, ev) }}).(*windowsManager)
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	spec := WindowSpec{WindowID: 1, Title: "Coherence Win to Cmd test", Width: 260, Height: 180, WinToCmd: true}
+	if err := m.OpenWindow(spec); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.submit(func() error {
+		if m.keyboardHook == 0 {
+			return errors.New("keyboard hook not installed")
+		}
+		w := m.open[spec.WindowID]
+		w.mappedWinKey(physicalKey{vk: vkLeftWin}, true)
+		w.mappedWinKey(physicalKey{vk: vkRightWin}, true)
+		w.message(wmKillFocus, 0, 0)
+		if m.winOwner != nil || m.winDown != [2]physicalKey{} {
+			return errors.New("Win keys stayed pressed after focus loss")
+		}
+		w.mappedWinKey(physicalKey{vk: vkLeftWin}, true)
+		return nil
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	m.SetPreferences(protocol.Preferences{})
+	callbacksDrained := make(chan []protocol.KeyEvent, 1)
+	if err := m.submit(func() error {
+		if m.keyboardHook != 0 || m.winOwner != nil || m.winDown != [2]physicalKey{} {
+			return errors.New("keyboard hook or Win key state left after disabling Win to Cmd")
+		}
+		m.notify(func() { callbacksDrained <- slices.Clone(events) })
+		return nil
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	var got []protocol.KeyEvent
+	select {
+	case got = <-callbacksDrained:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for key callbacks")
+	}
+	wantKinds := []string{"down", "down", "up", "up", "down", "up"}
+	wantKeys := []uint32{vkLeftWin, vkRightWin, vkLeftWin, vkRightWin, vkLeftWin, vkLeftWin}
+	if len(got) != len(wantKinds) {
+		t.Fatalf("key events = %+v", got)
+	}
+	for i, ev := range got {
+		if ev.Kind != wantKinds[i] || ev.VKCode != wantKeys[i] {
+			t.Fatalf("key event %d = %+v", i, ev)
+		}
+	}
+	if !slices.Contains(got[2].Modifiers, "cmd") || slices.Contains(got[3].Modifiers, "cmd") || slices.Contains(got[5].Modifiers, "cmd") {
+		t.Fatalf("unexpected Cmd modifiers after release: %+v", got)
+	}
+}
+
 func TestWindowsWindowIcons(t *testing.T) {
 	m := NewManager(Callbacks{}).(*windowsManager)
 	t.Cleanup(func() {

@@ -13,6 +13,7 @@
     windowStyle: 'native',
     inputMode: 'host_ime',
     ctrlToCmd: true,
+    winToCmd: false,
   };
 
   const BASE64_RE = /^[A-Za-z0-9+/=\s]+$/;
@@ -123,7 +124,7 @@
       windowStyleNative: '原生 Windows 窗口框',
       windowStyleNativeDesc: '支持贴靠分屏、任务栏与标准标题栏',
       windowStyleBorderless: '无边框 macOS 样式',
-      windowStyleBorderlessDesc: '保留 macOS 原生标题栏与极简外观',
+      windowStyleBorderlessDesc: '保留 macOS 原生标题栏与极简外观；可直接拖动顶部栏或按住 Alt 拖动，四边可缩放',
       settingInputMode: '输入模式',
       settingInputModeDesc: '控制中文/多语种输入法及键盘事件在融合窗口中的传递方式。',
       inputModeHostIme: 'Windows 本地输入法上屏',
@@ -132,6 +133,8 @@
       inputModePassthroughDesc: '将原始按键透传给 macOS 内部输入法处理',
       settingCtrlToCmd: '将 Ctrl 常用快捷键映射为 Command（Ctrl→Cmd）',
       settingCtrlToCmdDesc: '开启后可用 Ctrl+C / Ctrl+V / Ctrl+Z 等 Windows 习惯操作 macOS 应用。',
+      settingWinToCmd: 'Win 键映射为 Command',
+      settingWinToCmdDesc: '仅在融合窗口处于前台时拦截 Win 键并作为 macOS Command（⌘）发送，切回 Windows 桌面立即恢复正常。',
       settingsSaving: '正在保存…',
       settingsSaved: '已保存',
     },
@@ -240,7 +243,7 @@
       windowStyleNative: 'Native Windows Frame',
       windowStyleNativeDesc: 'Supports Snap layouts, taskbar grouping, and native title bar',
       windowStyleBorderless: 'Borderless macOS Style',
-      windowStyleBorderlessDesc: 'Minimal frameless look preserving the macOS title bar',
+      windowStyleBorderlessDesc: 'Minimal frameless look preserving the macOS title bar; drag the top bar directly or hold Alt to drag, and resize from any edge',
       settingInputMode: 'Input Mode',
       settingInputModeDesc: 'Control how IME text composition and keyboard events are forwarded.',
       inputModeHostIme: 'Windows Local IME',
@@ -249,6 +252,8 @@
       inputModePassthroughDesc: 'Forward raw key events directly to the macOS input method',
       settingCtrlToCmd: 'Map Ctrl shortcuts to Command (Ctrl→Cmd)',
       settingCtrlToCmdDesc: 'Use familiar Windows shortcuts such as Ctrl+C, Ctrl+V, and Ctrl+Z in macOS apps.',
+      settingWinToCmd: 'Map Win key to Command',
+      settingWinToCmdDesc: 'Intercept the Win key as macOS Command (⌘) only while a Coherence window is focused; Windows desktop shortcuts work normally elsewhere.',
       settingsSaving: 'Saving…',
       settingsSaved: 'Saved',
     },
@@ -282,6 +287,7 @@
       windowStyle: prefs.windowStyle === 'borderless' ? 'borderless' : 'native',
       inputMode: prefs.inputMode === 'passthrough' ? 'passthrough' : 'host_ime',
       ctrlToCmd: prefs.ctrlToCmd !== undefined ? Boolean(prefs.ctrlToCmd) : DEFAULT_PREFERENCES.ctrlToCmd,
+      winToCmd: prefs.winToCmd !== undefined ? Boolean(prefs.winToCmd) : DEFAULT_PREFERENCES.winToCmd,
     };
   }
 
@@ -2093,6 +2099,12 @@
         ctrlToggle.checked = Boolean(state.preferences.ctrlToCmd);
         ctrlToggle.disabled = state.savingSettings;
       }
+
+      const winToggle = el('pref-win-to-cmd');
+      if (winToggle) {
+        winToggle.checked = Boolean(state.preferences.winToCmd);
+        winToggle.disabled = state.savingSettings;
+      }
     }
 
     function bindDOM() {
@@ -2175,6 +2187,12 @@
       on('toggle-ctrl-to-cmd', 'change', (e) => {
         const checked = Boolean(e && e.target && e.target.checked);
         void updateSettings({ ctrlToCmd: checked });
+      });
+
+      on('pref-win-to-cmd', 'change', (e) => {
+        const winToggle = el('pref-win-to-cmd');
+        const checked = Boolean(e && e.target ? e.target.checked : (winToggle && winToggle.checked));
+        void updateSettings({ winToCmd: checked });
       });
     }
 

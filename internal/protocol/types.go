@@ -70,6 +70,7 @@ type Preferences struct {
 	WindowStyle string `json:"windowStyle"` // "native" | "borderless"
 	InputMode   string `json:"inputMode"`   // "host_ime" | "passthrough"
 	CtrlToCmd   bool   `json:"ctrlToCmd"`
+	WinToCmd    bool   `json:"winToCmd"`
 }
 
 type MouseEvent struct {

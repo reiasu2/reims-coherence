@@ -55,6 +55,28 @@ private final class CommandQueue: @unchecked Sendable {
 
 @MainActor
 final class AgentConnection {
+    private static let cursorImages: [(name: String, hotSpot: NSPoint, size: NSSize, tiff: Data)] = {
+        let cursors: [(String, NSCursor)] = [
+            ("arrow", .arrow),
+            ("ibeam", .iBeam),
+            ("ibeam", .iBeamCursorForVerticalLayout),
+            ("pointer", .pointingHand),
+            ("ew-resize", .resizeLeftRight),
+            ("ew-resize", .resizeLeft),
+            ("ew-resize", .resizeRight),
+            ("ns-resize", .resizeUpDown),
+            ("ns-resize", .resizeUp),
+            ("ns-resize", .resizeDown),
+            ("crosshair", .crosshair),
+            ("not-allowed", .operationNotAllowed),
+        ]
+        return cursors.compactMap { name, cursor in
+            let image = cursor.image
+            guard let tiff = image.tiffRepresentation else { return nil }
+            return (name, cursor.hotSpot, image.size, tiff)
+        }
+    }()
+
     private let socket: URLSessionWebSocketTask
     private let input = GuestInput()
     private let encoder = JSONEncoder()
@@ -62,6 +84,7 @@ final class AgentConnection {
     private var permissions = readPermissions()
     private var catalog: WindowCatalog?
     private var subscriptions: [UInt32: Subscription] = [:]
+    private var lastSentCursor: String?
     private var subscriptionRevision = 0
     private var tracked: [UInt32: Int32] = [:]
     private var captures: [UInt32: WindowCapture] = [:]
@@ -119,6 +142,24 @@ final class AgentConnection {
         try await socket.send(.string(String(decoding: json, as: UTF8.self)))
     }
 
+    private func currentCursorName() -> String {
+        guard let cursor = NSCursor.currentSystem else { return "arrow" }
+        let image = cursor.image
+        let hotSpot = cursor.hotSpot
+        let size = image.size
+        let candidates = Self.cursorImages.filter { $0.hotSpot == hotSpot && $0.size == size }
+        guard !candidates.isEmpty, let tiff = image.tiffRepresentation else { return "arrow" }
+        return candidates.first { $0.tiff == tiff }?.name ?? "arrow"
+    }
+
+    private func sendCursorChange() async throws {
+        guard !subscriptions.isEmpty else { return }
+        let name = currentCursorName()
+        guard name != lastSentCursor else { return }
+        lastSentCursor = name
+        try await send(AgentMessage(type: "cursor_changed", cursor: name))
+    }
+
     private func receive(_ commands: CommandQueue, windowLists: CommandQueue) async throws {
         defer {
             commands.finish()
@@ -166,7 +207,10 @@ final class AgentConnection {
             response = AgentMessage(type: "error", requestId: command.requestId, windowId: command.windowId, code: code,
                                     message: error.localizedDescription)
         }
-        guard let response else { return }
+        guard let response else {
+            if command.type == "input_mouse" { try await sendCursorChange() }
+            return
+        }
         try await send(response)
         if let ack = response as? CommandAckMessage, let id = ack.windowId, command.type == "subscribe_window" {
             captures[id]?.output.replayLatestPacket()
@@ -207,6 +251,7 @@ final class AgentConnection {
         case "unsubscribe_window":
             let id = try command.require(command.windowId, "windowId")
             subscriptions.removeValue(forKey: id)
+            if subscriptions.isEmpty { lastSentCursor = nil }
             subscriptionRevision += 1
             tracked.removeValue(forKey: id)
             retries.removeValue(forKey: id)
@@ -289,6 +334,7 @@ final class AgentConnection {
         }
         try await send(initialApps)
         while !Task.isCancelled {
+            try await sendCursorChange()
             let currentPermissions = readPermissions()
             if currentPermissions != permissions {
                 updatePermissions(currentPermissions)
@@ -328,6 +374,7 @@ final class AgentConnection {
             subscriptions.removeValue(forKey: id)
             input.discardWindow(id)
         }
+        if subscriptions.isEmpty { lastSentCursor = nil }
         let subscribed = windows.compactMap { window in subscription(for: window).map { (window, $0) } }
         tracked = Dictionary(uniqueKeysWithValues: subscribed.map { ($0.0.id, $0.0.pid) })
         let desired = permissions.screenRecording ? Dictionary(uniqueKeysWithValues: subscribed.map { window, rule in

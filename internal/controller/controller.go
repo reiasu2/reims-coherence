@@ -150,6 +150,7 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 				return
 			}
 			c.session, c.agent, c.apps, c.windows, c.activePID = nil, nil, nil, nil, 0
+			c.host.SetCursor("arrow")
 			ids := c.openIDs()
 			clear(c.open)
 			clear(c.pendingOpen)
@@ -189,6 +190,8 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 				c.windows = slices.DeleteFunc(c.windows, func(w protocol.GuestWindow) bool { return w.ID == msg.WindowID })
 				delete(c.dismissed, msg.WindowID)
 				c.signalWindows()
+			case *protocol.CursorChanged:
+				c.host.SetCursor(msg.Cursor)
 			case *protocol.Error:
 				if msg.RequestID == "" {
 					log.Printf("macOS agent %s: %s", msg.Code, msg.Message)
@@ -518,10 +521,10 @@ func (c *Controller) windowOwner(w protocol.GuestWindow) protocol.GuestWindow {
 
 func (c *Controller) windowSpec(w, owner protocol.GuestWindow) winhost.WindowSpec {
 	spec := winhost.WindowSpec{
-		WindowID: w.ID, PID: w.PID, Title: w.Title, AppName: w.AppName,
+		WindowID: w.ID, PID: w.PID, Title: w.Title, AppName: w.AppName, BundleID: w.BundleID,
 		Width: int(w.Width), Height: int(w.Height), X: int(w.X), Y: int(w.Y), HasPosition: true,
 		IsPopup: w.IsPopup, Borderless: c.preferences.WindowStyle == "borderless",
-		InputMode: c.preferences.InputMode, CtrlToCmd: c.preferences.CtrlToCmd,
+		InputMode: c.preferences.InputMode, CtrlToCmd: c.preferences.CtrlToCmd, WinToCmd: c.preferences.WinToCmd,
 	}
 	for _, app := range c.apps {
 		if app.IconPNGBase64 == "" {

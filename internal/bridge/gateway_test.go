@@ -226,6 +226,10 @@ func TestWebSocketAuthorizationMessagesAndReplacement(t *testing.T) {
 	if msg, ok := receive(t, ctx, messages).(*protocol.Hello); !ok || msg.HostName != "guest" {
 		t.Fatalf("unexpected hello: %+v", msg)
 	}
+	writeMessage(t, old, protocol.CursorChanged{Cursor: "pointer"})
+	if msg, ok := receive(t, ctx, messages).(*protocol.CursorChanged); !ok || msg.Cursor != "pointer" {
+		t.Fatalf("unexpected cursor message: %+v", msg)
+	}
 	frame := protocol.FramePacket{WindowID: 42, Width: 1, Height: 1, Format: protocol.FrameFormatPNG, Payload: []byte{11}}
 	if err := old.WriteMessage(ws.Binary, protocol.EncodeFrame(frame)); err != nil {
 		t.Fatal(err)

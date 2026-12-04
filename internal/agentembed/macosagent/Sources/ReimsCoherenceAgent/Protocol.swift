@@ -92,6 +92,29 @@ struct AgentMessage: Encodable {
     var ts: Int64? = nil
     var code: String? = nil
     var message: String? = nil
+    let cursor: String?
+
+    init(type: String, requestId: String? = nil, agentVersion: String? = nil, hostName: String? = nil,
+         macOSVersion: String? = nil, arch: String? = nil, permissions: Permissions? = nil,
+         apps: [GuestApp]? = nil, activePid: Int32? = nil, windows: [GuestWindow]? = nil,
+         windowId: UInt32? = nil, ts: Int64? = nil, code: String? = nil, message: String? = nil,
+         cursor: String? = nil) {
+        self.type = type
+        self.requestId = requestId
+        self.agentVersion = agentVersion
+        self.hostName = hostName
+        self.macOSVersion = macOSVersion
+        self.arch = arch
+        self.permissions = permissions
+        self.apps = apps
+        self.activePid = activePid
+        self.windows = windows
+        self.windowId = windowId
+        self.ts = ts
+        self.code = code
+        self.message = message
+        self.cursor = cursor
+    }
 }
 
 struct CommandAckMessage: Encodable {
