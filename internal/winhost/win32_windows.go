@@ -107,6 +107,7 @@ const (
 	wmNCPaint        = 0x0085
 	wmNCActivate     = 0x0086
 	wmNCLeftDown     = 0x00a1
+	wmNCLeftDouble   = 0x00a3
 	wmKeyDown        = 0x0100
 	wmKeyUp          = 0x0101
 	wmChar           = 0x0102
@@ -130,7 +131,6 @@ const (
 	wmDPIChanged     = 0x02e0
 	wmRun            = 0x8001
 
-	htClient  = 1
 	htCaption = 2
 )
 

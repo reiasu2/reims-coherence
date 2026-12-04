@@ -400,13 +400,20 @@ func TestWindowsBorderlessClicksAndPhysicalKeys(t *testing.T) {
 			return callErr
 		}
 		w := m.open[1]
-		for _, client := range []winPoint{{20, 10}, {2, 20}} {
+		for _, tc := range []struct {
+			client winPoint
+			hit    uintptr
+		}{
+			{winPoint{20, 10}, htClient},
+			{winPoint{2, 20}, htLeft},
+		} {
+			client := tc.client
 			screen := client
 			if ok, _, err := clientToScreen.Call(w.hwnd, uintptr(unsafe.Pointer(&screen))); ok == 0 {
 				return err
 			}
-			if hit, _, _ := sendMessage.Call(w.hwnd, wmNCHitTest, 0, pack(screen)); hit != htClient {
-				return fmt.Errorf("point %+v returned hit code %d", client, hit)
+			if hit, _, _ := sendMessage.Call(w.hwnd, wmNCHitTest, 0, pack(screen)); hit != tc.hit {
+				return fmt.Errorf("point %+v returned hit code %d, want %d", client, hit, tc.hit)
 			}
 			sendMessage.Call(w.hwnd, wmLeftDown, 1, pack(client))
 			sendMessage.Call(w.hwnd, wmLeftUp, 0, pack(client))

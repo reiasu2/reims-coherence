@@ -19,11 +19,14 @@ type nativeWindow struct {
 	client  winRect
 	frame   bitmap
 
-	updating   bool
-	pendingUTF uint16
-	keys       map[physicalKey]struct{}
-	buttons    [3]int
-	lastPoint  winPoint
+	updating    bool
+	pendingUTF  uint16
+	keys        map[physicalKey]struct{}
+	buttons     [3]int
+	lastPoint   winPoint
+	pendingDrag bool
+	dragStart   winPoint
+	dragWParam  uintptr
 }
 
 func (spec WindowSpec) styles() (style, exStyle uintptr) {
@@ -201,6 +204,9 @@ func (w *nativeWindow) update(spec WindowSpec) error {
 		w.owner = owner
 	}
 	w.spec = spec
+	if !spec.Borderless || spec.IsPopup {
+		w.cancelPendingDrag()
+	}
 	move := (spec.IsPopup || spec.HasPosition) && (spec.X != old.X || spec.Y != old.Y || spec.IsPopup != old.IsPopup || !old.HasPosition && !old.IsPopup)
 	if owner != nil {
 		move = spec.OffsetX != old.OffsetX || spec.OffsetY != old.OffsetY
@@ -301,6 +307,20 @@ func (w *nativeWindow) toPixels(logical int) int {
 	return int((scaled + 48) / 96)
 }
 
+func (w *nativeWindow) borderlessResizeEdge() int {
+	if zoomed, _, _ := isZoomed.Call(w.hwnd); zoomed != 0 {
+		return 0
+	}
+	return max(1, w.toPixels(5))
+}
+
+func (w *nativeWindow) cancelPendingDrag() {
+	if w.pendingDrag {
+		w.pendingDrag = false
+		w.releaseMouseCapture()
+	}
+}
+
 func (w *nativeWindow) syncPopups(visibility uintptr) {
 	for _, popup := range w.manager.open {
 		if popup.owner != w {
@@ -382,6 +402,8 @@ func (w *nativeWindow) message(message uint32, wParam, lParam uintptr) uintptr {
 	case wmSize:
 		if wParam != 1 { // SIZE_MINIMIZED
 			w.manager.recordError(w.sizeChanged())
+		} else {
+			w.cancelPendingDrag()
 		}
 		if !w.spec.IsPopup {
 			if wParam == 1 {
@@ -404,8 +426,15 @@ func (w *nativeWindow) message(message uint32, wParam, lParam uintptr) uintptr {
 			if ok, _, err := screenToClient.Call(w.hwnd, uintptr(unsafe.Pointer(&pt))); ok == 0 {
 				w.manager.recordError(fmt.Errorf("convert window %d hit-test position: %w", w.spec.WindowID, err))
 			} else if pt.x >= 0 && pt.y >= 0 && pt.x < w.client.right && pt.y < w.client.bottom {
-				return htClient
+				return borderlessResizeHit(w.client.width(), w.client.height(), int(pt.x), int(pt.y), w.borderlessResizeEdge())
 			}
+		}
+	case wmNCLeftDown, wmNCLeftDouble:
+		if w.spec.Borderless && !w.spec.IsPopup && wParam >= htLeft && wParam <= htBottomRight && currentModifiers().alt {
+			w.pendingDrag = false
+			w.releaseMouseCapture()
+			sendMessage.Call(w.hwnd, wmNCLeftDown, htCaption, 0)
+			return 0
 		}
 	case wmNCPaint:
 		if w.spec.Borderless && !w.spec.IsPopup {
@@ -425,14 +454,48 @@ func (w *nativeWindow) message(message uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case wmMouseMove, wmLeftDown, wmLeftUp, wmLeftDouble, wmRightDown, wmRightUp, wmRightDouble,
 		wmMiddleDown, wmMiddleUp, wmMiddleDouble, wmMouseWheel, wmMouseHWheel:
-		if (message == wmLeftDown || message == wmLeftDouble) && w.spec.Borderless && !w.spec.IsPopup && currentModifiers().alt {
-			w.releaseMouseCapture()
-			sendMessage.Call(w.hwnd, wmNCLeftDown, htCaption, 0)
-			return 0
+		pt := messagePoint(lParam)
+		switch message {
+		case wmLeftDown, wmLeftDouble:
+			if w.spec.Borderless && !w.spec.IsPopup {
+				if currentModifiers().alt {
+					w.pendingDrag = false
+					w.releaseMouseCapture()
+					sendMessage.Call(w.hwnd, wmNCLeftDown, htCaption, 0)
+					return 0
+				}
+				if inBorderlessDragStrip(int(pt.x), int(pt.y), w.client.width(), w.client.height(),
+					w.borderlessResizeEdge(), w.toPixels(76), w.toPixels(36)) {
+					if message == wmLeftDouble {
+						w.pendingDrag = false
+						w.releaseMouseCapture()
+						sendMessage.Call(w.hwnd, wmNCLeftDouble, htCaption, 0)
+						return 0
+					}
+					// Defer the guest click until the gesture can be distinguished from a drag.
+					w.pendingDrag, w.dragStart, w.dragWParam = true, pt, wParam
+					setCapture.Call(w.hwnd)
+					return 0
+				}
+			}
+		case wmMouseMove:
+			if w.pendingDrag {
+				if dragThresholdReached(int(pt.x-w.dragStart.x), int(pt.y-w.dragStart.y), max(4, w.toPixels(4))) {
+					w.cancelPendingDrag()
+					sendMessage.Call(w.hwnd, wmNCLeftDown, htCaption, 0)
+				}
+				return 0
+			}
+		case wmLeftUp:
+			if w.pendingDrag {
+				w.cancelPendingDrag()
+				w.mouse(wmLeftDown, w.dragWParam, w.dragStart)
+			}
 		}
-		w.mouse(message, wParam, messagePoint(lParam))
+		w.mouse(message, wParam, pt)
 		return 0
 	case wmCaptureChanged:
+		w.pendingDrag = false
 		w.releaseButtons()
 	}
 	result, _, _ := defWindowProc.Call(w.hwnd, uintptr(message), wParam, lParam)
@@ -527,6 +590,7 @@ func (w *nativeWindow) sizeChanged() error {
 	}
 	previous := w.client
 	w.client = client
+	w.cancelPendingDrag()
 	if ok, _, err := invalidateRect.Call(w.hwnd, 0, 0); ok == 0 {
 		return fmt.Errorf("invalidate resized window %d: %w", w.spec.WindowID, err)
 	}

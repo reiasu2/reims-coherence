@@ -223,6 +223,7 @@ func (w *nativeWindow) releaseMouseCapture() {
 }
 
 func (w *nativeWindow) releaseInputs() {
+	w.pendingDrag = false
 	w.releaseKeys()
 	w.releaseButtons()
 	w.releaseMouseCapture()
