@@ -86,8 +86,8 @@ cat > "$work/Info.plist" <<'REIMS_INFO'
     <key>CFBundleDisplayName</key><string>Reims Coherence Agent</string>
     <key>CFBundleExecutable</key><string>ReimsCoherenceAgent</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.7</string>
-    <key>CFBundleVersion</key><string>8</string>
+    <key>CFBundleShortVersionString</key><string>0.1.8</string>
+    <key>CFBundleVersion</key><string>9</string>
     <key>LSMinimumSystemVersion</key><string>12.3</string>
     <key>LSUIElement</key><true/>
     <key>NSScreenCaptureUsageDescription</key><string>Reims Coherence Agent captures individual macOS application windows to display them on Windows.</string>
@@ -113,12 +113,75 @@ cat > "$work/agent.plist" <<REIMS_PLIST
 </dict></plist>
 REIMS_PLIST
 
+sign_app() {
+    keychain="$support/signing.keychain-db"
+    passfile="$support/signing.pass"
+    identity=""
+    created_signer=0
+    if command -v openssl >/dev/null 2>&1 && command -v security >/dev/null 2>&1; then
+        if [ ! -f "$keychain" ] || [ ! -f "$passfile" ]; then
+            rm -f "$keychain" "$passfile"
+            pass=$(openssl rand -hex 24)
+            printf '%%s' "$pass" > "$passfile"
+            chmod 600 "$passfile"
+            cat > "$work/openssl.cnf" <<'REIMS_OPENSSL'
+[req]
+distinguished_name = dn
+x509_extensions = v3_codesign
+prompt = no
+[dn]
+CN = Reims Coherence Local Signer
+[v3_codesign]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = codeSigning
+REIMS_OPENSSL
+            if openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+                -keyout "$work/signer.key" -out "$work/signer.crt" \
+                -config "$work/openssl.cnf" >/dev/null 2>&1; then
+                legacy=""
+                if openssl pkcs12 -help 2>&1 | grep -q -- -legacy; then
+                    legacy="-legacy"
+                fi
+                if openssl pkcs12 -export $legacy \
+                    -in "$work/signer.crt" -inkey "$work/signer.key" \
+                    -out "$work/signer.p12" -passout "pass:$pass" >/dev/null 2>&1; then
+                    security create-keychain -p "$pass" "$keychain" >/dev/null 2>&1 || true
+                    security set-keychain-settings "$keychain" >/dev/null 2>&1 || true
+                    security unlock-keychain -p "$pass" "$keychain" >/dev/null 2>&1 || true
+                    security import "$work/signer.p12" -k "$keychain" -P "$pass" \
+                        -T /usr/bin/codesign -T /usr/bin/security >/dev/null 2>&1 || true
+                    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pass" "$keychain" >/dev/null 2>&1 || true
+                    created_signer=1
+                fi
+            fi
+        fi
+        if [ -f "$keychain" ] && [ -f "$passfile" ]; then
+            pass=$(cat "$passfile")
+            security unlock-keychain -p "$pass" "$keychain" >/dev/null 2>&1 || true
+            identity=$(security find-identity -p codesigning "$keychain" 2>/dev/null | sed -n 's/^[[:space:]]*[0-9][0-9]*)[[:space:]]*\([0-9A-Fa-f]\{40\}\)[[:space:]].*/\1/p' | head -n 1)
+        fi
+    fi
+    if [ -n "$identity" ] && codesign --force --deep --keychain "$keychain" --sign "$identity" "$app" 2>"$work/codesign.err"; then
+        if [ "$created_signer" -eq 1 ]; then
+            printf 'Signed %%s with new persistent local identity %%s (grant macOS permissions once; future upgrades will preserve them).\n' "$app" "$identity"
+        else
+            printf 'Signed %%s with existing persistent local identity %%s (macOS permissions preserved).\n' "$app" "$identity"
+        fi
+        return 0
+    fi
+    if [ -s "$work/codesign.err" ]; then
+        cat "$work/codesign.err" >&2
+    fi
+    codesign --force --deep --sign - "$app"
+}
+
 mkdir -p "$support" "$agents" "$app/Contents/MacOS" "$logs"
 launchctl bootout "$service" >/dev/null 2>&1 || true
 install -m 755 "$agent" "$executable"
 install -m 644 "$work/Info.plist" "$app/Contents/Info.plist"
 if command -v codesign >/dev/null 2>&1; then
-    codesign --force --deep --sign - "$app"
+    sign_app
 fi
 rm -f "$support/ReimsCoherenceAgent"
 install -m 600 "$work/config.json" "$support/config.json"

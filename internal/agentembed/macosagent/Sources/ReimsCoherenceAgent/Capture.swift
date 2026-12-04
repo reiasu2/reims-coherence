@@ -24,14 +24,26 @@ struct CaptureSpec: Equatable {
         size = window.bounds.size
         popup = window.isPopup
         self.maxFPS = maxFPS
-        let displays = NSScreen.screens.compactMap { screen -> (area: CGFloat, scale: CGFloat)? in
-            let key = NSDeviceDescriptionKey(rawValue: "NSScreenNumber")
-            guard let id = screen.deviceDescription[key] as? NSNumber else { return nil }
-            let overlap = window.bounds.intersection(CGDisplayBounds(id.uint32Value))
-            guard !overlap.isNull else { return nil }
-            return (overlap.width * overlap.height, screen.backingScaleFactor)
+        scale = Self.liveDisplayScale(for: window.bounds)
+    }
+
+    private static func liveDisplayScale(for bounds: CGRect) -> CGFloat {
+        var count: UInt32 = 0
+        if CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 {
+            var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+            if CGGetActiveDisplayList(count, &ids, &count) == .success {
+                let best = ids.prefix(Int(count)).compactMap { id -> (area: CGFloat, scale: CGFloat)? in
+                    let overlap = bounds.intersection(CGDisplayBounds(id))
+                    guard !overlap.isEmpty, let mode = CGDisplayCopyDisplayMode(id), mode.width > 0 else { return nil }
+                    return (overlap.width * overlap.height, max(1, CGFloat(mode.pixelWidth) / CGFloat(mode.width)))
+                }.max { $0.area < $1.area }
+                if let best { return best.scale }
+            }
         }
-        scale = displays.max { $0.area < $1.area }?.scale ?? NSScreen.main?.backingScaleFactor ?? 1
+        if let mode = CGDisplayCopyDisplayMode(CGMainDisplayID()), mode.width > 0 {
+            return max(1, CGFloat(mode.pixelWidth) / CGFloat(mode.width))
+        }
+        return 2
     }
 
     var configuration: SCStreamConfiguration {
@@ -47,6 +59,7 @@ struct CaptureSpec: Equatable {
         settings.showsCursor = false
         settings.scalesToFit = false
         if #available(macOS 14.0, *) {
+            settings.captureResolution = .best
             settings.ignoreShadowsSingleWindow = true
             settings.ignoreGlobalClipSingleWindow = true
         }
@@ -197,7 +210,7 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         guard let destination = CGImageDestinationCreateWithData(payload as CFMutableData, format.identifier as CFString, 1, nil) else {
             return nil
         }
-        let options = format == .jpeg ? [kCGImageDestinationLossyCompressionQuality as String: 0.86] as CFDictionary : nil
+        let options = format == .jpeg ? [kCGImageDestinationLossyCompressionQuality as String: 0.90] as CFDictionary : nil
         CGImageDestinationAddImage(destination, image, options)
         guard CGImageDestinationFinalize(destination) else { return nil }
 
