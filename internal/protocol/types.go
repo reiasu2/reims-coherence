@@ -75,6 +75,7 @@ type Preferences struct {
 	AutoHideVMWindow        bool   `json:"autoHideVMWindow"`
 	DesktopShortcutsEnabled bool   `json:"desktopShortcutsEnabled"`
 	FileDropEnabled         bool   `json:"fileDropEnabled"`
+	TrayIconEnabled         bool   `json:"trayIconEnabled"`
 }
 
 type DroppedFile struct {

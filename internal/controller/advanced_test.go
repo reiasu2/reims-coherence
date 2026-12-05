@@ -15,7 +15,120 @@ import (
 
 	"github.com/reiasu2/reims-coherence/internal/agentembed"
 	"github.com/reiasu2/reims-coherence/internal/protocol"
+	"github.com/reiasu2/reims-coherence/internal/winhost"
 )
+
+func TestTraySettingsAndCallbacks(t *testing.T) {
+	f := newFixture(t)
+	hider := &recordingVMHider{}
+	f.mu.Lock()
+	f.vmHider = hider
+	f.mu.Unlock()
+	tray := func() winhost.TrayState {
+		f.host.mu.Lock()
+		defer f.host.mu.Unlock()
+		return f.host.tray
+	}
+	equal(t, tray(), winhost.TrayState{})
+	equal(t, f.invoke("status", "{}")["preferences"].(protocol.Preferences).TrayIconEnabled, false)
+	f.invoke("settings-update", `{"trayIconEnabled":true,"autoHideVMWindow":true}`)
+	equal(t, tray().Enabled, true)
+	f.connect()
+	first := protocol.GuestWindow{ID: 1, PID: 10, AppName: "Editor", Title: "Draft"}
+	popup := protocol.GuestWindow{ID: 2, PID: 10, IsPopup: true, OwnerWindowID: first.ID}
+	f.snapshot(1, first, popup)
+	app := protocol.GuestApp{BundleID: "com.example.editor", Name: "Editor", Path: "/Applications/Editor.app"}
+	f.send(protocol.AppsSnapshot{Apps: []protocol.GuestApp{app}})
+	f.waitForHost(func() bool { return len(tray().Apps) == 1 })
+	equal(t, tray().Windows, []winhost.TrayWindow{{ID: first.ID, PID: first.PID, AppName: first.AppName, Title: first.Title}})
+	f.invoke("apps-pin", `{"bundleId":"com.example.editor","pinned":true}`)
+	equal(t, tray().Apps, []winhost.TrayApp{{BundleID: app.BundleID, Name: app.Name, Path: app.Path, Pinned: true}})
+	f.snapshot(2, first)
+
+	cb := f.host.callbacks
+	cb.OnTrayOpenWindow(first.ID, first.PID)
+	equal(t, f.acceptSubscribe().WindowID, first.ID)
+	f.waitForHost(func() bool { return tray().Windows[0].Open })
+	equal(t, tray().VMWindowHidden, true)
+	cb.OnTrayOpenWindow(first.ID, first.PID)
+	f.host.mu.Lock()
+	foreground := f.host.foreground
+	f.host.mu.Unlock()
+	equal(t, foreground, first.ID)
+	cb.OnTrayToggleVMWindow()
+	equal(t, tray().VMWindowHidden, false)
+	cb.OnRetract(first.ID, first.PID)
+	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, first.ID)
+	equal(t, tray().Windows[0].Open, false)
+
+	cb.OnTrayLaunchApp(app.BundleID, app.Path)
+	baseline := expect[*protocol.ListWindows](f)
+	f.send(protocol.WindowsSnapshot{RequestID: baseline.RequestID, Windows: []protocol.GuestWindow{first}})
+	launch := expect[*protocol.LaunchApp](f)
+	equal(t, launch.BundleID, app.BundleID)
+	equal(t, launch.Path, app.Path)
+	second := protocol.GuestWindow{ID: 3, PID: 10, AppName: app.Name, Title: "New draft"}
+	f.send(protocol.CommandAckMessage{RequestID: launch.RequestID, OK: true, PID: second.PID})
+	f.snapshot(3, first, second)
+	equal(t, f.acceptSubscribe().WindowID, second.ID)
+	f.waitForHost(func() bool {
+		windows := tray().Windows
+		return len(windows) == 2 && windows[1].Open
+	})
+	equal(t, tray().VMWindowHidden, false)
+	cb.OnTrayToggleVMWindow()
+	equal(t, tray().VMWindowHidden, true)
+	f.openWindowForTest(first.ID, first.PID)
+	cb.OnRetractAll()
+	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, first.ID)
+	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, second.ID)
+	equal(t, f.host.OpenWindowIDs(), []uint32{})
+	equal(t, tray().VMWindowHidden, false)
+	equal(t, tray().Windows[0].Open || tray().Windows[1].Open, false)
+	f.mu.Lock()
+	lastVMCall := hider.calls[len(hider.calls)-1]
+	f.mu.Unlock()
+	equal(t, lastVMCall, false)
+
+	if err := f.agent.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.waitForHost(func() bool { return !tray().Connected })
+	equal(t, tray(), winhost.TrayState{Enabled: true})
+	prefs := f.invoke("settings-update", `{"trayIconEnabled":false}`)["preferences"].(protocol.Preferences)
+	equal(t, prefs.TrayIconEnabled, false)
+	equal(t, tray(), winhost.TrayState{})
+}
+
+func TestNativeCloseWithoutAXControlRetracts(t *testing.T) {
+	for _, code := range []string{"window_control_failed", "window_control_unavailable", "close_failed"} {
+		t.Run(code, func(t *testing.T) {
+			f := newFixture(t)
+			f.connect()
+			window := protocol.GuestWindow{ID: 1, PID: 12}
+			f.snapshot(1, window)
+			f.openWindowForTest(window.ID, window.PID)
+			if err := f.host.CloseWindow(window.ID); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() {
+				f.host.callbacks.OnClose(window.ID, window.PID, true)
+				close(done)
+			}()
+			req := expect[*protocol.CloseWindow](f)
+			f.send(protocol.Error{RequestID: req.RequestID, Code: code})
+			equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, window.ID)
+			select {
+			case <-done:
+			case <-f.ctx.Done():
+				t.Fatal(f.ctx.Err())
+			}
+			equal(t, f.host.OpenWindowIDs(), []uint32{})
+			equal(t, f.invoke("windows-list", "{}")["windows"], []protocol.GuestWindow{window})
+		})
+	}
+}
 
 func TestFileDropPreferenceAndTransfer(t *testing.T) {
 	f := newFixture(t)

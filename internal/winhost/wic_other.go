@@ -2,6 +2,6 @@
 
 package winhost
 
-func decodeJPEGWithWIC([]byte, int, int) ([]byte, bool, error) {
+func decodeImageWithWIC([]byte, int, int) ([]byte, bool, error) {
 	return nil, false, nil
 }

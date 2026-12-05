@@ -10,6 +10,13 @@ import (
 	"unsafe"
 )
 
+const (
+	scRetractWindow = 0x1010
+	scRetractAll    = 0x1020
+	scClose         = 0xf060
+	scKeyMenu       = 0xf100
+)
+
 type nativeWindow struct {
 	manager           *windowsManager
 	spec              WindowSpec
@@ -38,7 +45,7 @@ func (spec WindowSpec) styles() (style, exStyle uintptr) {
 		return wsPopup, wsExTopmost | wsExToolWindow | wsExNoActivate
 	}
 	if spec.Borderless {
-		return wsPopup | wsThickFrame | wsMinimizeBox | wsMaximizeBox, 0
+		return wsPopup | wsThickFrame | wsSysMenu | wsMinimizeBox | wsMaximizeBox, 0
 	}
 	return wsOverlappedWindow, 0
 }
@@ -154,6 +161,11 @@ func (m *windowsManager) create(spec WindowSpec) error {
 	if err := w.sizeChanged(); err != nil {
 		return errors.Join(err, w.destroy())
 	}
+	if !spec.IsPopup {
+		if err := w.addRetractMenu(); err != nil {
+			return errors.Join(err, w.destroy())
+		}
+	}
 	m.open[spec.WindowID] = w
 	w.updateFileDrop()
 	if !spec.IsPopup {
@@ -166,6 +178,22 @@ func (m *windowsManager) create(spec WindowSpec) error {
 		setForegroundWindow.Call(hwnd)
 	}
 	w.updating = false
+	return nil
+}
+
+func (w *nativeWindow) addRetractMenu() error {
+	menu, _, err := getSystemMenu.Call(w.hwnd, 0)
+	if menu == 0 {
+		return fmt.Errorf("get window %d system menu: %w", w.spec.WindowID, err)
+	}
+	if err := errors.Join(
+		appendMenuItem(menu, mfSeparator, 0, ""),
+		appendMenuItem(menu, 0, scRetractWindow, "收回此窗口到虚拟机"),
+		appendMenuItem(menu, 0, scRetractAll, "收回全部融合窗口"),
+	); err != nil {
+		getSystemMenu.Call(w.hwnd, 1)
+		return err
+	}
 	return nil
 }
 
@@ -240,6 +268,13 @@ func (w *nativeWindow) update(spec WindowSpec) error {
 	}
 	if !spec.WinToCmd || spec.IsPopup {
 		w.releaseWinKeys()
+	}
+	if spec.IsPopup != old.IsPopup {
+		if spec.IsPopup {
+			getSystemMenu.Call(w.hwnd, 1)
+		} else if err := w.addRetractMenu(); err != nil {
+			return err
+		}
 	}
 	w.spec = spec
 	w.updateFileDrop()
@@ -462,6 +497,22 @@ func (w *nativeWindow) message(message uint32, wParam, lParam uintptr) uintptr {
 	case wmClose:
 		w.manager.recordError(w.close(true))
 		return 0
+	case wmSysCommand:
+		if !w.spec.IsPopup {
+			switch wParam & 0xfff0 {
+			case scRetractWindow:
+				if cb := w.manager.cb.OnRetract; cb != nil {
+					id, pid := w.spec.WindowID, w.spec.PID
+					w.manager.notify(func() { cb(id, pid) })
+				}
+				return 0
+			case scRetractAll:
+				if cb := w.manager.cb.OnRetractAll; cb != nil {
+					w.manager.notify(cb)
+				}
+				return 0
+			}
+		}
 	case wmMouseActivate:
 		if w.spec.IsPopup {
 			return 3 // MA_NOACTIVATE still dispatches the click.
@@ -530,7 +581,19 @@ func (w *nativeWindow) message(message uint32, wParam, lParam uintptr) uintptr {
 		if w.spec.Borderless && !w.spec.IsPopup {
 			lParam = ^uintptr(0) // Change activation without redrawing the native frame.
 		}
-	case wmKeyDown, wmSysKeyDown, wmKeyUp, wmSysKeyUp:
+	case wmSysKeyDown:
+		if !w.spec.IsPopup && lParam&(1<<29) != 0 {
+			switch wParam {
+			case 0x20: // Alt+Space
+				result, _, _ := defWindowProc.Call(w.hwnd, wmSysCommand, scKeyMenu, ' ')
+				return result
+			case 0x73: // Alt+F4
+				result, _, _ := defWindowProc.Call(w.hwnd, wmSysCommand, scClose, 0)
+				return result
+			}
+		}
+		fallthrough
+	case wmKeyDown, wmKeyUp, wmSysKeyUp:
 		w.key(messageKey(uint32(wParam), lParam), message == wmKeyDown || message == wmSysKeyDown)
 		return 0
 	case wmChar, wmSysChar, wmIMEChar:
@@ -647,17 +710,24 @@ func (w *nativeWindow) paint() error {
 	if visible, _, _ := rectVisible.Call(dc, uintptr(unsafe.Pointer(&dst))); visible == 0 {
 		return nil
 	}
-	if dstW != w.frame.width || dstH != w.frame.height {
-		if previous, _, err := setStretchMode.Call(dc, 4); previous == 0 { // HALFTONE
-			return fmt.Errorf("set window %d bitmap stretch mode: %w", w.spec.WindowID, err)
-		}
-		if ok, _, err := setBrushOrgEx.Call(dc, 0, 0, 0); ok == 0 {
-			return fmt.Errorf("set window %d brush origin: %w", w.spec.WindowID, err)
-		}
-	}
 	header := winBitmapHeader{
 		size: uint32(unsafe.Sizeof(winBitmapHeader{})), width: int32(w.frame.width), height: -int32(w.frame.height),
 		planes: 1, bits: 32,
+	}
+	if dstW == w.frame.width && dstH == w.frame.height {
+		rows, _, err := setDIBitsToDevice.Call(dc, uintptr(dstX), uintptr(dstY), uintptr(dstW), uintptr(dstH),
+			0, 0, 0, uintptr(w.frame.height), uintptr(unsafe.Pointer(&w.frame.pixels[0])),
+			uintptr(unsafe.Pointer(&header)), 0) // DIB_RGB_COLORS
+		if int32(rows) <= 0 {
+			return fmt.Errorf("paint window %d frame: %w", w.spec.WindowID, err)
+		}
+		return nil
+	}
+	if previous, _, err := setStretchMode.Call(dc, 4); previous == 0 { // HALFTONE
+		return fmt.Errorf("set window %d bitmap stretch mode: %w", w.spec.WindowID, err)
+	}
+	if ok, _, err := setBrushOrgEx.Call(dc, 0, 0, 0); ok == 0 {
+		return fmt.Errorf("set window %d brush origin: %w", w.spec.WindowID, err)
 	}
 	rows, _, err := stretchDIBits.Call(dc, uintptr(dstX), uintptr(dstY), uintptr(dstW), uintptr(dstH),
 		0, 0, uintptr(w.frame.width), uintptr(w.frame.height), uintptr(unsafe.Pointer(&w.frame.pixels[0])),
@@ -682,16 +752,24 @@ func (w *nativeWindow) sizeChanged() error {
 	if ok, _, err := invalidateRect.Call(w.hwnd, 0, 0); ok == 0 {
 		return fmt.Errorf("invalidate resized window %d: %w", w.spec.WindowID, err)
 	}
-	if cb := w.manager.cb.OnResize; cb != nil && !w.updating && client.width() > 0 && client.height() > 0 {
-		width := (client.width()*96 + w.dpi/2) / w.dpi
-		height := (client.height()*96 + w.dpi/2) / w.dpi
-		if width == (previous.width()*96+w.dpi/2)/w.dpi && height == (previous.height()*96+w.dpi/2)/w.dpi {
-			return nil
+	if !w.updating {
+		width, height := w.toLogical(client.width()), w.toLogical(client.height())
+		if width != w.toLogical(previous.width()) || height != w.toLogical(previous.height()) {
+			w.notifyResize(width, height)
 		}
+	}
+	return nil
+}
+
+func (w *nativeWindow) toLogical(pixels int) int {
+	return (pixels*96 + w.dpi/2) / w.dpi
+}
+
+func (w *nativeWindow) notifyResize(width, height int) {
+	if cb := w.manager.cb.OnResize; cb != nil && width > 0 && height > 0 {
 		id, pid := w.spec.WindowID, w.spec.PID
 		w.manager.enqueueCallback(callbackEntry{run: func() { cb(id, pid, width, height) }, windowID: id, kind: callbackResize})
 	}
-	return nil
 }
 
 func (w *nativeWindow) dpiChanged(dpi int, rect uintptr) error {
@@ -708,6 +786,7 @@ func (w *nativeWindow) dpiChanged(dpi int, rect uintptr) error {
 	if w.spec.IsPopup {
 		x, y = w.clampPosition(x, y, suggested.width(), suggested.height())
 	}
+	dpiChanged := w.dpi != dpi
 	w.dpi = dpi
 	updating := w.updating
 	w.updating = true
@@ -720,6 +799,9 @@ func (w *nativeWindow) dpiChanged(dpi int, rect uintptr) error {
 		if iconic, _, _ := isIconic.Call(w.hwnd); iconic == 0 {
 			w.syncPopups(0)
 		}
+	}
+	if dpiChanged && !updating {
+		w.notifyResize(w.toLogical(w.client.width()), w.toLogical(w.client.height()))
 	}
 	return nil
 }

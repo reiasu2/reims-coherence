@@ -11,6 +11,7 @@ final class GuestInput {
     private var buttonsDown: [UInt32: Set<String>] = [:]
     private var lastMouseLocation: CGPoint?
     private var lastFocusedWindowID: UInt32?
+    private var lastUnoccludedAt: UInt64 = 0
     private var lastScrollFocusWindowID: UInt32?
     private var lastScrollFocusAt: UInt64 = 0
     private static let shellOwnerNames: Set<String> = ["Window Server", "Dock", "Control Center", "Notification Center"]
@@ -21,7 +22,10 @@ final class GuestInput {
 
     func discardWindow(_ id: UInt32) {
         buttonsDown.removeValue(forKey: id)
-        if lastFocusedWindowID == id { lastFocusedWindowID = nil }
+        if lastFocusedWindowID == id {
+            lastFocusedWindowID = nil
+            lastUnoccludedAt = 0
+        }
         if lastScrollFocusWindowID == id { lastScrollFocusWindowID = nil }
     }
 
@@ -65,11 +69,18 @@ final class GuestInput {
     }
 
     func focus(_ window: GuestWindow, confirmKeyboardFocus: Bool = true) async throws {
-        if lastFocusedWindowID == window.id && isFrontmostApp(pid: window.pid) && isWindowUnoccluded(window) { return }
+        if lastFocusedWindowID == window.id && isFrontmostApp(pid: window.pid) {
+            if DispatchTime.now().uptimeNanoseconds &- lastUnoccludedAt < 1_000_000_000 { return }
+            if isWindowUnoccluded(window) {
+                lastUnoccludedAt = DispatchTime.now().uptimeNanoseconds
+                return
+            }
+        }
         guard let app = NSRunningApplication(processIdentifier: window.pid) else {
             throw AgentFailure("focus_failed", "Could not activate the application for window \(window.id).")
         }
         lastFocusedWindowID = nil
+        lastUnoccludedAt = 0
         if !isFrontmostApp(pid: window.pid) {
             _ = app.activate(options: [.activateIgnoringOtherApps])
         }
@@ -89,6 +100,7 @@ final class GuestInput {
             try Task.checkCancellation()
             if isFrontmostApp(pid: window.pid) && isWindowUnoccluded(window) {
                 lastFocusedWindowID = window.id
+                lastUnoccludedAt = DispatchTime.now().uptimeNanoseconds
                 return
             }
             let now = DispatchTime.now().uptimeNanoseconds
@@ -100,7 +112,8 @@ final class GuestInput {
         }
         guard confirmKeyboardFocus else { return }
 
-        var confirmed = isWindowUnoccluded(window)
+        let unoccluded = isWindowUnoccluded(window)
+        var confirmed = unoccluded
         if !confirmed {
             do {
                 try await WindowAccessibility.control(window) { element in
@@ -118,10 +131,13 @@ final class GuestInput {
             }
         }
         try Task.checkCancellation()
-        guard isFrontmostApp(pid: window.pid), confirmed || isWindowUnoccluded(window) else {
+        let frontmost = isFrontmostApp(pid: window.pid)
+        let stillUnoccluded = unoccluded || (frontmost && !confirmed && isWindowUnoccluded(window))
+        guard frontmost, confirmed || stillUnoccluded else {
             throw AgentFailure("focus_failed", "Could not confirm keyboard focus for window \(window.id).")
         }
         lastFocusedWindowID = window.id
+        lastUnoccludedAt = stillUnoccluded ? DispatchTime.now().uptimeNanoseconds : 0
     }
 
     func resize(_ window: GuestWindow, width: Double, height: Double) async throws {

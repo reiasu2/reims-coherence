@@ -9,22 +9,25 @@ import UniformTypeIdentifiers
 private let maxFrameDim = 8192
 private let maxFramePixels = 4096 * 2160
 
-struct CaptureSpec: Equatable {
+struct CaptureSpec: Equatable, Sendable {
     let windowID: UInt32
     let pid: Int32
     let size: CGSize
     let scale: CGFloat
     let popup: Bool
     let maxFPS: Int32
+    private let scalesToFit: Bool
 
     @MainActor
-    init(window: GuestWindow, maxFPS: Int32) {
+    init(window: GuestWindow, maxFPS: Int32, targetScale: CGFloat? = nil) {
         windowID = window.id
         pid = window.pid
         size = window.bounds.size
         popup = window.isPopup
         self.maxFPS = maxFPS
-        scale = Self.liveDisplayScale(for: window.bounds)
+        let liveScale = Self.liveDisplayScale(for: window.bounds)
+        scale = targetScale.map { min(liveScale, max(1.0, $0)) } ?? liveScale
+        scalesToFit = scale < liveScale
     }
 
     private static func liveDisplayScale(for bounds: CGRect) -> CGFloat {
@@ -55,9 +58,10 @@ struct CaptureSpec: Equatable {
         settings.width = max(1, Int((rawW * fit).rounded(.down)))
         settings.height = max(1, Int((rawH * fit).rounded(.down)))
         settings.minimumFrameInterval = CMTime(value: 1, timescale: maxFPS)
+        settings.queueDepth = 3
         settings.pixelFormat = kCVPixelFormatType_32BGRA
         settings.showsCursor = false
-        settings.scalesToFit = false
+        settings.scalesToFit = scalesToFit
         if #available(macOS 14.0, *) {
             settings.captureResolution = .best
             settings.ignoreShadowsSingleWindow = true
@@ -67,27 +71,45 @@ struct CaptureSpec: Equatable {
     }
 }
 
+struct CapturePolicy: Equatable, Sendable {
+    let active: Bool
+    let multiWindow: Bool
+
+    var refinesStaticFrames: Bool { !multiWindow || active }
+}
+
 final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private struct Frame: Sendable {
+        let spec: CaptureSpec
+        let policy: CapturePolicy
+        let generation: UInt64
+        let pngGeneration: UInt64
+    }
+
     let queue = DispatchQueue(label: "com.reims.coherence.capture", qos: .userInitiated)
-    let frames: AsyncStream<Data>
-    private let continuation: AsyncStream<Data>.Continuation
+    private let pngQueue = DispatchQueue(label: "com.reims.coherence.capture.png", qos: .utility)
     private let context = CIContext()
     private let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-    private var spec: CaptureSpec
+    private let submit: @Sendable (CaptureOutput, Data) -> Void
     private let failure: @Sendable (AgentFailure, CaptureOutput, Bool) -> Void
-    private let packetLock = NSLock()
+
+    // The state lock covers generation validation and packet publication as one operation.
+    private let stateLock = NSLock()
+    private var spec: CaptureSpec
+    private var policy = CapturePolicy(active: true, multiWindow: false)
+    private var lastEncodeAt: UInt64 = 0
     private var lastPacket: Data?
     private var lastFrame: Data?
-    // Capture and debounce state are confined to queue.
     private var finished = false
+    private var frameGeneration: UInt64 = 0
+    private var pngGeneration: UInt64 = 0
     private var pendingPNG: DispatchWorkItem?
     private var pendingImage: CGImage?
 
-    init(spec: CaptureSpec, failure: @escaping @Sendable (AgentFailure, CaptureOutput, Bool) -> Void) {
-        let channel = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        frames = channel.stream
-        continuation = channel.continuation
+    init(spec: CaptureSpec, submit: @escaping @Sendable (CaptureOutput, Data) -> Void,
+         failure: @escaping @Sendable (AgentFailure, CaptureOutput, Bool) -> Void) {
         self.spec = spec
+        self.submit = submit
         self.failure = failure
     }
 
@@ -97,142 +119,200 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     }
 
     func finish() {
-        queue.async { self.finishOnQueue() }
-    }
-
-    private func finishOnQueue() {
-        finished = true
-        pendingPNG?.cancel()
-        pendingPNG = nil
-        pendingImage = nil
-        continuation.finish()
+        stateLock.withLock {
+            finished = true
+            cancelPendingPNG()
+            lastPacket = nil
+            lastFrame = nil
+        }
     }
 
     var currentSpec: CaptureSpec {
-        packetLock.lock()
-        defer { packetLock.unlock() }
-        return spec
+        stateLock.withLock { spec }
     }
 
     func updateSpec(_ spec: CaptureSpec) {
-        packetLock.lock()
-        defer { packetLock.unlock() }
-        self.spec = spec
+        stateLock.withLock {
+            self.spec = spec
+            frameGeneration &+= 1
+            cancelPendingPNG()
+        }
+    }
+
+    func updatePolicy(active: Bool, multiWindow: Bool) {
+        let updated = CapturePolicy(active: active, multiWindow: multiWindow)
+        stateLock.withLock {
+            if policy.refinesStaticFrames && !updated.refinesStaticFrames { cancelPendingPNG() }
+            policy = updated
+        }
     }
 
     func replayLatestPacket() {
-        packetLock.lock()
-        defer { packetLock.unlock() }
-        lastFrame = nil
-        if let lastPacket { continuation.yield(lastPacket) }
+        stateLock.withLock {
+            guard !finished else { return }
+            lastFrame = nil
+            if let lastPacket { submit(self, lastPacket) }
+        }
     }
 
     var hasFrame: Bool {
-        packetLock.lock()
-        defer { packetLock.unlock() }
-        return lastPacket != nil
+        stateLock.withLock { lastPacket != nil }
     }
 
     func deliverStaticImage(_ cgImage: CGImage, spec: CaptureSpec) {
-        queue.async {
-            guard !self.finished, !self.hasFrame, self.currentSpec == spec else { return }
+        pngQueue.async {
+            let generation: UInt64? = self.stateLock.withLock {
+                guard !self.finished, self.lastPacket == nil, self.spec == spec else { return nil }
+                return self.frameGeneration
+            }
+            guard let generation else { return }
             guard let packet = self.encode(cgImage, spec: spec, logicalWidth: spec.size.width, format: .png) else {
                 logAgentError("Fallback screenshot for window \(spec.windowID) failed: Could not encode the image as PNG.")
                 return
             }
-            self.publish(packet, spec: spec)
+            self.publish(packet, spec: spec, generation: generation, firstFrameOnly: true)
         }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, !finished, sample.isValid,
+        guard type == .screen, sample.isValid,
               let attachments = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
                                  as? [[SCStreamFrameInfo: Any]])?.first,
               let rawStatus = attachments[.status] as? Int, let status = SCFrameStatus(rawValue: rawStatus),
-              let buffer = sample.imageBuffer,
-              status == .complete || status == .started || (status == .idle && !hasFrame) else { return }
+              let buffer = sample.imageBuffer else { return }
 
-        let spec = currentSpec
-        guard let (image, logicalWidth) = frameImage(buffer, attachments: attachments, spec: spec),
-              let packet = encode(image, spec: spec, logicalWidth: logicalWidth, format: .jpeg) else {
-            finishOnQueue()
+        let frame: Frame? = stateLock.withLock {
+            guard !finished,
+                  status == .complete || status == .started || (status == .idle && lastPacket == nil) else { return nil }
+            let now = DispatchTime.now().uptimeNanoseconds
+            if !policy.refinesStaticFrames && now - lastEncodeAt < 80_000_000 { return nil }
+            lastEncodeAt = now
+            frameGeneration &+= 1
+            cancelPendingPNG()
+            return Frame(spec: spec, policy: policy, generation: frameGeneration, pngGeneration: pngGeneration)
+        }
+        guard let frame else { return }
+        guard encodeFrame(buffer, attachments: attachments, frame: frame) else {
+            finish()
             failure(AgentFailure("capture_failed", "Could not encode the window frame as JPEG."), self, false)
             return
         }
-        publish(packet, spec: spec)
+    }
+
+    // Call with stateLock held. Policy changes cancel refinements without discarding a live JPEG.
+    private func cancelPendingPNG() {
+        pngGeneration &+= 1
         pendingPNG?.cancel()
-        pendingImage = image
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, let image = self.pendingImage else { return }
-            self.pendingImage = nil
-            self.pendingPNG = nil
-            guard self.currentSpec == spec else { return }
-            guard let packet = self.encode(image, spec: spec, logicalWidth: logicalWidth, format: .png) else {
-                self.finishOnQueue()
-                self.failure(AgentFailure("capture_failed", "Could not encode the static window frame as PNG."), self, false)
-                return
+        pendingPNG = nil
+        pendingImage = nil
+    }
+
+    private func publish(_ packet: Data, spec: CaptureSpec, generation: UInt64, refinement: UInt64? = nil,
+                         firstFrameOnly: Bool = false) {
+        stateLock.withLock {
+            guard !finished, self.spec == spec, frameGeneration == generation, packet != lastFrame,
+                  refinement == nil || refinement == pngGeneration,
+                  !firstFrameOnly || lastPacket == nil else { return }
+            lastPacket = packet
+            lastFrame = packet
+            submit(self, packet)
+        }
+    }
+
+    private func schedulePNG(_ image: CGImage, frame: Frame, logicalWidth: CGFloat) {
+        stateLock.withLock {
+            guard !finished, pngGeneration == frame.pngGeneration else { return }
+            pendingImage = image
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let image: CGImage? = self.stateLock.withLock {
+                    guard !self.finished, self.pngGeneration == frame.pngGeneration else { return nil }
+                    let image = self.pendingImage
+                    self.pendingPNG = nil
+                    self.pendingImage = nil
+                    return image
+                }
+                guard let image else { return }
+                guard let packet = self.encode(image, spec: frame.spec, logicalWidth: logicalWidth, format: .png) else {
+                    logAgentError("Could not encode the static window frame as PNG for window \(frame.spec.windowID).")
+                    return
+                }
+                self.publish(packet, spec: frame.spec, generation: frame.generation, refinement: frame.pngGeneration)
             }
-            self.publish(packet, spec: spec)
+            pendingPNG = work
+            pngQueue.asyncAfter(deadline: .now() + .milliseconds(650), execute: work)
         }
-        pendingPNG = work
-        queue.asyncAfter(deadline: .now() + .milliseconds(180), execute: work)
     }
 
-    private func publish(_ packet: Data, spec: CaptureSpec) {
-        packetLock.lock()
-        defer { packetLock.unlock() }
-        guard self.spec == spec, packet != lastFrame else { return }
-        lastPacket = packet
-        lastFrame = packet
-        continuation.yield(packet)
-    }
-
-    private func frameImage(_ buffer: CVPixelBuffer, attachments: [SCStreamFrameInfo: Any],
-                            spec: CaptureSpec) -> (CGImage, CGFloat)? {
-        guard let bitmap = directImage(buffer) ?? {
+    private func encodeFrame(_ buffer: CVPixelBuffer, attachments: [SCStreamFrameInfo: Any], frame: Frame) -> Bool {
+        if CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_32BGRA {
             let input = CIImage(cvPixelBuffer: buffer)
-            return context.createCGImage(input, from: input.extent)
-        }() else { return nil }
-        let rect = (attachments[.contentRect] as? NSDictionary).flatMap {
-            CGRect(dictionaryRepresentation: $0 as CFDictionary)
+            guard let image = context.createCGImage(input, from: input.extent, format: .RGBA8,
+                                                    colorSpace: srgbColorSpace, deferred: false) else { return false }
+            return encodeLiveImage(image, attachments: attachments, frame: frame) { image }
         }
-        let logicalWidth = rect.flatMap { $0.width > 0 ? $0.width : nil } ?? spec.size.width
-        guard let rect, !rect.isEmpty, let surfaceScale = attachments[.scaleFactor] as? CGFloat else {
-            return (bitmap, logicalWidth)
-        }
-        // The frame metadata and CGImage crop both use a top-left origin.
-        let bounds = CGRect(x: 0, y: 0, width: bitmap.width, height: bitmap.height)
-        let clipped = rect.applying(CGAffineTransform(scaleX: surfaceScale, y: surfaceScale)).integral.intersection(bounds)
-        if clipped == bounds { return (bitmap, logicalWidth) }
-        guard let image = bitmap.cropping(to: clipped) else { return nil }
-        return (image, logicalWidth)
-    }
 
-    private func directImage(_ buffer: CVPixelBuffer) -> CGImage? {
-        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
-              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return false }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
 
         let width = CVPixelBufferGetWidth(buffer)
         let height = CVPixelBufferGetHeight(buffer)
         let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
-        guard width > 0, height > 0, bytesPerRow >= width * 4,
-              let baseAddress = CVPixelBufferGetBaseAddress(buffer) else { return nil }
-
-        let pixelData = Data(bytes: baseAddress, count: bytesPerRow * height)
-        guard let provider = CGDataProvider(data: pixelData as CFData) else { return nil }
+        guard let baseAddress = CVPixelBufferGetBaseAddress(buffer) else { return false }
+        let byteCount = bytesPerRow * height
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
-                       bytesPerRow: bytesPerRow, space: srgbColorSpace, bitmapInfo: bitmapInfo,
-                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        func makeImage(_ provider: CGDataProvider) -> CGImage? {
+            CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                    bytesPerRow: bytesPerRow, space: srgbColorSpace, bitmapInfo: bitmapInfo,
+                    provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        }
+
+        // The borrowed provider and its cropped image are used only by the synchronous JPEG encode.
+        guard let provider = CGDataProvider(dataInfo: nil, data: baseAddress, size: byteCount, releaseData: { _, _, _ in }),
+              let image = makeImage(provider) else { return false }
+        return encodeLiveImage(image, attachments: attachments, frame: frame) {
+            guard let pixels = CFDataCreate(nil, baseAddress.assumingMemoryBound(to: UInt8.self), byteCount),
+                  let ownedProvider = CGDataProvider(data: pixels) else { return nil }
+            return makeImage(ownedProvider)
+        }
     }
 
-    private func encode(_ image: CGImage, spec: CaptureSpec, logicalWidth: CGFloat, format: UTType) -> Data? {
+    private func encodeLiveImage(_ bitmap: CGImage, attachments: [SCStreamFrameInfo: Any], frame: Frame,
+                                 snapshot: () -> CGImage?) -> Bool {
+        let rect = (attachments[.contentRect] as? NSDictionary).flatMap {
+            CGRect(dictionaryRepresentation: $0 as CFDictionary)
+        }
+        let contentScale = attachments[.contentScale] as? CGFloat ?? 1
+        let logicalWidth = rect.flatMap { $0.width > 0 && contentScale > 0 ? $0.width / contentScale : nil }
+            ?? frame.spec.size.width
+
+        let bounds = CGRect(x: 0, y: 0, width: bitmap.width, height: bitmap.height)
+        let crop: CGRect
+        if let rect, !rect.isEmpty, let surfaceScale = attachments[.scaleFactor] as? CGFloat {
+            // The frame metadata and CGImage crop both use a top-left origin.
+            crop = rect.applying(CGAffineTransform(scaleX: surfaceScale, y: surfaceScale)).integral.intersection(bounds)
+        } else {
+            crop = bounds
+        }
+        guard let image = (crop == bounds ? bitmap : bitmap.cropping(to: crop)),
+              let packet = encode(image, spec: frame.spec, logicalWidth: logicalWidth, format: .jpeg,
+                                  jpegQuality: frame.policy.multiWindow ? 0.75 : 0.80) else { return false }
+
+        publish(packet, spec: frame.spec, generation: frame.generation)
+        if frame.policy.refinesStaticFrames, stateLock.withLock({ !finished && pngGeneration == frame.pngGeneration }),
+           let owned = snapshot(), let pngImage = (crop == bounds ? owned : owned.cropping(to: crop)) {
+            schedulePNG(pngImage, frame: frame, logicalWidth: logicalWidth)
+        }
+        return true
+    }
+
+    private func encode(_ image: CGImage, spec: CaptureSpec, logicalWidth: CGFloat, format: UTType,
+                        jpegQuality: Double? = nil) -> Data? {
         let payload = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(payload as CFMutableData, format.identifier as CFString, 1, nil) else {
             return nil
         }
-        let options = format == .jpeg ? [kCGImageDestinationLossyCompressionQuality as String: 0.78] as CFDictionary : nil
+        let options = jpegQuality.map { [kCGImageDestinationLossyCompressionQuality as String: $0] as CFDictionary }
         CGImageDestinationAddImage(destination, image, options)
         guard CGImageDestinationFinalize(destination) else { return nil }
 
@@ -261,7 +341,7 @@ final class WindowCapture {
     var spec: CaptureSpec { output.currentSpec }
     let output: CaptureOutput
     let stream: SCStream
-    var sender: Task<Void, Never>?
+    var fallback: Task<Void, Never>?
     var startupFailure: (error: AgentFailure, stopped: Bool)?
 
     init(output: CaptureOutput, stream: SCStream) {

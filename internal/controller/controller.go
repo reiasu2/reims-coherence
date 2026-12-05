@@ -38,27 +38,31 @@ type Controller struct {
 	frameMu         sync.Mutex // Serializes frame delivery with native window removal.
 	frameWake       chan struct{}
 	frameWorkerDone chan struct{}
+	trayMu          sync.Mutex
 
-	mu            sync.Mutex
-	closed        bool
-	session       *bridge.Session
-	agent         *protocol.AgentInfo
-	apps          []protocol.GuestApp
-	windows       []protocol.GuestWindow
-	activePID     int32
-	open          map[uint32]openWindow
-	stageParked   map[uint32]struct{}
-	pendingOpen   map[uint32]struct{}
-	pendingFrames map[uint32]protocol.FramePacket
-	latestFrames  map[uint32]protocol.FramePacket
-	frameOrder    []uint32
-	loggedFrames  map[uint32]struct{}
-	focusBlocked  map[uint32]uint64
-	focusAttempt  uint64
-	dismissed     map[uint32]int32
-	preferences   protocol.Preferences
-	vmHider       interface{ SetHidden(bool) }
-	changed       chan struct{}
+	mu             sync.Mutex
+	closed         bool
+	session        *bridge.Session
+	agent          *protocol.AgentInfo
+	apps           []protocol.GuestApp
+	pinnedApps     []string
+	windows        []protocol.GuestWindow
+	activePID      int32
+	open           map[uint32]openWindow
+	stageParked    map[uint32]struct{}
+	pendingOpen    map[uint32]struct{}
+	pendingFrames  map[uint32]protocol.FramePacket
+	latestFrames   map[uint32]protocol.FramePacket
+	frameOrder     []uint32
+	loggedFrames   map[uint32]struct{}
+	focusBlocked   map[uint32]uint64
+	focusAttempt   uint64
+	dismissed      map[uint32]int32
+	preferences    protocol.Preferences
+	vmHider        interface{ SetHidden(bool) }
+	vmHidden       bool
+	vmManualHidden *bool
+	changed        chan struct{}
 
 	lastDropNotice *protocol.DropNotice
 }
@@ -109,10 +113,12 @@ func startContext(ctx context.Context, data *store.Store, port int, newManager f
 		loggedFrames: make(map[uint32]struct{}),
 		focusBlocked: make(map[uint32]uint64),
 		preferences:  state.Preferences, changed: make(chan struct{}),
-		reconcile: make(chan struct{}, 1), workerDone: make(chan struct{}),
+		pinnedApps: state.PinnedBundleIDs,
+		reconcile:  make(chan struct{}, 1), workerDone: make(chan struct{}),
 	}
 	c.host = newManager(c.windowCallbacks())
 	c.host.SetPreferences(state.Preferences)
+	c.syncTrayState()
 	config := data.Config()
 	gateway, err := bridge.StartWithOptions(ctx, bridge.Options{
 		InstallOptions: agentembed.InstallOptions{Port: port, Token: config.Token},
@@ -164,10 +170,11 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 		},
 		OnConnect: func(s *bridge.Session) {
 			c.mu.Lock()
-			defer c.mu.Unlock()
 			if !c.closed {
 				c.session = s
 			}
+			c.mu.Unlock()
+			c.syncTrayState()
 		},
 		OnDisconnect: func(s *bridge.Session) {
 			c.mu.Lock()
@@ -179,6 +186,7 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 			c.host.SetCursor("arrow")
 			ids := c.openIDs()
 			clear(c.open)
+			c.vmManualHidden = nil
 			c.syncVMWindow()
 			clear(c.stageParked)
 			clear(c.pendingOpen)
@@ -190,6 +198,7 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 			clear(c.dismissed)
 			c.signalWindows()
 			c.mu.Unlock()
+			c.syncTrayState()
 
 			c.windowOps.Lock()
 			c.frameMu.Lock()
@@ -201,8 +210,8 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 		},
 		OnMessage: func(s *bridge.Session, message protocol.Message) {
 			c.mu.Lock()
-			defer c.mu.Unlock()
 			if c.closed || c.session != s {
+				c.mu.Unlock()
 				return
 			}
 			switch msg := message.(type) {
@@ -224,11 +233,18 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 				delete(c.dismissed, msg.WindowID)
 				c.signalWindows()
 			case *protocol.CursorChanged:
+				c.mu.Unlock()
 				c.host.SetCursor(msg.Cursor)
+				return
 			case *protocol.Error:
 				if msg.RequestID == "" {
 					log.Printf("macOS agent %s: %s", msg.Code, msg.Message)
 				}
+			}
+			c.mu.Unlock()
+			switch message.(type) {
+			case *protocol.AppsSnapshot, *protocol.WindowsSnapshot, *protocol.WindowClosed:
+				c.syncTrayState()
 			}
 		},
 		OnFrame: func(s *bridge.Session, frame protocol.FramePacket) {
@@ -253,7 +269,48 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 
 // syncVMWindow runs under c.mu.
 func (c *Controller) syncVMWindow() {
-	c.vmHider.SetHidden(!c.closed && c.preferences.AutoHideVMWindow && len(c.open) > 0)
+	hide := c.preferences.AutoHideVMWindow && len(c.open) > 0
+	if c.vmManualHidden != nil {
+		hide = *c.vmManualHidden
+	}
+	c.vmHidden = !c.closed && hide
+	c.vmHider.SetHidden(c.vmHidden)
+}
+
+func (c *Controller) syncTrayState() {
+	// Serialize publication so a slower caller cannot publish an older snapshot last.
+	c.trayMu.Lock()
+	defer c.trayMu.Unlock()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	state := winhost.TrayState{
+		Enabled: c.preferences.TrayIconEnabled, Connected: c.session != nil, VMWindowHidden: c.vmHidden,
+	}
+	if state.Enabled && state.Connected {
+		for _, w := range c.windows {
+			if w.IsPopup {
+				continue
+			}
+			entry, open := c.open[w.ID]
+			state.Windows = append(state.Windows, winhost.TrayWindow{
+				ID: w.ID, PID: w.PID, AppName: w.AppName, Title: w.Title, Open: open && entry.spec.PID == w.PID,
+			})
+		}
+		for _, app := range c.apps {
+			if app.BundleID == "" && app.Path == "" {
+				continue
+			}
+			state.Apps = append(state.Apps, winhost.TrayApp{
+				BundleID: app.BundleID, Name: app.Name, Path: app.Path,
+				Pinned: slices.Contains(c.pinnedApps, app.BundleID),
+			})
+		}
+	}
+	c.mu.Unlock()
+	c.host.SetTrayState(state)
 }
 
 func (c *Controller) signalWindows() {
@@ -337,7 +394,7 @@ func (c *Controller) windowCallbacks() winhost.Callbacks {
 		},
 		OnResize: func(id uint32, pid int32, width, height int) {
 			c.withOpenWindow(id, pid, false, func(s *bridge.Session) error {
-				return s.ResizeWindow(context.Background(), id, pid, width, height)
+				return s.ResizeWindow(context.Background(), id, pid, width, height, c.host.WindowScaleMilli(id))
 			})
 		},
 		OnClose: func(id uint32, pid int32, byUser bool) {
@@ -345,11 +402,58 @@ func (c *Controller) windowCallbacks() winhost.Callbacks {
 				c.withOpenWindow(id, pid, false, func(s *bridge.Session) error {
 					err := c.closeWindowInGuest(context.Background(), s, id, pid)
 					if err != nil {
-						return errors.Join(err, c.restoreNativeWindow(s, id, pid))
+						message := err.Error()
+						if strings.Contains(message, "window_still_open") ||
+							!(strings.Contains(message, "window_control_failed") ||
+								strings.Contains(message, "window_control_unavailable") ||
+								strings.Contains(message, "close_failed")) {
+							return errors.Join(err, c.restoreNativeWindow(s, id, pid))
+						}
 					}
 					return c.withdraw(context.Background(), s, id, pid)
 				})
 			}
+		},
+		OnRetract: func(id uint32, pid int32) {
+			c.withOpenWindow(id, pid, false, func(s *bridge.Session) error {
+				return c.withdraw(context.Background(), s, id, pid)
+			})
+		},
+		OnRetractAll: c.retractAll,
+		OnTrayOpenWindow: func(id uint32, pid int32) {
+			c.mu.Lock()
+			s, closed := c.session, c.closed
+			entry, open := c.open[id]
+			c.mu.Unlock()
+			if s == nil || closed {
+				return
+			}
+			if open && entry.spec.PID == pid {
+				report(c.host.BringToFront(id))
+				return
+			}
+			go func() { report(c.openWindow(context.Background(), s, id, pid)) }()
+		},
+		OnTrayLaunchApp: func(bundleID, path string) {
+			go func() {
+				result, err := c.launch(context.Background(), launchArgs{BundleID: bundleID, Path: path, AutoPopOut: true})
+				if message, ok := result["popOutError"].(string); ok {
+					err = errors.New(message)
+				}
+				report(err)
+			}()
+		},
+		OnTrayToggleVMWindow: func() {
+			c.mu.Lock()
+			if c.closed {
+				c.mu.Unlock()
+				return
+			}
+			hide := !c.vmHidden
+			c.vmManualHidden = &hide
+			c.syncVMWindow()
+			c.mu.Unlock()
+			c.syncTrayState()
 		},
 		OnMouse: func(ev protocol.MouseEvent) {
 			if ev.Kind == "down" {
@@ -541,7 +645,11 @@ func (c *Controller) restoreNativeWindow(s *bridge.Session, id uint32, pid int32
 	c.syncVMWindow()
 	c.mu.Unlock()
 	c.frameMu.Unlock()
-	return c.subscribeWindow(context.Background(), s, id, pid, entry.root)
+	err := c.subscribeWindow(context.Background(), s, id, pid, entry.root)
+	if err != nil {
+		c.syncTrayState()
+	}
+	return err
 }
 
 func (c *Controller) followWindows() {
@@ -738,7 +846,7 @@ func (c *Controller) subscribeWindow(ctx context.Context, s *bridge.Session, id 
 			return err
 		}
 	}
-	_, err := s.SubscribeWindow(ctx, id, pid)
+	_, err := s.SubscribeWindow(ctx, id, pid, c.host.WindowScaleMilli(id))
 	c.frameMu.Lock()
 	c.mu.Lock()
 	frame, buffered := c.pendingFrames[id]
@@ -781,6 +889,7 @@ func (c *Controller) subscribeWindow(ctx context.Context, s *bridge.Session, id 
 		}
 		return errors.Join(err, c.host.CloseWindow(id))
 	}
+	c.syncTrayState()
 	return nil
 }
 
@@ -799,6 +908,7 @@ func (c *Controller) removeWindow(ctx context.Context, s *bridge.Session, id uin
 	c.syncVMWindow()
 	c.mu.Unlock()
 	c.frameMu.Unlock()
+	c.syncTrayState()
 	return s.UnsubscribeWindow(ctx, id)
 }
 
@@ -836,6 +946,30 @@ func (c *Controller) withdrawWindow(ctx context.Context, s *bridge.Session, id u
 		err = errors.Join(err, c.removeWindow(ctx, s, followerID))
 	}
 	return err
+}
+
+func (c *Controller) retractAll() {
+	c.windowOps.Lock()
+	defer c.windowOps.Unlock()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	s, ids := c.session, c.openIDs()
+	for id, entry := range c.open {
+		c.dismissed[id] = entry.spec.PID
+	}
+	c.mu.Unlock()
+
+	for _, id := range ids {
+		report(c.removeWindow(context.Background(), s, id))
+	}
+	c.mu.Lock()
+	c.vmManualHidden = nil
+	c.syncVMWindow()
+	c.mu.Unlock()
+	c.syncTrayState()
 }
 
 func (c *Controller) openIDs() []uint32 {

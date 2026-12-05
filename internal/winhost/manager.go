@@ -1,6 +1,9 @@
 package winhost
 
 import (
+	"cmp"
+	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/reiasu2/reims-coherence/internal/protocol"
@@ -31,13 +34,41 @@ type WindowSpec struct {
 }
 
 type Callbacks struct {
-	OnFocus    func(windowID uint32, pid int32)
-	OnResize   func(windowID uint32, pid int32, width, height int)
-	OnClose    func(windowID uint32, pid int32, byUser bool)
-	OnMouse    func(ev protocol.MouseEvent)
-	OnKey      func(ev protocol.KeyEvent)
-	OnText     func(ev protocol.TextEvent)
-	OnFileDrop func(windowID uint32, pid int32, paths []string)
+	OnFocus              func(windowID uint32, pid int32)
+	OnResize             func(windowID uint32, pid int32, width, height int)
+	OnClose              func(windowID uint32, pid int32, byUser bool)
+	OnMouse              func(ev protocol.MouseEvent)
+	OnKey                func(ev protocol.KeyEvent)
+	OnText               func(ev protocol.TextEvent)
+	OnFileDrop           func(windowID uint32, pid int32, paths []string)
+	OnRetract            func(windowID uint32, pid int32)
+	OnRetractAll         func()
+	OnTrayOpenWindow     func(windowID uint32, pid int32)
+	OnTrayLaunchApp      func(bundleID, path string)
+	OnTrayToggleVMWindow func()
+}
+
+type TrayWindow struct {
+	ID      uint32
+	PID     int32
+	AppName string
+	Title   string
+	Open    bool
+}
+
+type TrayApp struct {
+	BundleID string
+	Name     string
+	Path     string
+	Pinned   bool
+}
+
+type TrayState struct {
+	Enabled        bool
+	Connected      bool
+	VMWindowHidden bool
+	Windows        []TrayWindow
+	Apps           []TrayApp
 }
 
 type Manager interface {
@@ -46,10 +77,115 @@ type Manager interface {
 	PushFrame(frame protocol.FramePacket) error
 	CloseWindow(windowID uint32) error
 	HasWindow(windowID uint32) bool
+	WindowScaleMilli(windowID uint32) int
 	OpenWindowIDs() []uint32
 	SetPreferences(prefs protocol.Preferences)
 	SetCursor(name string)
+	SetTrayState(TrayState)
+	BringToFront(windowID uint32) error
 	Close() error
+}
+
+type trayAction uint8
+
+const (
+	trayFocus trayAction = iota + 1
+	trayRetract
+	trayOpen
+	trayLaunch
+	trayToggleVM
+	trayRetractAll
+)
+
+type trayMenuItem struct {
+	label    string
+	disabled bool
+	action   trayAction
+	window   TrayWindow
+	app      TrayApp
+	children []trayMenuItem
+}
+
+func (state TrayState) status() string {
+	if !state.Connected {
+		return "macOS 应用融合 · 未连接"
+	}
+	count := 0
+	for _, window := range state.Windows {
+		if window.Open {
+			count++
+		}
+	}
+	return fmt.Sprintf("macOS 应用融合 · 已连接 (%d 个融合窗)", count)
+}
+
+func (w TrayWindow) label() string {
+	switch {
+	case w.AppName == "" && w.Title == "":
+		return fmt.Sprintf("窗口 %d", w.ID)
+	case w.AppName == "":
+		return w.Title
+	case w.Title == "", w.Title == w.AppName:
+		return w.AppName
+	default:
+		return w.AppName + " — " + w.Title
+	}
+}
+
+func (state TrayState) menuItems() []trayMenuItem {
+	items := []trayMenuItem{{label: state.status(), disabled: true}, {}}
+	var retract, background []trayMenuItem
+	if state.Connected {
+		for _, window := range state.Windows {
+			label := window.label()
+			if window.Open {
+				items = append(items, trayMenuItem{label: "● " + label, action: trayFocus, window: window})
+				retract = append(retract, trayMenuItem{label: label, action: trayRetract, window: window})
+				continue
+			}
+			background = append(background, trayMenuItem{label: label, action: trayOpen, window: window})
+		}
+		if len(retract) > 0 {
+			items = append(items, trayMenuItem{label: "收回融合窗口", children: retract})
+		}
+		if len(background) > 5 {
+			items = append(items, trayMenuItem{label: "弹出后台窗口", children: background})
+		} else {
+			for _, item := range background {
+				item.label = "↗ 弹出: " + item.label
+				items = append(items, item)
+			}
+		}
+		apps := slices.Clone(state.Apps)
+		slices.SortStableFunc(apps, func(a, b TrayApp) int {
+			if a.Pinned != b.Pinned {
+				if a.Pinned {
+					return -1
+				}
+				return 1
+			}
+			return cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+		})
+		var launch []trayMenuItem
+		for i, app := range apps[:min(30, len(apps))] {
+			if i > 0 && apps[i-1].Pinned && !app.Pinned {
+				launch = append(launch, trayMenuItem{})
+			}
+			launch = append(launch, trayMenuItem{label: app.Name, action: trayLaunch, app: app})
+		}
+		if len(launch) > 0 {
+			items = append(items, trayMenuItem{label: "启动 macOS 应用", children: launch})
+		}
+	}
+	if len(items) > 2 {
+		items = append(items, trayMenuItem{})
+	}
+	vmLabel := "隐藏虚拟机主窗口"
+	if state.VMWindowHidden {
+		vmLabel = "显示虚拟机主窗口"
+	}
+	return append(items, trayMenuItem{label: vmLabel, action: trayToggleVM},
+		trayMenuItem{label: "收回全部融合窗口", action: trayRetractAll, disabled: len(retract) == 0})
 }
 
 func windowAppUserModelID(bundleID, appName string) string {

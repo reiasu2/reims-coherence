@@ -36,7 +36,7 @@ private struct AgentConfig: Decodable, Sendable {
 
 @main
 struct AgentMain {
-    static let version = "0.1.15"
+    static let version = "0.1.16"
 
     @MainActor
     static func main() {

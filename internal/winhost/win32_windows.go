@@ -76,9 +76,13 @@ var (
 	getMonitorInfo    = user32.NewProc("GetMonitorInfoW")
 
 	setForegroundWindow = user32.NewProc("SetForegroundWindow")
+	getSystemMenu       = user32.NewProc("GetSystemMenu")
+	appendMenu          = user32.NewProc("AppendMenuW")
 
 	createIconFromResourceEx = user32.NewProc("CreateIconFromResourceEx")
 	destroyIcon              = user32.NewProc("DestroyIcon")
+
+	setDIBitsToDevice = gdi32.NewProc("SetDIBitsToDevice")
 )
 
 const (
@@ -91,6 +95,7 @@ const (
 	wsMinimize         = 0x20000000
 	wsMaximize         = 0x01000000
 	wsThickFrame       = 0x00040000
+	wsSysMenu          = 0x00080000
 	wsMinimizeBox      = 0x00020000
 	wsMaximizeBox      = 0x00010000
 	wsOverlappedWindow = 0x00cf0000
@@ -110,6 +115,7 @@ const (
 	swpShowWindow   = 0x0040
 	swpHideWindow   = 0x0080
 
+	wmNull           = 0x0000
 	wmMove           = 0x0003
 	wmSize           = 0x0005
 	wmSetFocus       = 0x0007
@@ -119,6 +125,7 @@ const (
 	wmErase          = 0x0014
 	wmSetCursor      = 0x0020
 	wmMouseActivate  = 0x0021
+	wmContextMenu    = 0x007b
 	wmGetIcon        = 0x007f
 	wmSetIcon        = 0x0080
 	wmNCCalcSize     = 0x0083
@@ -133,6 +140,7 @@ const (
 	wmSysKeyDown     = 0x0104
 	wmSysKeyUp       = 0x0105
 	wmSysChar        = 0x0106
+	wmSysCommand     = 0x0112
 	wmIMEChar        = 0x0286
 	wmMouseMove      = 0x0200
 	wmLeftDown       = 0x0201
@@ -264,9 +272,19 @@ var registerWindowClass = sync.OnceValues(func() (windowClass, error) {
 })
 
 func windowProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
-	if message == wmRun {
-		if entry, ok := dispatchers.Load(hwnd); ok {
-			entry.(*windowsManager).dispatch()
+	if entry, ok := dispatchers.Load(hwnd); ok {
+		m := entry.(*windowsManager)
+		switch message {
+		case wmRun:
+			m.dispatch()
+			return 0
+		case wmTray:
+			m.trayMessage(wParam, lParam)
+			return 0
+		}
+		if m.taskbarCreated != 0 && message == m.taskbarCreated {
+			m.trayAdded, m.trayTip = false, ""
+			m.refreshTray()
 			return 0
 		}
 	}
@@ -275,4 +293,15 @@ func windowProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	}
 	result, _, _ := defWindowProc.Call(hwnd, uintptr(message), wParam, lParam)
 	return result
+}
+
+func appendMenuItem(menu, flags, id uintptr, label string) error {
+	var title *uint16
+	if label != "" {
+		title = syscall.StringToUTF16Ptr(label)
+	}
+	if ok, _, err := appendMenu.Call(menu, flags, id, uintptr(unsafe.Pointer(title))); ok == 0 {
+		return fmt.Errorf("append menu item %q: %w", label, err)
+	}
+	return nil
 }

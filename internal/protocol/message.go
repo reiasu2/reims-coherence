@@ -99,12 +99,13 @@ type PressMenuItem struct {
 }
 
 type SubscribeWindow struct {
-	RequestID    string `json:"requestId"`
-	WindowID     uint32 `json:"windowId"`
-	PID          int32  `json:"pid"`
-	FollowPopups bool   `json:"followPopups"`
-	MaxFPS       int    `json:"maxFps"`
-	Format       string `json:"format"`
+	RequestID        string `json:"requestId"`
+	WindowID         uint32 `json:"windowId"`
+	PID              int32  `json:"pid"`
+	FollowPopups     bool   `json:"followPopups"`
+	MaxFPS           int    `json:"maxFps"`
+	Format           string `json:"format"`
+	TargetScaleMilli int    `json:"targetScaleMilli,omitempty"`
 }
 
 type UnsubscribeWindow struct {
@@ -117,10 +118,11 @@ type FocusWindow struct {
 }
 
 type ResizeWindow struct {
-	WindowID uint32 `json:"windowId"`
-	PID      int32  `json:"pid"`
-	Width    int    `json:"width"`
-	Height   int    `json:"height"`
+	WindowID         uint32 `json:"windowId"`
+	PID              int32  `json:"pid"`
+	Width            int    `json:"width"`
+	Height           int    `json:"height"`
+	TargetScaleMilli int    `json:"targetScaleMilli,omitempty"`
 }
 
 type CloseWindow struct {

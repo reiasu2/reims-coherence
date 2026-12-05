@@ -92,12 +92,12 @@ func runWICDecoder(requests <-chan wicRequest, ready chan<- bool) {
 	ready <- true
 
 	for req := range requests {
-		pixels, err := factory.decodeJPEG(req.payload, req.width, req.height)
+		pixels, err := factory.decodeImage(req.payload, req.width, req.height)
 		req.result <- wicResult{pixels: pixels, err: err}
 	}
 }
 
-func decodeJPEGWithWIC(payload []byte, expectedW, expectedH int) ([]byte, bool, error) {
+func decodeImageWithWIC(payload []byte, expectedW, expectedH int) ([]byte, bool, error) {
 	// On arm64, SyscallN cannot pass Initialize's double in a floating-point register.
 	if runtime.GOARCH == "arm64" {
 		return nil, false, nil
@@ -113,10 +113,10 @@ func decodeJPEGWithWIC(payload []byte, expectedW, expectedH int) ([]byte, bool, 
 }
 
 func wicError(operation string, hr uintptr) error {
-	return fmt.Errorf("decode JPEG with WIC: %s failed (HRESULT 0x%08x)", operation, uint32(hr))
+	return fmt.Errorf("decode image with WIC: %s failed (HRESULT 0x%08x)", operation, uint32(hr))
 }
 
-func (factory *wicObject) decodeJPEG(payload []byte, expectedW, expectedH int) ([]byte, error) {
+func (factory *wicObject) decodeImage(payload []byte, expectedW, expectedH int) ([]byte, error) {
 	// WIC retains the memory pointer until the stream is released.
 	var pin runtime.Pinner
 	pin.Pin(&payload[0])

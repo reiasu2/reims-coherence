@@ -319,6 +319,9 @@ function createMockDocument() {
   make('pref-desktop-shortcuts', 'input');
   make('pref-file-drop', 'input');
   make('pref-file-drop-desc', 'div', 'settingFileDropDesc');
+  make('pref-tray-icon', 'input');
+  make('pref-tray-icon-label', 'label', 'settingTrayIcon');
+  make('pref-tray-icon-desc', 'div', 'settingTrayIconDesc');
   make('settings-stage-manager-title', 'span', 'settingsStageManagerTitle');
   make('settings-stage-manager-desc', 'div', 'settingsStageManagerDesc');
   make('settings-tip-resize-label', 'span', 'settingsTipWindowResizeLabel');
@@ -327,6 +330,8 @@ function createMockDocument() {
   make('settings-tip-ime-desc', 'span', 'settingsTipImeDesc');
   make('settings-tip-win-label', 'span', 'settingsTipWinKeyLabel');
   make('settings-tip-win-desc', 'span', 'settingsTipWinKeyDesc');
+  make('settings-tip-retract-label', 'span', 'settingsTipQuickRetractLabel');
+  make('settings-tip-retract-desc', 'span', 'settingsTipQuickRetractDesc');
 
   return {
     documentElement: rootEl,
@@ -2662,6 +2667,116 @@ test('drop-notice-banner shows skipped/failed notices, dismisses per ts, reappea
   assert.equal(doc.getElementById('settings-tip-resize-label').textContent, 'Window Resize');
   assert.equal(doc.getElementById('settings-tip-ime-label').textContent, 'Chinese / CJK IME');
   assert.match(doc.getElementById('settings-tip-win-desc').textContent, /Win\+L/);
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('trayIconEnabled defaults to false, handles legacy preferences, toggles via settings-update, rolls back on error, and renders zh-CN/en-US copy', async () => {
+  assert.equal(panel.DEFAULT_PREFERENCES.trayIconEnabled, false);
+  assert.equal(panel.normalizePreferences({}).trayIconEnabled, false);
+  assert.equal(panel.normalizePreferences({ windowStyle: 'native', ctrlToCmd: true }).trayIconEnabled, false);
+  assert.equal(panel.normalizePreferences({ trayIconEnabled: true }).trayIconEnabled, true);
+  assert.equal(panel.normalizePreferences({ trayIconEnabled: 1 }).trayIconEnabled, true);
+  assert.equal(panel.normalizePreferences({ trayIconEnabled: 0 }).trayIconEnabled, false);
+
+  const doc = createMockDocument();
+  let prefs = {
+    windowStyle: 'native',
+    inputMode: 'host_ime',
+    ctrlToCmd: true,
+    // Legacy config without trayIconEnabled field
+  };
+  let failNextUpdate = false;
+  const updateCalls = [];
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN', dir: 'ltr' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command, args }) => {
+      if (command === 'status') return sampleConnectedStatus({ preferences: prefs });
+      if (command === 'apps-list') return { connected: true, apps: [], pinnedBundleIds: [], customApps: [] };
+      if (command === 'windows-list') return { connected: true, activePid: 0, windows: [], openWindowIds: [] };
+      if (command === 'settings-update') {
+        updateCalls.push(args);
+        if (failNextUpdate) {
+          failNextUpdate = false;
+          throw new Error('failed to save trayIconEnabled');
+        }
+        prefs = { ...prefs, ...args };
+        return { preferences: prefs };
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+  ctrl.setActiveTab('settings');
+
+  const trayIconToggle = doc.getElementById('pref-tray-icon');
+  assert.equal(ctrl.getState().preferences.trayIconEnabled, false);
+  assert.equal(trayIconToggle.checked, false);
+  assert.equal(trayIconToggle.disabled, false);
+
+  // Verify zh-CN copy for tray icon setting and quick retract tip
+  assert.equal(doc.getElementById('pref-tray-icon-label').textContent, 'Windows 系统托盘快捷入口');
+  assert.equal(
+    doc.getElementById('pref-tray-icon-desc').textContent,
+    '在任务栏右下角显示托盘图标，可随时弹出后台 macOS 窗口、启动应用、显隐虚拟机主窗或一键收回全部融合窗口。',
+  );
+  assert.equal(doc.getElementById('settings-tip-retract-label').textContent, '快捷收回');
+  assert.equal(
+    doc.getElementById('settings-tip-retract-desc').textContent,
+    '在 Windows 任务栏右键任意融合窗口（或按 Alt+Space）可直接选择「收回此窗口到虚拟机」或「收回全部融合窗口」，无需切回插件面板。',
+  );
+
+  // Toggle on -> invokes settings-update with { trayIconEnabled: true }
+  trayIconToggle.checked = true;
+  trayIconToggle.dispatchEvent('change', { target: trayIconToggle });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(updateCalls[0], { trayIconEnabled: true });
+  assert.equal(ctrl.getState().preferences.trayIconEnabled, true);
+  assert.equal(trayIconToggle.checked, true);
+
+  // Toggle off when backend fails -> rolls back to true and shows error banner
+  failNextUpdate = true;
+  trayIconToggle.checked = false;
+  trayIconToggle.dispatchEvent('change', { target: trayIconToggle });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(updateCalls[1], { trayIconEnabled: false });
+  assert.equal(ctrl.getState().preferences.trayIconEnabled, true);
+  assert.equal(trayIconToggle.checked, true);
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), false);
+  assert.equal(doc.getElementById('error-banner-text').textContent, 'failed to save trayIconEnabled');
+
+  // Retry succeeds and persists trayIconEnabled: false
+  await ctrl.retryLastAction();
+  assert.deepEqual(updateCalls[2], { trayIconEnabled: false });
+  assert.equal(ctrl.getState().preferences.trayIconEnabled, false);
+  assert.equal(trayIconToggle.checked, false);
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), true);
+
+  // Switch to en-US and verify bilingual copy
+  host.dispatchFromHost({
+    type: 'reims:event',
+    event: 'locale.changed',
+    data: { locale: 'en-US', dir: 'ltr' },
+  });
+  assert.equal(doc.getElementById('pref-tray-icon-label').textContent, 'Windows System Tray Menu');
+  assert.equal(
+    doc.getElementById('pref-tray-icon-desc').textContent,
+    'Show a Windows tray icon to pop out background macOS windows, launch apps, toggle the VM window, or retract all Coherence windows.',
+  );
+  assert.equal(doc.getElementById('settings-tip-retract-label').textContent, 'Quick Retract');
+  assert.equal(
+    doc.getElementById('settings-tip-retract-desc').textContent,
+    'Right-click any Coherence window on the Windows taskbar (or press Alt+Space) to retract it or retract all windows without returning to this panel.',
+  );
 
   ctrl.destroy();
   host.bridge.destroy();

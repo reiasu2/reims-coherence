@@ -17,6 +17,7 @@
     autoHideVMWindow: false,
     desktopShortcutsEnabled: false,
     fileDropEnabled: false,
+    trayIconEnabled: false,
   };
 
   const BASE64_RE = /^[A-Za-z0-9+/=\s]+$/;
@@ -165,6 +166,8 @@
       settingDesktopShortcutsDesc: '开启后可在「应用库」为任意 macOS 应用一键创建带真实图标的 Windows 桌面快捷方式，双击即可直接启动并弹出窗口。',
       settingFileDrop: '支持拖放 Windows 文件到融合窗口',
       settingFileDropDesc: '从 Windows 拖入普通文件到融合窗口并自动粘贴（单批最多 10 个，单文件 ≤ 32 MiB，暂不支持文件夹）。',
+      settingTrayIcon: 'Windows 系统托盘快捷入口',
+      settingTrayIconDesc: '在任务栏右下角显示托盘图标，可随时弹出后台 macOS 窗口、启动应用、显隐虚拟机主窗或一键收回全部融合窗口。',
       settingsSaving: '正在保存…',
       settingsSaved: '已保存',
       settingsStageManagerTitle: '多窗口与 macOS 台前调度说明',
@@ -175,6 +178,8 @@
       settingsTipImeDesc: '宿主机输入法（host_ime）下候选框位于融合窗角落，如需候选框跟随光标可切换为「纯键位透传」模式。',
       settingsTipWinKeyLabel: 'Win → Cmd',
       settingsTipWinKeyDesc: 'Win+L（锁屏）等系统保留快捷键仍由 Windows 接管，无法映射。',
+      settingsTipQuickRetractLabel: '快捷收回',
+      settingsTipQuickRetractDesc: '在 Windows 任务栏右键任意融合窗口（或按 Alt+Space）可直接选择「收回此窗口到虚拟机」或「收回全部融合窗口」，无需切回插件面板。',
     },
     'en-US': {
       title: 'macOS Coherence',
@@ -319,6 +324,8 @@
       settingDesktopShortcutsDesc: 'Show a one-click button on Apps cards to create Windows Desktop shortcuts (.lnk) with native macOS app icons.',
       settingFileDrop: 'Drop Windows files into Coherence windows',
       settingFileDropDesc: 'Drop regular Windows files into Coherence windows to save and paste (up to 10 files, 32 MiB each; folders not supported).',
+      settingTrayIcon: 'Windows System Tray Menu',
+      settingTrayIconDesc: 'Show a Windows tray icon to pop out background macOS windows, launch apps, toggle the VM window, or retract all Coherence windows.',
       settingsSaving: 'Saving…',
       settingsSaved: 'Saved',
       settingsStageManagerTitle: 'Multi-window & macOS Stage Manager',
@@ -329,6 +336,8 @@
       settingsTipImeDesc: 'In Windows Local IME (host_ime) mode the candidate box appears near the window corner; switch to Raw Key Passthrough for cursor-following candidates.',
       settingsTipWinKeyLabel: 'Win → Cmd',
       settingsTipWinKeyDesc: 'System-reserved shortcuts such as Win+L (Lock) remain handled by Windows and cannot be remapped.',
+      settingsTipQuickRetractLabel: 'Quick Retract',
+      settingsTipQuickRetractDesc: 'Right-click any Coherence window on the Windows taskbar (or press Alt+Space) to retract it or retract all windows without returning to this panel.',
     },
   };
 
@@ -364,6 +373,7 @@
       autoHideVMWindow: prefs.autoHideVMWindow !== undefined ? Boolean(prefs.autoHideVMWindow) : DEFAULT_PREFERENCES.autoHideVMWindow,
       desktopShortcutsEnabled: prefs.desktopShortcutsEnabled !== undefined ? Boolean(prefs.desktopShortcutsEnabled) : DEFAULT_PREFERENCES.desktopShortcutsEnabled,
       fileDropEnabled: prefs.fileDropEnabled !== undefined ? Boolean(prefs.fileDropEnabled) : DEFAULT_PREFERENCES.fileDropEnabled,
+      trayIconEnabled: prefs.trayIconEnabled !== undefined ? Boolean(prefs.trayIconEnabled) : DEFAULT_PREFERENCES.trayIconEnabled,
     };
   }
 
@@ -2645,6 +2655,12 @@
         fileDropToggle.checked = Boolean(state.preferences.fileDropEnabled);
         fileDropToggle.disabled = state.savingSettings;
       }
+
+      const trayIconToggle = el('pref-tray-icon');
+      if (trayIconToggle) {
+        trayIconToggle.checked = Boolean(state.preferences.trayIconEnabled);
+        trayIconToggle.disabled = state.savingSettings;
+      }
     }
 
     function bindDOM() {
@@ -2757,6 +2773,12 @@
         const fileDropToggle = el('pref-file-drop');
         const checked = Boolean(e && e.target ? e.target.checked : (fileDropToggle && fileDropToggle.checked));
         void updateSettings({ fileDropEnabled: checked });
+      });
+
+      on('pref-tray-icon', 'change', (e) => {
+        const trayIconToggle = el('pref-tray-icon');
+        const checked = Boolean(e && e.target ? e.target.checked : (trayIconToggle && trayIconToggle.checked));
+        void updateSettings({ trayIconEnabled: checked });
       });
     }
 

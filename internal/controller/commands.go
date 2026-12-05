@@ -339,6 +339,7 @@ func (c *Controller) updateApps(command string, raw json.RawMessage) (fields, er
 		if strings.TrimSpace(args.BundleID) == "" {
 			return nil, errors.New("bundleId is required")
 		}
+		c.mu.Lock()
 		state, err := c.store.UpdateState(func(s *store.State) error {
 			if args.Pinned {
 				if !slices.Contains(s.PinnedBundleIDs, args.BundleID) {
@@ -349,6 +350,13 @@ func (c *Controller) updateApps(command string, raw json.RawMessage) (fields, er
 			}
 			return nil
 		})
+		if err == nil {
+			c.pinnedApps = state.PinnedBundleIDs
+		}
+		c.mu.Unlock()
+		if err == nil {
+			c.syncTrayState()
+		}
 		return fields{"pinnedBundleIds": state.PinnedBundleIDs}, err
 	case "apps-custom-save":
 		app, err := decodeArgs[protocol.CustomApp](raw)
@@ -461,6 +469,7 @@ func (c *Controller) updateSettings(raw json.RawMessage) (fields, error) {
 		AutoHideVMWindow        *bool `json:"autoHideVMWindow"`
 		DesktopShortcutsEnabled *bool `json:"desktopShortcutsEnabled"`
 		FileDropEnabled         *bool `json:"fileDropEnabled"`
+		TrayIconEnabled         *bool `json:"trayIconEnabled"`
 	}](raw)
 	if err != nil {
 		return nil, err
@@ -495,6 +504,9 @@ func (c *Controller) updateSettings(raw json.RawMessage) (fields, error) {
 		if args.FileDropEnabled != nil {
 			s.Preferences.FileDropEnabled = *args.FileDropEnabled
 		}
+		if args.TrayIconEnabled != nil {
+			s.Preferences.TrayIconEnabled = *args.TrayIconEnabled
+		}
 		return nil
 	})
 	if err != nil {
@@ -507,6 +519,7 @@ func (c *Controller) updateSettings(raw json.RawMessage) (fields, error) {
 	c.mu.Unlock()
 	if !closed {
 		c.host.SetPreferences(state.Preferences)
+		c.syncTrayState()
 	}
 	return fields{"preferences": state.Preferences}, nil
 }

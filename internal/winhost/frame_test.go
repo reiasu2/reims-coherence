@@ -124,7 +124,7 @@ func TestDecodeFrameJPEGColorChannels(t *testing.T) {
 		t.Fatalf("reference JPEG decoded as %T, want *image.YCbCr", reference)
 	}
 	// These exact values exercise the Go fallback's chroma upsampling.
-	b, err := decodeFrameWithJPEG(protocol.FramePacket{
+	b, err := decodeFrameWithImageDecoder(protocol.FramePacket{
 		Width: 49, Height: 19, ScaleMilli: 1000, Format: protocol.FrameFormatJPEG, Payload: payload.Bytes(),
 	}, func([]byte, int, int) ([]byte, bool, error) {
 		return nil, false, nil
@@ -152,6 +152,32 @@ func TestDecodeFrameJPEGColorChannels(t *testing.T) {
 	}
 }
 
+func TestDecodeFramePNGWithWIC(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(0, 0, 1, 2))
+	img.SetNRGBA(0, 0, color.NRGBA{R: 240, G: 30, B: 10, A: 255})
+	img.SetNRGBA(0, 1, color.NRGBA{R: 20, G: 180, B: 200, A: 127})
+	var payload bytes.Buffer
+	if err := png.Encode(&payload, img); err != nil {
+		t.Fatal(err)
+	}
+	native, available, err := decodeImageWithWIC(payload.Bytes(), 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := runtime.GOOS == "windows" && runtime.GOARCH != "arm64"; available != want {
+		t.Fatalf("WIC available = %v, want %v", available, want)
+	}
+	if !available {
+		return
+	}
+	if want := []byte{10, 30, 240, 255, 200, 180, 20, 127}; !bytes.Equal(native, want) {
+		t.Errorf("WIC PNG pixels = %v, want %v", native, want)
+	}
+	if _, _, err := decodeImageWithWIC(payload.Bytes(), 2, 1); err == nil || !strings.Contains(err.Error(), "do not match frame") {
+		t.Errorf("WIC PNG size mismatch: %v", err)
+	}
+}
+
 func TestDecodeFrameJPEGWithWIC(t *testing.T) {
 	const width, height = 65, 33
 	img := image.NewYCbCr(image.Rect(0, 0, width, height), image.YCbCrSubsampleRatio420)
@@ -171,7 +197,7 @@ func TestDecodeFrameJPEGWithWIC(t *testing.T) {
 	frame := protocol.FramePacket{
 		Width: width, Height: height, ScaleMilli: 2000, Format: protocol.FrameFormatJPEG, Payload: payload.Bytes(),
 	}
-	native, available, err := decodeJPEGWithWIC(frame.Payload, width, height)
+	native, available, err := decodeImageWithWIC(frame.Payload, width, height)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,10 +219,10 @@ func TestDecodeFrameJPEGWithWIC(t *testing.T) {
 				t.Fatalf("pixel %d channel %d = %d, want %d", i/4, i%4, channel, want[i])
 			}
 		}
-		if _, _, err := decodeJPEGWithWIC(frame.Payload, width+1, height); err == nil || !strings.Contains(err.Error(), "do not match frame") {
+		if _, _, err := decodeImageWithWIC(frame.Payload, width+1, height); err == nil || !strings.Contains(err.Error(), "do not match frame") {
 			t.Errorf("WIC size mismatch: %v", err)
 		}
-		if _, _, err := decodeJPEGWithWIC(frame.Payload[:2], width, height); err == nil {
+		if _, _, err := decodeImageWithWIC(frame.Payload[:2], width, height); err == nil {
 			t.Error("WIC accepted a truncated JPEG header")
 		}
 		want = native

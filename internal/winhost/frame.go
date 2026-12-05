@@ -31,10 +31,10 @@ func checkFrameDimensions(width, height uint64) error {
 }
 
 func decodeFrame(frame protocol.FramePacket) (bitmap, error) {
-	return decodeFrameWithJPEG(frame, decodeJPEGWithWIC)
+	return decodeFrameWithImageDecoder(frame, decodeImageWithWIC)
 }
 
-func decodeFrameWithJPEG(frame protocol.FramePacket, nativeJPEG func([]byte, int, int) ([]byte, bool, error)) (bitmap, error) {
+func decodeFrameWithImageDecoder(frame protocol.FramePacket, nativeDecode func([]byte, int, int) ([]byte, bool, error)) (bitmap, error) {
 	if err := checkFrameDimensions(uint64(frame.Width), uint64(frame.Height)); err != nil {
 		return bitmap{}, err
 	}
@@ -69,9 +69,9 @@ func decodeFrameWithJPEG(frame protocol.FramePacket, nativeJPEG func([]byte, int
 	case protocol.FrameFormatPNG, protocol.FrameFormatJPEG:
 		decode, decodeConfig := png.Decode, png.DecodeConfig
 		if frame.Format == protocol.FrameFormatJPEG {
-			// Validate the encoded dimensions before the decoder can allocate its image.
 			decode, decodeConfig = jpeg.Decode, jpeg.DecodeConfig
 		}
+		// Validate the encoded dimensions before either decoder can allocate its image.
 		reader := bytes.NewReader(frame.Payload)
 		config, err := decodeConfig(reader)
 		if err != nil {
@@ -83,15 +83,13 @@ func decodeFrameWithJPEG(frame protocol.FramePacket, nativeJPEG func([]byte, int
 		if config.Width != b.width || config.Height != b.height {
 			return bitmap{}, fmt.Errorf("image dimensions %dx%d do not match frame %dx%d", config.Width, config.Height, b.width, b.height)
 		}
-		if frame.Format == protocol.FrameFormatJPEG {
-			pixels, available, err := nativeJPEG(frame.Payload, b.width, b.height)
-			if err != nil {
-				return bitmap{}, err
-			}
-			if available {
-				b.pixels = pixels
-				break
-			}
+		pixels, available, err := nativeDecode(frame.Payload, b.width, b.height)
+		if err != nil {
+			return bitmap{}, err
+		}
+		if available {
+			b.pixels = pixels
+			break
 		}
 		reader.Reset(frame.Payload)
 		img, err := decode(reader)

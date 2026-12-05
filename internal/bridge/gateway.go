@@ -392,6 +392,7 @@ func (g *Gateway) disconnect(s *Session) {
 }
 
 func (g *Gateway) dispatch(s *Session, op ws.Opcode, raw []byte) {
+	s.noteActivity()
 	if op == ws.Binary {
 		frame, err := protocol.DecodeFrame(raw)
 		if err != nil {

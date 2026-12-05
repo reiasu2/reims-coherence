@@ -25,18 +25,26 @@ type Session struct {
 	done   chan struct{}
 	since  time.Time
 
-	stopOnce sync.Once
-	writeMu  sync.Mutex
-	nextID   atomic.Uint64
-	mu       sync.Mutex
-	pending  map[string]chan protocol.Message
+	stopOnce     sync.Once
+	writeMu      sync.Mutex
+	nextID       atomic.Uint64
+	lastActivity atomic.Int64
+	mu           sync.Mutex
+	pending      map[string]chan protocol.Message
 }
 
 func newSession(socket *ws.Conn, conn net.Conn) *Session {
-	return &Session{
-		socket: socket, conn: conn, done: make(chan struct{}), since: time.Now().UTC(),
+	now := time.Now()
+	s := &Session{
+		socket: socket, conn: conn, done: make(chan struct{}), since: now.UTC(),
 		pending: make(map[string]chan protocol.Message),
 	}
+	s.lastActivity.Store(now.UnixNano())
+	return s
+}
+
+func (s *Session) noteActivity() {
+	s.lastActivity.Store(time.Now().UnixNano())
 }
 
 func (s *Session) ConnectedSince() time.Time { return s.since }
@@ -60,15 +68,29 @@ func (s *Session) stop(code uint16) {
 func (s *Session) heartbeat() {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
+	missed := 0
 	for {
 		select {
 		case <-s.done:
 			return
 		case <-ticker.C:
-			if err := s.SendPing(context.Background()); err != nil {
-				s.stop(1001)
-				return
+			if time.Since(time.Unix(0, s.lastActivity.Load())) < 10*time.Second {
+				missed = 0
+				continue
 			}
+			if err := s.SendPing(context.Background()); err != nil {
+				if time.Since(time.Unix(0, s.lastActivity.Load())) < 10*time.Second {
+					missed = 0
+					continue
+				}
+				missed++
+				if missed >= 2 {
+					s.stop(1001)
+					return
+				}
+				continue
+			}
+			missed = 0
 		}
 	}
 }
@@ -223,9 +245,12 @@ func (s *Session) LaunchApp(ctx context.Context, bundleID, path string, args []s
 	return s.command(ctx, id, protocol.LaunchApp{RequestID: id, BundleID: bundleID, Path: path, Args: args}, requestTimeout, writeTimeout)
 }
 
-func (s *Session) SubscribeWindow(ctx context.Context, windowID uint32, pid int32) (*protocol.CommandAckMessage, error) {
+func (s *Session) SubscribeWindow(ctx context.Context, windowID uint32, pid int32, targetScaleMilli int) (*protocol.CommandAckMessage, error) {
 	id := s.requestID()
-	return s.command(ctx, id, protocol.SubscribeWindow{RequestID: id, WindowID: windowID, PID: pid, FollowPopups: true, MaxFPS: 60, Format: "png"}, requestTimeout, writeTimeout)
+	return s.command(ctx, id, protocol.SubscribeWindow{
+		RequestID: id, WindowID: windowID, PID: pid, FollowPopups: true, MaxFPS: 60, Format: "png",
+		TargetScaleMilli: max(0, targetScaleMilli),
+	}, requestTimeout, writeTimeout)
 }
 
 func (s *Session) UnsubscribeWindow(ctx context.Context, id uint32) error {
@@ -249,8 +274,10 @@ func (s *Session) FocusWindow(ctx context.Context, id uint32, pid int32) error {
 	return err
 }
 
-func (s *Session) ResizeWindow(ctx context.Context, id uint32, pid int32, width, height int) error {
-	return s.send(ctx, protocol.ResizeWindow{WindowID: id, PID: pid, Width: width, Height: height})
+func (s *Session) ResizeWindow(ctx context.Context, id uint32, pid int32, width, height, targetScaleMilli int) error {
+	return s.send(ctx, protocol.ResizeWindow{
+		WindowID: id, PID: pid, Width: width, Height: height, TargetScaleMilli: max(0, targetScaleMilli),
+	})
 }
 
 func (s *Session) CloseWindow(ctx context.Context, windowID uint32, pid int32) (*protocol.CommandAckMessage, error) {

@@ -32,6 +32,9 @@ type memoryHost struct {
 	windowUpdated chan winhost.WindowSpec
 	beforePush    func(protocol.FramePacket)
 	framesAtClose int
+	tray          winhost.TrayState
+	foreground    uint32
+	scaleMilli    int
 }
 
 func (m *memoryHost) OpenWindow(spec winhost.WindowSpec) error {
@@ -85,6 +88,15 @@ func (m *memoryHost) HasWindow(id uint32) bool {
 	return ok
 }
 
+func (m *memoryHost) WindowScaleMilli(id uint32) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.windows[id]; ok {
+		return m.scaleMilli
+	}
+	return 0
+}
+
 func (m *memoryHost) OpenWindowIDs() []uint32 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -108,6 +120,22 @@ func (m *memoryHost) SetCursor(name string) {
 	case m.cursorChanged <- name:
 	default:
 	}
+}
+
+func (m *memoryHost) SetTrayState(state winhost.TrayState) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.tray = state
+}
+
+func (m *memoryHost) BringToFront(id uint32) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.windows[id]; !ok {
+		return fmt.Errorf("window %d is not open", id)
+	}
+	m.foreground = id
+	return nil
 }
 
 func (m *memoryHost) Close() error {
@@ -439,10 +467,20 @@ func TestSidecarCommands(t *testing.T) {
 	f.send(protocol.WindowsSnapshot{RequestID: listWindows.RequestID, Windows: []protocol.GuestWindow{w}, ActivePID: 7})
 	equal(t, f.finish(refreshWindows)["windows"], []protocol.GuestWindow{w})
 
+	f.host.mu.Lock()
+	f.host.scaleMilli = 1500
+	f.host.mu.Unlock()
 	opened := f.begin("windows-open", `{"windowId":40,"pid":7}`)
 	subscribe := f.acceptSubscribe()
-	equal(t, subscribe, &protocol.SubscribeWindow{RequestID: subscribe.RequestID, WindowID: 40, PID: 7, FollowPopups: true, MaxFPS: 60, Format: "png"})
+	equal(t, subscribe, &protocol.SubscribeWindow{RequestID: subscribe.RequestID, WindowID: 40, PID: 7, FollowPopups: true, MaxFPS: 60, Format: "png", TargetScaleMilli: 1500})
 	equal(t, f.finish(opened)["openWindowIds"], []uint32{40})
+	f.host.mu.Lock()
+	f.host.scaleMilli = 2000
+	f.host.mu.Unlock()
+	f.host.callbacks.OnResize(w.ID, w.PID, 500, 350)
+	equal(t, expect[*protocol.ResizeWindow](f), &protocol.ResizeWindow{
+		WindowID: w.ID, PID: w.PID, Width: 500, Height: 350, TargetScaleMilli: 2000,
+	})
 	f.send(protocol.CursorChanged{Cursor: "ibeam"})
 	select {
 	case got := <-f.host.cursorChanged:

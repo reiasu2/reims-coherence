@@ -53,14 +53,20 @@ type windowsManager struct {
 	wake    uintptr
 
 	// Only the UI thread accesses the windows and their state.
-	open         map[uint32]*nativeWindow
-	threadID     uintptr
-	instance     uintptr
-	keyboardHook uintptr
-	winDown      [2]physicalKey
-	winOwner     *nativeWindow
-	cursor       uintptr
-	cursorID     uintptr
+	open           map[uint32]*nativeWindow
+	threadID       uintptr
+	instance       uintptr
+	keyboardHook   uintptr
+	winDown        [2]physicalKey
+	winOwner       *nativeWindow
+	cursor         uintptr
+	cursorID       uintptr
+	taskbarCreated uint32
+	trayState      TrayState
+	trayIcon       uintptr
+	trayAdded      bool
+	trayTip        string
+	trayMenuOpen   bool
 
 	callbackCond   *sync.Cond
 	callbackQueue  []callbackEntry
@@ -118,13 +124,15 @@ func (m *windowsManager) run(ready chan<- struct{}) {
 	}
 	m.instance = class.instance
 	m.cursor, m.cursorID = class.cursor, cursorResourceID("arrow")
-	wake, _, err := createWindow.Call(0, class.atom, 0, 0, 0, 0, 0, 0, ^uintptr(2), 0, class.instance, 0) // HWND_MESSAGE
+	// TaskbarCreated is broadcast to top-level windows, so the dispatcher stays hidden.
+	wake, _, err := createWindow.Call(wsExToolWindow, class.atom, 0, wsPopup, 0, 0, 0, 0, 0, 0, class.instance, 0)
 	if wake == 0 {
 		m.recordError(fmt.Errorf("create window dispatcher: %w", err))
 		close(ready)
 		return
 	}
 	m.wake = wake
+	m.taskbarCreated = registerTaskbarCreated()
 	dispatchers.Store(wake, m)
 	close(ready)
 
@@ -151,6 +159,7 @@ func (m *windowsManager) run(ready chan<- struct{}) {
 	m.closing = true
 	m.queue = nil
 	m.mu.Unlock()
+	m.removeTray()
 	for _, w := range m.open {
 		m.recordError(w.close(false))
 	}
@@ -349,6 +358,19 @@ func (m *windowsManager) HasWindow(windowID uint32) bool {
 	return found
 }
 
+func (m *windowsManager) WindowScaleMilli(windowID uint32) int {
+	var scale int
+	if err := m.submit(func() error {
+		if w := m.open[windowID]; w != nil && w.dpi > 0 {
+			scale = (w.dpi*1000 + 48) / 96
+		}
+		return nil
+	}, false); err != nil {
+		return 0
+	}
+	return scale
+}
+
 func (m *windowsManager) OpenWindowIDs() []uint32 {
 	var ids []uint32
 	if err := m.submit(func() error {
@@ -416,7 +438,29 @@ func (m *windowsManager) SetCursor(name string) {
 
 func (m *windowsManager) Close() error {
 	return m.submit(func() error {
+		if m.trayMenuOpen {
+			endMenu.Call()
+		}
 		postQuitMessage.Call(0)
 		return nil
 	}, true)
+}
+
+func (m *windowsManager) BringToFront(windowID uint32) error {
+	return m.submit(func() error { return m.bringToFront(windowID) }, false)
+}
+
+func (m *windowsManager) bringToFront(windowID uint32) error {
+	w := m.open[windowID]
+	if w == nil {
+		return fmt.Errorf("window %d is not open", windowID)
+	}
+	if iconic, _, _ := isIconic.Call(w.hwnd); iconic != 0 {
+		showWindow.Call(w.hwnd, swRestore)
+	}
+	if ok, _, err := setWindowPos.Call(w.hwnd, 0, 0, 0, 0, 0, swpNoMove|swpNoSize); ok == 0 {
+		return fmt.Errorf("raise window %d: %w", windowID, err)
+	}
+	setForegroundWindow.Call(w.hwnd)
+	return nil
 }
