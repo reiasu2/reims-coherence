@@ -49,7 +49,9 @@ struct CaptureSpec: Equatable, Sendable {
         return 2
     }
 
-    var configuration: SCStreamConfiguration {
+    var configuration: SCStreamConfiguration { configuration(fps: maxFPS) }
+
+    func configuration(fps: Int32) -> SCStreamConfiguration {
         let rawW = ceil(size.width * scale)
         let rawH = ceil(size.height * scale)
         let fit = min(1, CGFloat(maxFrameDim) / rawW, CGFloat(maxFrameDim) / rawH,
@@ -57,7 +59,7 @@ struct CaptureSpec: Equatable, Sendable {
         let settings = SCStreamConfiguration()
         settings.width = max(1, Int((rawW * fit).rounded(.down)))
         settings.height = max(1, Int((rawH * fit).rounded(.down)))
-        settings.minimumFrameInterval = CMTime(value: 1, timescale: maxFPS)
+        settings.minimumFrameInterval = CMTime(value: 1, timescale: max(1, fps))
         settings.queueDepth = 3
         settings.pixelFormat = kCVPixelFormatType_32BGRA
         settings.showsCursor = false
@@ -74,14 +76,26 @@ struct CaptureSpec: Equatable, Sendable {
 struct CapturePolicy: Equatable, Sendable {
     let active: Bool
     let multiWindow: Bool
+    let minimized: Bool
 
-    var refinesStaticFrames: Bool { !multiWindow || active }
+    // The subscription's maxFPS still caps this policy.
+    var targetFPS: Int32 {
+        if minimized { return 1 }
+        if !multiWindow { return .max }
+        return active ? 40 : 8
+    }
+
+    var jpegQuality: Double {
+        if !multiWindow { return 0.80 }
+        return active ? 0.78 : 0.72
+    }
 }
 
 final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private struct Frame: Sendable {
         let spec: CaptureSpec
-        let policy: CapturePolicy
+        let jpegQuality: Double
+        let refinesPNG: Bool
         let generation: UInt64
         let pngGeneration: UInt64
     }
@@ -96,7 +110,8 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     // The state lock covers generation validation and packet publication as one operation.
     private let stateLock = NSLock()
     private var spec: CaptureSpec
-    private var policy = CapturePolicy(active: true, multiWindow: false)
+    private var policy: CapturePolicy
+    private var lastSampleAt: UInt64 = 0
     private var lastEncodeAt: UInt64 = 0
     private var lastPacket: Data?
     private var lastFrame: Data?
@@ -106,9 +121,10 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var pendingPNG: DispatchWorkItem?
     private var pendingImage: CGImage?
 
-    init(spec: CaptureSpec, submit: @escaping @Sendable (CaptureOutput, Data) -> Void,
+    init(spec: CaptureSpec, policy: CapturePolicy, submit: @escaping @Sendable (CaptureOutput, Data) -> Void,
          failure: @escaping @Sendable (AgentFailure, CaptureOutput, Bool) -> Void) {
         self.spec = spec
+        self.policy = policy
         self.submit = submit
         self.failure = failure
     }
@@ -139,17 +155,26 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
     }
 
-    func updatePolicy(active: Bool, multiWindow: Bool) {
-        let updated = CapturePolicy(active: active, multiWindow: multiWindow)
+    func updatePolicy(_ updated: CapturePolicy) {
         stateLock.withLock {
-            if policy.refinesStaticFrames && !updated.refinesStaticFrames { cancelPendingPNG() }
+            if policy.minimized != updated.minimized {
+                frameGeneration &+= 1
+                cancelPendingPNG()
+                if !updated.minimized {
+                    lastFrame = nil
+                    lastSampleAt = 0
+                    lastEncodeAt = 0
+                }
+            } else if !policy.multiWindow && updated.multiWindow {
+                cancelPendingPNG()
+            }
             policy = updated
         }
     }
 
     func replayLatestPacket() {
         stateLock.withLock {
-            guard !finished else { return }
+            guard !finished, !policy.minimized else { return }
             lastFrame = nil
             if let lastPacket { submit(self, lastPacket) }
         }
@@ -162,7 +187,8 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     func deliverStaticImage(_ cgImage: CGImage, spec: CaptureSpec) {
         pngQueue.async {
             let generation: UInt64? = self.stateLock.withLock {
-                guard !self.finished, self.lastPacket == nil, self.spec == spec else { return nil }
+                guard !self.finished, !self.policy.minimized,
+                      self.lastPacket == nil, self.spec == spec else { return nil }
                 return self.frameGeneration
             }
             guard let generation else { return }
@@ -182,14 +208,17 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
               let buffer = sample.imageBuffer else { return }
 
         let frame: Frame? = stateLock.withLock {
-            guard !finished,
+            guard !finished, !policy.minimized,
                   status == .complete || status == .started || (status == .idle && lastPacket == nil) else { return nil }
             let now = DispatchTime.now().uptimeNanoseconds
-            if !policy.refinesStaticFrames && now - lastEncodeAt < 80_000_000 { return nil }
+            let refinesPNG = !policy.multiWindow && now - lastSampleAt >= 120_000_000
+            lastSampleAt = now
+            if !policy.active && policy.multiWindow && now - lastEncodeAt < 120_000_000 { return nil }
             lastEncodeAt = now
             frameGeneration &+= 1
             cancelPendingPNG()
-            return Frame(spec: spec, policy: policy, generation: frameGeneration, pngGeneration: pngGeneration)
+            return Frame(spec: spec, jpegQuality: policy.jpegQuality, refinesPNG: refinesPNG,
+                         generation: frameGeneration, pngGeneration: pngGeneration)
         }
         guard let frame else { return }
         guard encodeFrame(buffer, attachments: attachments, frame: frame) else {
@@ -210,7 +239,7 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private func publish(_ packet: Data, spec: CaptureSpec, generation: UInt64, refinement: UInt64? = nil,
                          firstFrameOnly: Bool = false) {
         stateLock.withLock {
-            guard !finished, self.spec == spec, frameGeneration == generation, packet != lastFrame,
+            guard !finished, !policy.minimized, self.spec == spec, frameGeneration == generation, packet != lastFrame,
                   refinement == nil || refinement == pngGeneration,
                   !firstFrameOnly || lastPacket == nil else { return }
             lastPacket = packet
@@ -296,10 +325,10 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
         guard let image = (crop == bounds ? bitmap : bitmap.cropping(to: crop)),
               let packet = encode(image, spec: frame.spec, logicalWidth: logicalWidth, format: .jpeg,
-                                  jpegQuality: frame.policy.multiWindow ? 0.75 : 0.80) else { return false }
+                                  jpegQuality: frame.jpegQuality) else { return false }
 
         publish(packet, spec: frame.spec, generation: frame.generation)
-        if frame.policy.refinesStaticFrames, stateLock.withLock({ !finished && pngGeneration == frame.pngGeneration }),
+        if frame.refinesPNG, stateLock.withLock({ !finished && pngGeneration == frame.pngGeneration }),
            let owned = snapshot(), let pngImage = (crop == bounds ? owned : owned.cropping(to: crop)) {
             schedulePNG(pngImage, frame: frame, logicalWidth: logicalWidth)
         }
@@ -341,11 +370,32 @@ final class WindowCapture {
     var spec: CaptureSpec { output.currentSpec }
     let output: CaptureOutput
     let stream: SCStream
+    var policy: CapturePolicy {
+        didSet {
+            if oldValue != policy { output.updatePolicy(policy) }
+        }
+    }
+    var desiredFPS: Int32 { min(spec.maxFPS, policy.targetFPS) }
+    var appliedFPS: Int32
+    var configUpdateTask: Task<Void, Never>?
+    var updatingConfiguration = false
     var fallback: Task<Void, Never>?
     var startupFailure: (error: AgentFailure, stopped: Bool)?
 
-    init(output: CaptureOutput, stream: SCStream) {
+    init(output: CaptureOutput, stream: SCStream, policy: CapturePolicy, appliedFPS: Int32) {
         self.output = output
         self.stream = stream
+        self.policy = policy
+        self.appliedFPS = appliedFPS
+    }
+
+    func updateConfiguration(spec: CaptureSpec, fps: Int32) async throws {
+        // Keep the ScreenCaptureKit objects on the main actor while awaiting the callback.
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            stream.updateConfiguration(spec.configuration(fps: fps)) { error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume() }
+            }
+        }
     }
 }

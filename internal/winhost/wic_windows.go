@@ -25,6 +25,7 @@ const (
 	wicMetadataCacheOnDemand = 0
 	wicDitherNone            = 0
 	wicPaletteCustom         = 0
+	wicWorkerCount           = 3
 )
 
 var (
@@ -58,13 +59,21 @@ type wicResult struct {
 }
 
 var wicRequests = sync.OnceValue(func() chan wicRequest {
-	requests := make(chan wicRequest)
-	ready := make(chan bool)
-	go runWICDecoder(requests, ready)
-	if !<-ready {
-		return nil
+	requests := make(chan wicRequest, wicWorkerCount)
+	ready := make(chan bool, wicWorkerCount)
+	for range wicWorkerCount {
+		go runWICDecoder(requests, ready)
 	}
-	return requests
+	available := false
+	for range wicWorkerCount {
+		if <-ready {
+			available = true
+		}
+	}
+	if available {
+		return requests
+	}
+	return nil
 })
 
 func runWICDecoder(requests <-chan wicRequest, ready chan<- bool) {
@@ -184,10 +193,11 @@ func (factory *wicObject) decodeImage(payload []byte, expectedW, expectedH int) 
 	}
 
 	stride := int(width) * 4
-	pixels := make([]byte, stride*int(height))
+	pixels := acquirePixels(stride * int(height))
 	hr, _, _ = syscall.SyscallN(converter.vtable[wicCopyPixels], uintptr(unsafe.Pointer(converter)),
 		0, uintptr(stride), uintptr(len(pixels)), uintptr(unsafe.Pointer(&pixels[0])))
 	if int32(hr) < 0 {
+		recyclePixels(pixels)
 		return nil, wicError("CopyPixels", hr)
 	}
 	return pixels, nil

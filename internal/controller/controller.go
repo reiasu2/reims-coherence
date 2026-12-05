@@ -31,6 +31,7 @@ type Controller struct {
 	closeOnce sync.Once
 	closeErr  error
 	dropWG    sync.WaitGroup
+	focusWG   sync.WaitGroup
 
 	windowOps       sync.Mutex
 	reconcile       chan struct{}
@@ -39,32 +40,50 @@ type Controller struct {
 	frameWake       chan struct{}
 	frameWorkerDone chan struct{}
 	trayMu          sync.Mutex
+	vmHideMu        sync.Mutex
+	stateMu         sync.Mutex
+	visibilityMu    sync.Mutex
 
-	mu             sync.Mutex
-	closed         bool
-	session        *bridge.Session
-	agent          *protocol.AgentInfo
-	apps           []protocol.GuestApp
-	pinnedApps     []string
-	windows        []protocol.GuestWindow
-	activePID      int32
-	open           map[uint32]openWindow
-	stageParked    map[uint32]struct{}
-	pendingOpen    map[uint32]struct{}
-	pendingFrames  map[uint32]protocol.FramePacket
-	latestFrames   map[uint32]protocol.FramePacket
-	frameOrder     []uint32
-	loggedFrames   map[uint32]struct{}
-	focusBlocked   map[uint32]uint64
-	focusAttempt   uint64
-	dismissed      map[uint32]int32
-	preferences    protocol.Preferences
-	vmHider        interface{ SetHidden(bool) }
-	vmHidden       bool
-	vmManualHidden *bool
-	changed        chan struct{}
+	mu              sync.Mutex
+	closed          bool
+	session         *bridge.Session
+	agent           *protocol.AgentInfo
+	apps            []protocol.GuestApp
+	state           store.State
+	windows         []protocol.GuestWindow
+	activePID       int32
+	open            map[uint32]openWindow
+	stageParked     map[uint32]struct{}
+	pendingOpen     map[uint32]*pendingWindow
+	pendingFrames   map[uint32]protocol.FramePacket
+	latestFrames    map[uint32]protocol.FramePacket
+	frameOrder      []uint32
+	frameInFlight   map[uint32]struct{}
+	frameGeneration map[uint32]uint64
+	frameAttempt    uint64
+	loggedFrames    map[uint32]struct{}
+	focusBlocked    map[uint32]uint64
+	focusRequests   map[uint32]*focusRequest
+	focusAttempt    uint64
+	dismissed       map[uint32]int32
+	vmHider         interface{ SetHidden(bool) }
+	vmManualHidden  *bool
+	changed         chan struct{}
 
 	lastDropNotice *protocol.DropNotice
+}
+
+const frameWorkerCount = 3
+
+type focusRequest struct {
+	attempt uint64
+	waitAck bool
+}
+
+type pendingWindow struct {
+	ready     chan struct{}
+	pid       int32
+	minimized *bool
 }
 
 type openWindow struct {
@@ -107,14 +126,15 @@ func startContext(ctx context.Context, data *store.Store, port int, newManager f
 		hostRPC: opts.Host,
 		store:   data, open: make(map[uint32]openWindow), dismissed: make(map[uint32]int32),
 		stageParked: make(map[uint32]struct{}),
-		pendingOpen: make(map[uint32]struct{}), pendingFrames: make(map[uint32]protocol.FramePacket),
-		latestFrames: make(map[uint32]protocol.FramePacket),
-		frameWake:    make(chan struct{}, 1), frameWorkerDone: make(chan struct{}),
-		loggedFrames: make(map[uint32]struct{}),
-		focusBlocked: make(map[uint32]uint64),
-		preferences:  state.Preferences, changed: make(chan struct{}),
-		pinnedApps: state.PinnedBundleIDs,
-		reconcile:  make(chan struct{}, 1), workerDone: make(chan struct{}),
+		pendingOpen: make(map[uint32]*pendingWindow), pendingFrames: make(map[uint32]protocol.FramePacket),
+		latestFrames:  make(map[uint32]protocol.FramePacket),
+		frameInFlight: make(map[uint32]struct{}), frameGeneration: make(map[uint32]uint64),
+		frameWake: make(chan struct{}, frameWorkerCount), frameWorkerDone: make(chan struct{}),
+		loggedFrames:  make(map[uint32]struct{}),
+		focusBlocked:  make(map[uint32]uint64),
+		focusRequests: make(map[uint32]*focusRequest),
+		state:         state, changed: make(chan struct{}),
+		reconcile: make(chan struct{}, 1), workerDone: make(chan struct{}),
 	}
 	c.host = newManager(c.windowCallbacks())
 	c.host.SetPreferences(state.Preferences)
@@ -130,7 +150,14 @@ func startContext(ctx context.Context, data *store.Store, port int, newManager f
 	c.gateway = gateway
 	c.mu.Unlock()
 	go c.followWindows()
-	go c.frameWorker()
+	go func() {
+		var workers sync.WaitGroup
+		for range frameWorkerCount {
+			workers.Go(c.frameWorker)
+		}
+		workers.Wait()
+		close(c.frameWorkerDone)
+	}()
 	return c, nil
 }
 
@@ -139,11 +166,12 @@ func (c *Controller) Close() error {
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
 		c.closed = true
-		c.syncVMWindow()
 		c.signalWindows()
 		c.mu.Unlock()
+		c.syncVMWindow()
 		gatewayErr := c.gateway.Close()
 		c.dropWG.Wait()
+		c.focusWG.Wait()
 		close(c.frameWake)
 		<-c.frameWorkerDone
 		<-c.workerDone
@@ -183,21 +211,23 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 				return
 			}
 			c.session, c.agent, c.apps, c.windows, c.activePID = nil, nil, nil, nil, 0
-			c.host.SetCursor("arrow")
 			ids := c.openIDs()
 			clear(c.open)
 			c.vmManualHidden = nil
-			c.syncVMWindow()
 			clear(c.stageParked)
 			clear(c.pendingOpen)
 			clear(c.pendingFrames)
 			clear(c.latestFrames)
+			clear(c.frameGeneration)
 			c.frameOrder = c.frameOrder[:0]
 			clear(c.loggedFrames)
 			clear(c.focusBlocked)
+			clear(c.focusRequests)
 			clear(c.dismissed)
 			c.signalWindows()
 			c.mu.Unlock()
+			c.host.SetCursor("arrow")
+			c.syncVMWindow()
 			c.syncTrayState()
 
 			c.windowOps.Lock()
@@ -230,6 +260,7 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 				c.signalWindows()
 			case *protocol.WindowClosed:
 				c.windows = slices.DeleteFunc(c.windows, func(w protocol.GuestWindow) bool { return w.ID == msg.WindowID })
+				c.discardFrame(msg.WindowID)
 				delete(c.dismissed, msg.WindowID)
 				c.signalWindows()
 			case *protocol.CursorChanged:
@@ -267,14 +298,24 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 	}
 }
 
-// syncVMWindow runs under c.mu.
-func (c *Controller) syncVMWindow() {
-	hide := c.preferences.AutoHideVMWindow && len(c.open) > 0
-	if c.vmManualHidden != nil {
-		hide = *c.vmManualHidden
+// vmWindowHidden runs under c.mu.
+func (c *Controller) vmWindowHidden() bool {
+	if c.closed {
+		return false
 	}
-	c.vmHidden = !c.closed && hide
-	c.vmHider.SetHidden(c.vmHidden)
+	if c.vmManualHidden != nil {
+		return *c.vmManualHidden
+	}
+	return c.state.Preferences.AutoHideVMWindow && len(c.open) > 0
+}
+
+func (c *Controller) syncVMWindow() {
+	c.vmHideMu.Lock()
+	defer c.vmHideMu.Unlock()
+	c.mu.Lock()
+	hide, hider := c.vmWindowHidden(), c.vmHider
+	c.mu.Unlock()
+	hider.SetHidden(hide)
 }
 
 func (c *Controller) syncTrayState() {
@@ -287,7 +328,7 @@ func (c *Controller) syncTrayState() {
 		return
 	}
 	state := winhost.TrayState{
-		Enabled: c.preferences.TrayIconEnabled, Connected: c.session != nil, VMWindowHidden: c.vmHidden,
+		Enabled: c.state.Preferences.TrayIconEnabled, Connected: c.session != nil, VMWindowHidden: c.vmWindowHidden(),
 	}
 	if state.Enabled && state.Connected {
 		for _, w := range c.windows {
@@ -305,7 +346,7 @@ func (c *Controller) syncTrayState() {
 			}
 			state.Apps = append(state.Apps, winhost.TrayApp{
 				BundleID: app.BundleID, Name: app.Name, Path: app.Path,
-				Pinned: slices.Contains(c.pinnedApps, app.BundleID),
+				Pinned: slices.Contains(c.state.PinnedBundleIDs, app.BundleID),
 			})
 		}
 	}
@@ -324,10 +365,20 @@ func (c *Controller) signalWindows() {
 
 // queueFrame runs under c.mu. Replacing a frame preserves its window's place in line.
 func (c *Controller) queueFrame(frame protocol.FramePacket) {
-	if _, queued := c.latestFrames[frame.WindowID]; !queued {
-		c.frameOrder = append(c.frameOrder, frame.WindowID)
+	id := frame.WindowID
+	c.frameAttempt++
+	c.frameGeneration[id] = c.frameAttempt
+	_, queued := c.latestFrames[id]
+	_, decoding := c.frameInFlight[id]
+	c.latestFrames[id] = frame
+	if !queued && !decoding {
+		c.scheduleFrame(id)
 	}
-	c.latestFrames[frame.WindowID] = frame
+}
+
+// scheduleFrame runs under c.mu and adds a window with no active decoder.
+func (c *Controller) scheduleFrame(id uint32) {
+	c.frameOrder = append(c.frameOrder, id)
 	select {
 	case c.frameWake <- struct{}{}:
 	default:
@@ -337,13 +388,13 @@ func (c *Controller) queueFrame(frame protocol.FramePacket) {
 // discardFrame runs under c.mu.
 func (c *Controller) discardFrame(id uint32) {
 	delete(c.latestFrames, id)
+	delete(c.frameGeneration, id)
 	if index := slices.Index(c.frameOrder, id); index >= 0 {
 		c.frameOrder = slices.Delete(c.frameOrder, index, index+1)
 	}
 }
 
 func (c *Controller) frameWorker() {
-	defer close(c.frameWorkerDone)
 	for range c.frameWake {
 		for c.deliverFrame() {
 		}
@@ -351,33 +402,45 @@ func (c *Controller) frameWorker() {
 }
 
 func (c *Controller) deliverFrame() bool {
-	c.frameMu.Lock()
-	defer c.frameMu.Unlock()
 	c.mu.Lock()
 	if c.closed || c.session == nil || len(c.frameOrder) == 0 {
 		c.mu.Unlock()
 		return false
 	}
-	// Disconnect clears the queue under c.mu before a replacement session can enqueue.
 	id := c.frameOrder[0]
 	frame := c.latestFrames[id]
+	generation := c.frameGeneration[id]
+	c.frameInFlight[id] = struct{}{}
 	delete(c.latestFrames, id)
 	c.frameOrder = slices.Delete(c.frameOrder, 0, 1)
-	_, open := c.open[id]
+	c.mu.Unlock()
+
+	finish, err := c.host.PrepareFrame(frame)
+	c.frameMu.Lock()
+	c.mu.Lock()
+	delete(c.frameInFlight, id)
+	if _, queued := c.latestFrames[id]; queued {
+		c.scheduleFrame(id)
+	}
+	entry, open := c.open[id]
+	_, exists := c.guestWindow(id, entry.spec.PID)
+	present := !c.closed && open && exists && c.frameGeneration[id] == generation
 	_, logged := c.loggedFrames[id]
-	if open && !logged {
+	if present && err == nil && !logged {
 		c.loggedFrames[id] = struct{}{}
 	}
-	c.mu.Unlock()
-	if !open {
-		return true
+	if err == nil {
+		finish(present)
 	}
-	err := c.host.PushFrame(frame)
-	if !logged && err == nil {
+	c.mu.Unlock()
+	c.frameMu.Unlock()
+	if present && !logged && err == nil {
 		log.Printf("Coherence: first frame window=%d %dx%d fmt=%d bytes=%d scale=%d",
 			frame.WindowID, frame.Width, frame.Height, frame.Format, len(frame.Payload), frame.ScaleMilli)
 	}
-	report(err)
+	if present {
+		report(err)
+	}
 	return true
 }
 
@@ -390,16 +453,17 @@ func report(err error) {
 func (c *Controller) windowCallbacks() winhost.Callbacks {
 	return winhost.Callbacks{
 		OnFocus: func(id uint32, pid int32) {
-			report(c.focusWindow(id, pid, false))
+			c.focusWindow(id, pid, false)
 		},
 		OnResize: func(id uint32, pid int32, width, height int) {
-			c.withOpenWindow(id, pid, false, func(s *bridge.Session) error {
+			c.withOpenWindow("resize_window", id, pid, false, func(s *bridge.Session) error {
 				return s.ResizeWindow(context.Background(), id, pid, width, height, c.host.WindowScaleMilli(id))
 			})
 		},
+		OnMinimized: c.windowVisibility,
 		OnClose: func(id uint32, pid int32, byUser bool) {
 			if byUser && !c.host.HasWindow(id) {
-				c.withOpenWindow(id, pid, false, func(s *bridge.Session) error {
+				c.withOpenWindow("native_window_close", id, pid, false, func(s *bridge.Session) error {
 					err := c.closeWindowInGuest(context.Background(), s, id, pid)
 					if err != nil {
 						message := err.Error()
@@ -415,7 +479,7 @@ func (c *Controller) windowCallbacks() winhost.Callbacks {
 			}
 		},
 		OnRetract: func(id uint32, pid int32) {
-			c.withOpenWindow(id, pid, false, func(s *bridge.Session) error {
+			c.withOpenWindow("withdraw_window", id, pid, false, func(s *bridge.Session) error {
 				return c.withdraw(context.Background(), s, id, pid)
 			})
 		},
@@ -449,27 +513,27 @@ func (c *Controller) windowCallbacks() winhost.Callbacks {
 				c.mu.Unlock()
 				return
 			}
-			hide := !c.vmHidden
+			hide := !c.vmWindowHidden()
 			c.vmManualHidden = &hide
-			c.syncVMWindow()
 			c.mu.Unlock()
+			c.syncVMWindow()
 			c.syncTrayState()
 		},
 		OnMouse: func(ev protocol.MouseEvent) {
 			if ev.Kind == "down" {
-				report(c.focusWindow(ev.WindowID, ev.PID, true))
+				c.focusWindow(ev.WindowID, ev.PID, true)
 			}
-			c.withOpenWindow(ev.WindowID, ev.PID, false, func(s *bridge.Session) error {
+			c.withOpenWindow("input_mouse", ev.WindowID, ev.PID, false, func(s *bridge.Session) error {
 				return s.SendMouse(context.Background(), ev)
 			})
 		},
 		OnKey: func(ev protocol.KeyEvent) {
-			c.withOpenWindow(ev.WindowID, ev.PID, true, func(s *bridge.Session) error {
+			c.withOpenWindow("input_key", ev.WindowID, ev.PID, true, func(s *bridge.Session) error {
 				return s.SendKey(context.Background(), ev)
 			})
 		},
 		OnText: func(ev protocol.TextEvent) {
-			c.withOpenWindow(ev.WindowID, ev.PID, true, func(s *bridge.Session) error {
+			c.withOpenWindow("input_text", ev.WindowID, ev.PID, true, func(s *bridge.Session) error {
 				return s.SendText(context.Background(), ev)
 			})
 		},
@@ -481,7 +545,7 @@ func (c *Controller) dropFiles(id uint32, pid int32, paths []string) {
 	c.mu.Lock()
 	entry, open := c.open[id]
 	s := c.session
-	enabled := c.preferences.FileDropEnabled && !c.closed && open && !entry.spec.IsPopup && entry.spec.PID == pid
+	enabled := c.state.Preferences.FileDropEnabled && !c.closed && open && !entry.spec.IsPopup && entry.spec.PID == pid
 	if s == nil || !enabled || len(paths) == 0 {
 		c.mu.Unlock()
 		return
@@ -566,55 +630,114 @@ func readDroppedFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-func (c *Controller) withOpenWindow(id uint32, pid int32, keyboard bool, forward func(*bridge.Session) error) {
+func commandError(command string, id uint32, pid int32, start time.Time, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s window=%d pid=%d elapsed=%s: %w", command, id, pid, time.Since(start), err)
+}
+
+func (c *Controller) windowVisibility(id uint32, pid int32, minimized bool) {
+	c.visibilityMu.Lock()
+	defer c.visibilityMu.Unlock()
+	c.mu.Lock()
+	if pending := c.pendingOpen[id]; pending != nil && pending.pid == pid {
+		pending.minimized = &minimized
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+	c.withOpenWindow("window_visibility", id, pid, false, func(s *bridge.Session) error {
+		return s.SendWindowVisibility(context.Background(), id, pid, minimized)
+	})
+}
+
+func (c *Controller) withOpenWindow(command string, id uint32, pid int32, keyboard bool, forward func(*bridge.Session) error) {
 	c.mu.Lock()
 	entry, open := c.open[id]
 	s := c.session
 	valid := !c.closed && s != nil && open && entry.spec.PID == pid && (!keyboard || c.focusBlocked[id] == 0)
 	c.mu.Unlock()
 	if valid {
-		report(forward(s))
+		start := time.Now()
+		report(commandError(command, id, pid, start, forward(s)))
 	}
 }
 
-func (c *Controller) focusWindow(id uint32, pid int32, retry bool) error {
+func (c *Controller) focusWindow(id uint32, pid int32, retry bool) {
 	c.mu.Lock()
-	if retry && c.focusBlocked[id] == 0 {
-		c.mu.Unlock()
-		return nil
-	}
-	_, pending := c.pendingOpen[id]
-	if pending {
-		// The native window can receive focus before its subscription is confirmed.
-		c.mu.Unlock()
-		c.windowOps.Lock()
-		c.windowOps.Unlock()
-		c.mu.Lock()
-	}
+	defer c.mu.Unlock()
+	request := c.focusRequests[id]
 	entry, open := c.open[id]
+	_, exists := c.guestWindow(id, pid)
 	s := c.session
-	if c.closed || s == nil || !open || entry.spec.PID != pid {
-		c.mu.Unlock()
-		return nil
+	if c.closed || s == nil || !exists || (open && entry.spec.PID != pid) ||
+		(!open && c.pendingOpen[id] == nil) || (retry && (c.focusBlocked[id] == 0 || request != nil)) {
+		return
 	}
-	if c.agent == nil || !bridge.SupportsFocusAck(c.agent.AgentVersion) {
-		c.mu.Unlock()
-		return s.FocusWindowNoWait(context.Background(), id, pid)
-	}
+	waitAck := c.agent != nil && bridge.SupportsFocusAck(c.agent.AgentVersion)
 	c.focusAttempt++
-	attempt := c.focusAttempt
-	c.focusBlocked[id] = attempt
-	c.mu.Unlock()
+	if waitAck {
+		c.focusBlocked[id] = c.focusAttempt
+	}
+	if request != nil {
+		*request = focusRequest{attempt: c.focusAttempt, waitAck: waitAck}
+		return
+	}
+	request = &focusRequest{attempt: c.focusAttempt, waitAck: waitAck}
+	c.focusRequests[id] = request
+	c.focusWG.Go(func() { c.runFocus(s, id, pid, request) })
+}
 
-	if err := s.FocusWindow(context.Background(), id, pid); err != nil {
-		return err
+func (c *Controller) runFocus(s *bridge.Session, id uint32, pid int32, request *focusRequest) {
+	for {
+		c.mu.Lock()
+		if c.closed || c.session != s || c.focusRequests[id] != request {
+			c.mu.Unlock()
+			return
+		}
+		if pending := c.pendingOpen[id]; pending != nil {
+			// A new native window can receive focus before subscribe_window completes.
+			c.mu.Unlock()
+			select {
+			case <-pending.ready:
+				continue
+			case <-s.Done():
+				return
+			}
+		}
+		if entry, open := c.open[id]; !open || entry.spec.PID != pid {
+			delete(c.focusRequests, id)
+			delete(c.focusBlocked, id)
+			c.mu.Unlock()
+			return
+		}
+		current := *request
+		c.mu.Unlock()
+
+		start := time.Now()
+		send := s.FocusWindowNoWait
+		if current.waitAck {
+			send = s.FocusWindow
+		}
+		err := send(context.Background(), id, pid)
+		c.mu.Lock()
+		if c.focusRequests[id] != request || c.session != s || c.closed {
+			c.mu.Unlock()
+			return
+		}
+		if request.attempt != current.attempt {
+			c.mu.Unlock()
+			continue
+		}
+		delete(c.focusRequests, id)
+		if err == nil {
+			delete(c.focusBlocked, id)
+		}
+		c.mu.Unlock()
+		report(commandError("focus_window", id, pid, start, err))
+		return
 	}
-	c.mu.Lock()
-	if c.focusBlocked[id] == attempt {
-		delete(c.focusBlocked, id)
-	}
-	c.mu.Unlock()
-	return nil
 }
 
 func (c *Controller) restoreNativeWindow(s *bridge.Session, id uint32, pid int32) error {
@@ -636,15 +759,17 @@ func (c *Controller) restoreNativeWindow(s *bridge.Session, id uint32, pid int32
 			delete(c.stageParked, childID)
 			c.discardFrame(childID)
 			delete(c.focusBlocked, childID)
+			delete(c.focusRequests, childID)
 		}
 	}
 	delete(c.open, id)
 	delete(c.stageParked, id)
 	c.discardFrame(id)
 	delete(c.focusBlocked, id)
-	c.syncVMWindow()
+	delete(c.focusRequests, id)
 	c.mu.Unlock()
 	c.frameMu.Unlock()
+	c.syncVMWindow()
 	err := c.subscribeWindow(context.Background(), s, id, pid, entry.root)
 	if err != nil {
 		c.syncTrayState()
@@ -780,9 +905,9 @@ func (c *Controller) windowSpec(w, owner protocol.GuestWindow) winhost.WindowSpe
 	spec := winhost.WindowSpec{
 		WindowID: w.ID, PID: w.PID, Title: w.Title, AppName: w.AppName, BundleID: w.BundleID,
 		Width: int(w.Width), Height: int(w.Height), X: int(w.X), Y: int(w.Y), HasPosition: true,
-		IsPopup: w.IsPopup, Borderless: c.preferences.WindowStyle == "borderless",
-		InputMode: c.preferences.InputMode, CtrlToCmd: c.preferences.CtrlToCmd, WinToCmd: c.preferences.WinToCmd,
-		FileDropEnabled: c.preferences.FileDropEnabled,
+		IsPopup: w.IsPopup, Borderless: c.state.Preferences.WindowStyle == "borderless",
+		InputMode: c.state.Preferences.InputMode, CtrlToCmd: c.state.Preferences.CtrlToCmd, WinToCmd: c.state.Preferences.WinToCmd,
+		FileDropEnabled: c.state.Preferences.FileDropEnabled,
 	}
 	for _, app := range c.apps {
 		if app.IconPNGBase64 == "" {
@@ -835,7 +960,9 @@ func (c *Controller) subscribeWindow(ctx context.Context, s *bridge.Session, id 
 		c.mu.Unlock()
 		return fmt.Errorf("window %d is still open for process %d", id, entry.spec.PID)
 	}
-	c.pendingOpen[id] = struct{}{}
+	pending := &pendingWindow{ready: make(chan struct{}), pid: pid}
+	defer close(pending.ready)
+	c.pendingOpen[id] = pending
 	c.mu.Unlock()
 	if !open {
 		if err := c.host.OpenWindow(spec); err != nil {
@@ -846,7 +973,11 @@ func (c *Controller) subscribeWindow(ctx context.Context, s *bridge.Session, id 
 			return err
 		}
 	}
+	start := time.Now()
 	_, err := s.SubscribeWindow(ctx, id, pid, c.host.WindowScaleMilli(id))
+	report(commandError("subscribe_window", id, pid, start, err))
+	// Preserve native visibility changes received while waiting for the subscription.
+	c.visibilityMu.Lock()
 	c.frameMu.Lock()
 	c.mu.Lock()
 	frame, buffered := c.pendingFrames[id]
@@ -868,7 +999,6 @@ func (c *Controller) subscribeWindow(ctx context.Context, s *bridge.Session, id 
 				spec = entry.spec
 			}
 			c.open[id] = openWindow{spec: spec, ownerID: owner.ID, root: root || entry.root}
-			c.syncVMWindow()
 			if buffered {
 				c.queueFrame(frame)
 			}
@@ -880,6 +1010,12 @@ func (c *Controller) subscribeWindow(ctx context.Context, s *bridge.Session, id 
 	}
 	c.mu.Unlock()
 	c.frameMu.Unlock()
+	if err == nil && pending.minimized != nil {
+		start := time.Now()
+		report(commandError("window_visibility", id, pid, start,
+			s.SendWindowVisibility(context.Background(), id, pid, *pending.minimized)))
+	}
+	c.visibilityMu.Unlock()
 	if err != nil {
 		if open {
 			return errors.Join(err, c.withdrawWindow(ctx, s, id, pid))
@@ -889,6 +1025,7 @@ func (c *Controller) subscribeWindow(ctx context.Context, s *bridge.Session, id 
 		}
 		return errors.Join(err, c.host.CloseWindow(id))
 	}
+	c.syncVMWindow()
 	c.syncTrayState()
 	return nil
 }
@@ -900,16 +1037,19 @@ func (c *Controller) removeWindow(ctx context.Context, s *bridge.Session, id uin
 		return err
 	}
 	c.mu.Lock()
+	entry := c.open[id]
 	delete(c.open, id)
 	delete(c.stageParked, id)
 	c.discardFrame(id)
 	delete(c.loggedFrames, id)
 	delete(c.focusBlocked, id)
-	c.syncVMWindow()
+	delete(c.focusRequests, id)
 	c.mu.Unlock()
 	c.frameMu.Unlock()
+	c.syncVMWindow()
 	c.syncTrayState()
-	return s.UnsubscribeWindow(ctx, id)
+	start := time.Now()
+	return commandError("unsubscribe_window", id, entry.spec.PID, start, s.UnsubscribeWindow(ctx, id))
 }
 
 func (c *Controller) withdraw(ctx context.Context, s *bridge.Session, id uint32, pid int32) error {
@@ -967,8 +1107,8 @@ func (c *Controller) retractAll() {
 	}
 	c.mu.Lock()
 	c.vmManualHidden = nil
-	c.syncVMWindow()
 	c.mu.Unlock()
+	c.syncVMWindow()
 	c.syncTrayState()
 }
 

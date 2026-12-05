@@ -23,6 +23,28 @@ private struct CaptureRetry {
     let nextAttempt: DispatchTime?
 }
 
+private final class FrameSocketHandshake: NSObject, URLSessionWebSocketDelegate {
+    let opened: AsyncStream<Void>
+    private let signal: AsyncStream<Void>.Continuation
+
+    override init() {
+        let channel = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        opened = channel.stream
+        signal = channel.continuation
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+        signal.yield()
+        signal.finish()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        signal.finish()
+    }
+
+    func finish() { signal.finish() }
+}
+
 private final class CommandQueue: @unchecked Sendable {
     typealias Entry = (command: Command, enqueuedAt: DispatchTime)
 
@@ -95,6 +117,8 @@ private final class FrameScheduler: @unchecked Sendable {
         ready = channel.stream
         signal = channel.continuation
     }
+
+    func wake() { signal.yield() }
 
     func register(windowID: UInt32, output: CaptureOutput) -> Bool {
         lock.withLock {
@@ -174,6 +198,7 @@ final class AgentConnection {
     }()
 
     private let socket: URLSessionWebSocketTask
+    private let framesURL: URL?
     private let session: URLSession
     private let dropURL: @Sendable (String, Int) -> URL?
     private let input = GuestInput()
@@ -186,9 +211,14 @@ final class AgentConnection {
     private var subscriptions: [UInt32: Subscription] = [:]
     private var lastSentCursor: String?
     private var lastCursorCheckAt: UInt64 = 0
-    private var dropTasks: [UUID: Task<Void, Never>] = [:]
+    private var backgroundTasks: [UUID: Task<Void, Never>] = [:]
+    private var frameConnectionTask: Task<Void, Never>?
+    private var frameSocket: URLSessionWebSocketTask?
+    private var frameSocketReady = false
+    private var useControlForFrames: Bool
     private var subscriptionRevision = 0
     private var tracked: [UInt32: Int32] = [:]
+    private var minimizedWindows: Set<UInt32> = []
     private var captures: [UInt32: WindowCapture] = [:] {
         didSet { updateCapturePolicies() }
     }
@@ -201,10 +231,13 @@ final class AgentConnection {
     private var starting: [UInt32: Task<Void, Error>] = [:]
     private var retries: [UInt32: CaptureRetry] = [:]
 
-    init(socket: URLSessionWebSocketTask, session: URLSession, dropURL: @escaping @Sendable (String, Int) -> URL?) {
+    init(socket: URLSessionWebSocketTask, framesURL: URL?, session: URLSession,
+         dropURL: @escaping @Sendable (String, Int) -> URL?) {
         self.socket = socket
+        self.framesURL = framesURL
         self.session = session
         self.dropURL = dropURL
+        useControlForFrames = framesURL == nil
     }
 
     func run() async throws {
@@ -212,6 +245,9 @@ final class AgentConnection {
         socket.maximumMessageSize = 448 * 1024 * 1024
         socket.resume()
         try await send(hello())
+        if let framesURL {
+            frameConnectionTask = Task { await connectFrames(to: framesURL) }
+        }
         let commands = CommandQueue()
         let windowLists = CommandQueue()
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -222,6 +258,7 @@ final class AgentConnection {
             group.addTask { await self.pumpFrames() }
             defer {
                 group.cancelAll()
+                cancelFrameConnection()
                 socket.cancel(with: .goingAway, reason: nil)
             }
             _ = try await group.next()
@@ -229,13 +266,16 @@ final class AgentConnection {
     }
 
     func shutdown() async {
+        cancelFrameConnection()
         socket.cancel(with: .goingAway, reason: nil)
-        let drops = Array(dropTasks.values)
-        dropTasks.removeAll()
-        for task in drops { task.cancel() }
+        let background = Array(backgroundTasks.values)
+        backgroundTasks.removeAll()
+        for task in background { task.cancel() }
         let pending = Array(starting.values)
         for task in pending { task.cancel() }
-        for task in drops { await task.value }
+        await frameConnectionTask?.value
+        frameConnectionTask = nil
+        for task in background { await task.value }
         for task in pending { _ = await task.result }
         frameScheduler.finish()
         let active = Array(captures.values)
@@ -298,7 +338,7 @@ final class AgentConnection {
                 try await send(AgentMessage(type: "error", code: "invalid_request", message: String(describing: error)))
                 continue
             }
-            if command.type == "ping" {
+            if command.type == "ping" || command.type == "list_menu_bar" {
                 try await handle(command)
             } else {
                 let queue = command.type == "list_windows" ? windowLists : commands
@@ -365,8 +405,23 @@ final class AgentConnection {
             let requestID = try command.require(command.requestId, "requestId")
             let pid = try command.require(command.pid, "pid")
             if command.type == "list_menu_bar" {
-                let menus = try await GuestMenuBar.list(pid: pid)
-                return AgentMessage(type: "menu_bar_snapshot", requestId: requestID, pid: pid, menus: menus)
+                let taskID = UUID()
+                backgroundTasks[taskID] = Task {
+                    defer { backgroundTasks.removeValue(forKey: taskID) }
+                    guard !Task.isCancelled else { return }
+                    let response: AgentMessage
+                    do {
+                        let menus = try await GuestMenuBar.list(pid: pid)
+                        response = AgentMessage(type: "menu_bar_snapshot", requestId: requestID, pid: pid, menus: menus)
+                    } catch {
+                        let code = (error as? AgentFailure)?.code ?? "operation_failed"
+                        response = AgentMessage(type: "error", requestId: requestID, code: code, message: error.localizedDescription)
+                    }
+                    guard !Task.isCancelled else { return }
+                    do { try await send(response) }
+                    catch { logAgentError("Could not report menu bar result: \(error.localizedDescription)") }
+                }
+                return nil
             }
             try await GuestMenuBar.press(pid: pid, path: command.require(command.menuPath, "path"))
             return CommandAckMessage(requestId: requestID, pid: pid)
@@ -395,10 +450,24 @@ final class AgentConnection {
             if subscriptions.isEmpty { lastSentCursor = nil }
             subscriptionRevision += 1
             tracked.removeValue(forKey: id)
+            minimizedWindows.remove(id)
             frameScheduler.remove(id)
             if preferredWindowID == id { preferredWindowID = nil }
             retries.removeValue(forKey: id)
             input.discardWindow(id)
+        case "window_visibility":
+            let id = try command.require(command.windowId, "windowId")
+            if command.minimized == true {
+                guard minimizedWindows.insert(id).inserted else { return nil }
+                frameScheduler.remove(id)
+                captures[id]?.fallback?.cancel()
+            } else {
+                guard minimizedWindows.remove(id) != nil else { return nil }
+            }
+            updateCapturePolicies()
+            if awaitingSubscriptionAck != id, !minimizedWindows.contains(id) {
+                activateFrames(for: id)
+            }
         case "drop_files":
             guard permissions.accessibility else {
                 throw AgentFailure("permission_required", "Grant Accessibility permission to control windows and send input.")
@@ -410,8 +479,8 @@ final class AgentConnection {
             }
             let window = try requestedWindow(command, refresh: true)
             let taskID = UUID()
-            dropTasks[taskID] = Task {
-                defer { dropTasks.removeValue(forKey: taskID) }
+            backgroundTasks[taskID] = Task {
+                defer { backgroundTasks.removeValue(forKey: taskID) }
                 let response: any Encodable
                 do {
                     try await input.dropFiles(files, dropID: command.dropId, window: window, session: session, dropURL: dropURL)
@@ -459,6 +528,8 @@ final class AgentConnection {
                 } else if command.kind == "scroll" {
                     preferredWindowID = window.id
                     await input.prepareForScroll(window)
+                } else if command.kind == "move", !window.isPopup {
+                    preferredWindowID = window.id
                 }
                 try input.mouse(command, window: window)
             case "input_key":
@@ -529,9 +600,8 @@ final class AgentConnection {
             let revision = subscriptionRevision
             let current = try await WindowCatalog.scan(accessibility: permissions.accessibility)
             if current != catalog {
-                let activeChanged = catalog?.activePID != current.activePID
                 catalog = current
-                if activeChanged { updateCapturePolicies() }
+                updateCapturePolicies()
                 try await send(snapshot(current))
             }
             if revision == subscriptionRevision { try await reconcile(current.windows) }
@@ -555,17 +625,52 @@ final class AgentConnection {
         return parent
     }
 
+    private func capturePriorities(adding windowID: UInt32? = nil) -> (active: UInt32?, multiWindow: Bool) {
+        var ids = Set(captures.keys)
+        if let windowID { ids.insert(windowID) }
+        let visible = ids.subtracting(minimizedWindows)
+        let preferred = preferredWindowID.flatMap { visible.contains($0) ? $0 : nil }
+        let main = catalog?.windows.first { $0.isMain && $0.pid == catalog?.activePID && visible.contains($0.id) }
+        let foreground = catalog?.windows.first { $0.pid == catalog?.activePID && visible.contains($0.id) }
+        return (preferred ?? main?.id ?? foreground?.id ?? visible.min(), ids.count > 1)
+    }
+
     private func updateCapturePolicies() {
-        let multiWindow = captures.count > 1
-        let active: Set<UInt32>
-        if let preferredWindowID {
-            active = captures[preferredWindowID] == nil ? [] : [preferredWindowID]
-        } else {
-            active = Set(captures.compactMap { $0.value.spec.pid == catalog?.activePID ? $0.key : nil })
-        }
-        let fallback = active.isEmpty ? captures.keys.min() : nil
+        let priorities = capturePriorities()
         for (id, capture) in captures {
-            capture.output.updatePolicy(active: active.contains(id) || id == fallback, multiWindow: multiWindow)
+            let previousFPS = capture.desiredFPS
+            capture.policy = CapturePolicy(active: id == priorities.active, multiWindow: priorities.multiWindow,
+                                           minimized: minimizedWindows.contains(id))
+            if capture.desiredFPS != previousFPS { scheduleConfigurationUpdate(capture) }
+        }
+    }
+
+    private func scheduleConfigurationUpdate(_ capture: WindowCapture) {
+        let id = capture.spec.windowID
+        guard starting[id] == nil, !capture.updatingConfiguration else { return }
+        // Only replace a pending debounce. An in-flight update must finish before another can start.
+        capture.configUpdateTask?.cancel()
+        capture.configUpdateTask = nil
+        let desiredFPS = capture.desiredFPS
+        guard desiredFPS != capture.appliedFPS else { return }
+        capture.configUpdateTask = Task {
+            if desiredFPS < capture.appliedFPS {
+                do { try await Task.sleep(nanoseconds: 150_000_000) }
+                catch { return }
+            }
+            guard !Task.isCancelled else { return }
+            capture.updatingConfiguration = true
+            do {
+                try await capture.updateConfiguration(spec: capture.spec, fps: desiredFPS)
+                capture.appliedFPS = desiredFPS
+            } catch {
+                if !Task.isCancelled {
+                    logAgentError("Could not set window \(id) capture rate to \(desiredFPS) fps: \(error.localizedDescription)")
+                }
+            }
+            capture.updatingConfiguration = false
+            capture.configUpdateTask = nil
+            if !Task.isCancelled, capture.desiredFPS != desiredFPS { scheduleConfigurationUpdate(capture) }
         }
     }
 
@@ -577,6 +682,7 @@ final class AgentConnection {
         }
         for id in closed {
             subscriptions.removeValue(forKey: id)
+            minimizedWindows.remove(id)
             frameScheduler.remove(id)
             input.discardWindow(id)
         }
@@ -619,14 +725,25 @@ final class AgentConnection {
     private func startCapture(_ spec: CaptureSpec, subscribing subscription: (rule: Subscription, deadline: DispatchTime)? = nil) async throws {
         let id = spec.windowID
         let task = Task {
-            defer { starting.removeValue(forKey: id) }
+            defer {
+                starting.removeValue(forKey: id)
+                if !Task.isCancelled, let capture = captures[id], capture.configUpdateTask == nil {
+                    scheduleConfigurationUpdate(capture)
+                }
+            }
             try checkSubscriptionDeadline(subscription?.deadline)
             if let existing = captures[id], existing.spec != spec, existing.spec.windowID == id,
                existing.spec.pid == spec.pid, CGPreflightScreenCaptureAccess() {
+                existing.configUpdateTask?.cancel()
+                await existing.configUpdateTask?.value
+                existing.configUpdateTask = nil
+                try Task.checkCancellation()
+                let fps = min(spec.maxFPS, existing.policy.targetFPS)
                 do {
-                    try await existing.stream.updateConfiguration(spec.configuration)
+                    try await existing.updateConfiguration(spec: spec, fps: fps)
                     if let failure = existing.startupFailure { throw failure.error }
                     existing.output.updateSpec(spec)
+                    existing.appliedFPS = fps
                 } catch {
                     logAgentError("Could not update capture for window \(id): \(error.localizedDescription)")
                 }
@@ -673,14 +790,18 @@ final class AgentConnection {
         guard let source = content.windows.first(where: { $0.windowID == id && $0.owningApplication?.processID == spec.pid }) else {
             throw AgentFailure("capture_unavailable", "ScreenCaptureKit cannot share window \(id) at the moment.")
         }
-        let output = CaptureOutput(spec: spec, submit: { [frameScheduler] output, data in
+        let priorities = capturePriorities(adding: id)
+        let policy = CapturePolicy(active: id == priorities.active, multiWindow: priorities.multiWindow,
+                                   minimized: minimizedWindows.contains(id))
+        let fps = min(spec.maxFPS, policy.targetFPS)
+        let output = CaptureOutput(spec: spec, policy: policy, submit: { [frameScheduler] output, data in
             frameScheduler.enqueueFrame(windowID: id, output: output, data: data)
         }) { [weak self] error, output, stopped in
             Task { await self?.captureFailed(id: id, output: output, error: error, stopped: stopped) }
         }
         let filter = SCContentFilter(desktopIndependentWindow: source)
-        let stream = SCStream(filter: filter, configuration: spec.configuration, delegate: output)
-        let capture = WindowCapture(output: output, stream: stream)
+        let stream = SCStream(filter: filter, configuration: spec.configuration(fps: fps), delegate: output)
+        let capture = WindowCapture(output: output, stream: stream, policy: policy, appliedFPS: fps)
         captures[id] = capture
         do {
             try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: output.queue)
@@ -704,7 +825,8 @@ final class AgentConnection {
             capture.fallback = Task { [weak self] in
                 do {
                     try await Task.sleep(nanoseconds: 250_000_000)
-                    guard self?.captures[id]?.output === output, !output.hasFrame else { return }
+                    guard self?.captures[id]?.output === output, self?.minimizedWindows.contains(id) == false,
+                          !output.hasFrame else { return }
                     let screenshotSpec = output.currentSpec
                     let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: screenshotSpec.configuration)
                     try Task.checkCancellation()
@@ -720,7 +842,7 @@ final class AgentConnection {
     }
 
     private func activateFrames(for id: UInt32, replay: Bool = false) {
-        guard let capture = captures[id], tracked[id] == capture.spec.pid else { return }
+        guard let capture = captures[id], tracked[id] == capture.spec.pid, !minimizedWindows.contains(id) else { return }
         if frameScheduler.register(windowID: id, output: capture.output) || replay {
             capture.output.replayLatestPacket()
         }
@@ -733,21 +855,90 @@ final class AgentConnection {
         retries[id] = CaptureRetry(count: count, nextAttempt: delay.map { DispatchTime.now() + .seconds($0) })
     }
 
+    private func connectFrames(to url: URL) async {
+        var hasOpened = false
+        var backoff: UInt64 = 500_000_000
+        while !Task.isCancelled {
+            let handshake = FrameSocketHandshake()
+            let frameSession = URLSession(configuration: .ephemeral, delegate: handshake, delegateQueue: nil)
+            let attempt = frameSession.webSocketTask(with: url)
+            frameSocket = attempt
+            attempt.resume()
+            let timeout = Task {
+                do { try await Task.sleep(nanoseconds: 5_000_000_000) }
+                catch { return }
+                handshake.finish()
+            }
+            var opened = false
+            for await _ in handshake.opened { opened = true }
+            timeout.cancel()
+
+            if opened, !Task.isCancelled {
+                let openedAt = DispatchTime.now()
+                if hasOpened {
+                    // A failed send may have dequeued the last frame of a now idle window.
+                    for capture in captures.values { capture.output.replayLatestPacket() }
+                }
+                hasOpened = true
+                frameSocketReady = true
+                frameScheduler.wake()
+                do {
+                    // Detect a remote close even when no windows are producing frames.
+                    while !Task.isCancelled { _ = try await attempt.receive() }
+                } catch {
+                    if !Task.isCancelled {
+                        logAgentError("Frame connection ended: \(error.localizedDescription)")
+                    }
+                }
+                if DispatchTime.now() >= openedAt + .seconds(2) { backoff = 500_000_000 }
+            }
+
+            frameSocketReady = false
+            frameSocket = nil
+            attempt.cancel(with: .goingAway, reason: nil)
+            frameSession.invalidateAndCancel()
+            guard !Task.isCancelled else { return }
+            if !hasOpened {
+                useControlForFrames = true
+                frameScheduler.wake()
+                return
+            }
+            do { try await Task.sleep(nanoseconds: backoff) }
+            catch { return }
+            backoff = min(backoff * 2, 2_000_000_000)
+        }
+    }
+
+    private func cancelFrameConnection() {
+        frameConnectionTask?.cancel()
+        frameSocket?.cancel(with: .goingAway, reason: nil)
+    }
+
     private func pumpFrames() async {
         for await _ in frameScheduler.ready {
             while !Task.isCancelled {
+                guard let activeSocket = useControlForFrames ? socket : (frameSocketReady ? frameSocket : nil)
+                else { break }
                 let activeWindows = Set(captures.compactMap { $0.value.spec.pid == catalog?.activePID ? $0.key : nil })
                 guard let frame = frameScheduler.dequeue(preferredWindowID: preferredWindowID, activeWindows: activeWindows)
                 else { break }
-                guard let capture = captures[frame.id], tracked[frame.id] == capture.spec.pid else { continue }
+                guard let capture = captures[frame.id], tracked[frame.id] == capture.spec.pid,
+                      !minimizedWindows.contains(frame.id) else { continue }
                 do {
-                    try await socket.send(.data(frame.data))
+                    try await activeSocket.send(.data(frame.data))
                 } catch {
-                    if !Task.isCancelled {
-                        logAgentError("Frame send failed: \(error.localizedDescription)")
+                    guard !Task.isCancelled else { return }
+                    logAgentError("Frame send failed: \(error.localizedDescription)")
+                    if activeSocket === socket {
                         socket.cancel(with: .goingAway, reason: nil)
+                        return
                     }
-                    return
+                    if frameSocket === activeSocket {
+                        frameSocketReady = false
+                        frameSocket = nil
+                        activeSocket.cancel()
+                    }
+                    continue
                 }
                 if captures[frame.id] === capture, tracked[frame.id] == capture.spec.pid {
                     retries.removeValue(forKey: frame.id)
@@ -782,6 +973,9 @@ final class AgentConnection {
     private func stop(_ capture: WindowCapture, streamStopped: Bool = false) async {
         capture.fallback?.cancel()
         capture.output.finish()
+        capture.configUpdateTask?.cancel()
+        await capture.configUpdateTask?.value
+        capture.configUpdateTask = nil
         if !streamStopped {
             do { try await capture.stream.stopCapture() }
             catch { logAgentError("Could not stop window \(capture.spec.windowID): \(error.localizedDescription)") }

@@ -84,6 +84,8 @@ func TestMessageWireFormat(t *testing.T) {
 		{&SubscribeWindow{"subscribe", 42, 123, true, 20, "png", 0}, `{"type":"subscribe_window","requestId":"subscribe","windowId":42,"pid":123,"followPopups":true,"maxFps":20,"format":"png"}`},
 		{&SubscribeWindow{"subscribe", 42, 123, true, 20, "png", 1500}, `{"type":"subscribe_window","requestId":"subscribe","windowId":42,"pid":123,"followPopups":true,"maxFps":20,"format":"png","targetScaleMilli":1500}`},
 		{&UnsubscribeWindow{42}, `{"type":"unsubscribe_window","windowId":42}`},
+		{&WindowVisibility{42, 123, true}, `{"type":"window_visibility","windowId":42,"pid":123,"minimized":true}`},
+		{&WindowVisibility{42, 123, false}, `{"type":"window_visibility","windowId":42,"pid":123,"minimized":false}`},
 		{&FocusWindow{42, 123}, `{"type":"focus_window","windowId":42,"pid":123}`},
 		{&ResizeWindow{42, 123, 1024, 768, 0}, `{"type":"resize_window","windowId":42,"pid":123,"width":1024,"height":768}`},
 		{&ResizeWindow{42, 123, 1024, 768, 2000}, `{"type":"resize_window","windowId":42,"pid":123,"width":1024,"height":768,"targetScaleMilli":2000}`},

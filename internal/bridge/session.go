@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"fmt"
 	"go/version"
@@ -20,10 +21,14 @@ const writeTimeout = 2 * time.Second
 const dropFilesTimeout = 15 * time.Second
 
 type Session struct {
-	socket *ws.Conn
-	conn   net.Conn
-	done   chan struct{}
-	since  time.Time
+	socket    *ws.Conn
+	conn      net.Conn
+	done      chan struct{}
+	since     time.Time
+	sessionID string
+
+	frameMu     sync.Mutex
+	frameSocket *ws.Conn
 
 	stopOnce     sync.Once
 	writeMu      sync.Mutex
@@ -33,10 +38,13 @@ type Session struct {
 	pending      map[string]chan protocol.Message
 }
 
-func newSession(socket *ws.Conn, conn net.Conn) *Session {
+func newSession(socket *ws.Conn, conn net.Conn, sessionID string) *Session {
+	if sessionID == "" {
+		sessionID = rand.Text()
+	}
 	now := time.Now()
 	s := &Session{
-		socket: socket, conn: conn, done: make(chan struct{}), since: now.UTC(),
+		socket: socket, conn: conn, done: make(chan struct{}), since: now.UTC(), sessionID: sessionID,
 		pending: make(map[string]chan protocol.Message),
 	}
 	s.lastActivity.Store(now.UnixNano())
@@ -50,9 +58,44 @@ func (s *Session) noteActivity() {
 func (s *Session) ConnectedSince() time.Time { return s.since }
 func (s *Session) Done() <-chan struct{}     { return s.done }
 
+func (s *Session) attachFrameConn(socket *ws.Conn) bool {
+	s.frameMu.Lock()
+	defer s.frameMu.Unlock()
+	select {
+	case <-s.done:
+		return false
+	default:
+	}
+	if s.frameSocket != nil {
+		_ = s.frameSocket.Close()
+	}
+	s.frameSocket = socket
+	return true
+}
+
+func (s *Session) detachFrameConn(socket *ws.Conn) {
+	s.frameMu.Lock()
+	defer s.frameMu.Unlock()
+	if s.frameSocket == socket {
+		s.frameSocket = nil
+	}
+}
+
+func (s *Session) hasFrameConn(socket *ws.Conn) bool {
+	s.frameMu.Lock()
+	defer s.frameMu.Unlock()
+	return s.frameSocket == socket
+}
+
 func (s *Session) stop(code uint16) {
 	s.stopOnce.Do(func() {
+		s.frameMu.Lock()
 		close(s.done)
+		if s.frameSocket != nil {
+			_ = s.frameSocket.Close()
+			s.frameSocket = nil
+		}
+		s.frameMu.Unlock()
 		if code != 0 {
 			s.writeMu.Lock()
 			// The close frame is best effort when the peer has already left.
@@ -255,6 +298,10 @@ func (s *Session) SubscribeWindow(ctx context.Context, windowID uint32, pid int3
 
 func (s *Session) UnsubscribeWindow(ctx context.Context, id uint32) error {
 	return s.send(ctx, protocol.UnsubscribeWindow{WindowID: id})
+}
+
+func (s *Session) SendWindowVisibility(ctx context.Context, windowID uint32, pid int32, minimized bool) error {
+	return s.send(ctx, protocol.WindowVisibility{WindowID: windowID, PID: pid, Minimized: minimized})
 }
 
 func SupportsFocusAck(agentVersion string) bool {

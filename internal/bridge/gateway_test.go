@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -398,4 +399,116 @@ func TestMatchedLaunchErrorAndCanceledRequest(t *testing.T) {
 	if err := receive(t, ctx, done); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled request: %v", err)
 	}
+}
+
+func TestDedicatedFrameWebSocket(t *testing.T) {
+	connected, disconnected := make(chan *Session, 2), make(chan *Session, 2)
+	type delivery struct {
+		session *Session
+		frame   protocol.FramePacket
+	}
+	frames := make(chan delivery, 2)
+	unblock := make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
+	g, ctx := testGateway(t, Callbacks{
+		OnConnect:    func(s *Session) { connected <- s },
+		OnDisconnect: func(s *Session) { disconnected <- s },
+		OnFrame: func(s *Session, frame protocol.FramePacket) {
+			frames <- delivery{session: s, frame: frame}
+			<-unblock
+		},
+	})
+	t.Cleanup(release)
+	address := fmt.Sprintf("ws://127.0.0.1:%d/ws", g.Port())
+	videoAddress := address + "/frames"
+	token := "?token=" + testToken
+	reject := func(url, status string) {
+		t.Helper()
+		socket, err := ws.Dial(ctx, url, nil)
+		if socket != nil {
+			_ = socket.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), status) {
+			t.Fatalf("handshake with %s: %v, want %s", url, err, status)
+		}
+	}
+	reject(videoAddress, "401")
+	reject(videoAddress+token, "404")
+
+	control := dialAgent(t, ctx, address+token+"&sessionId=guest", nil)
+	video := dialAgent(t, ctx, videoAddress+"?sessionId=guest", http.Header{"Authorization": {"Bearer " + testToken}})
+	s := receive(t, ctx, connected)
+	reject(videoAddress+token+"&sessionId=other", "409")
+	frame := protocol.FramePacket{WindowID: 42, Width: 1, Height: 1, ScaleMilli: 1000, Format: protocol.FrameFormatPNG, Payload: []byte{11}}
+	sendFrame := func(conn *ws.Conn) {
+		t.Helper()
+		if err := conn.WriteMessage(ws.Binary, protocol.EncodeFrame(frame)); err != nil {
+			t.Fatal(err)
+		}
+		got := receive(t, ctx, frames)
+		if got.session != s || !reflect.DeepEqual(got.frame, frame) {
+			t.Fatalf("unexpected frame delivery: %+v", got)
+		}
+	}
+	before := s.lastActivity.Load()
+	sendFrame(video)
+	if s.lastActivity.Load() != before {
+		t.Fatal("video activity refreshed the control heartbeat")
+	}
+
+	result := make(chan error, 1)
+	pingControl := func() {
+		t.Helper()
+		go func() { result <- s.SendPing(ctx) }()
+		ping := readMessage[*protocol.Ping](t, control)
+		writeMessage(t, control, protocol.Pong{TS: ping.TS})
+		if err := receive(t, ctx, result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pingControl()
+	go func() {
+		_, err := s.SubscribeWindow(ctx, frame.WindowID, 123, 1000)
+		result <- err
+	}()
+	subscribe := readMessage[*protocol.SubscribeWindow](t, control)
+	writeMessage(t, control, protocol.CommandAckMessage{RequestID: subscribe.RequestID, OK: true})
+	if err := receive(t, ctx, result); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	go func() { result <- s.SendWindowVisibility(ctx, frame.WindowID, 123, true) }()
+	if got := readMessage[*protocol.WindowVisibility](t, control); *got != (protocol.WindowVisibility{WindowID: frame.WindowID, PID: 123, Minimized: true}) {
+		t.Fatalf("unexpected visibility message: %+v", got)
+	}
+	if err := receive(t, ctx, result); err != nil {
+		t.Fatal(err)
+	}
+
+	// A new video socket replaces the previous one. The empty session ID binds to the active control.
+	replacement := dialAgent(t, ctx, videoAddress+token, nil)
+	sendFrame(replacement)
+	expectClosed := func(conn *ws.Conn) {
+		t.Helper()
+		if _, _, err := conn.ReadMessage(); err == nil || ctx.Err() != nil {
+			t.Fatalf("frame socket did not close promptly: %v", err)
+		}
+	}
+	expectClosed(video)
+	if err := replacement.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pingControl()
+	last := dialAgent(t, ctx, videoAddress+token+"&sessionId=guest", nil)
+	sendFrame(last)
+	if len(connected) != 0 || len(disconnected) != 0 {
+		t.Fatal("video attachment changed the control session")
+	}
+	if err := control.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if receive(t, ctx, disconnected) != s {
+		t.Fatal("unexpected control session disconnected")
+	}
+	expectClosed(last)
 }

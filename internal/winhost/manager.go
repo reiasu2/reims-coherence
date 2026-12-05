@@ -36,6 +36,7 @@ type WindowSpec struct {
 type Callbacks struct {
 	OnFocus              func(windowID uint32, pid int32)
 	OnResize             func(windowID uint32, pid int32, width, height int)
+	OnMinimized          func(windowID uint32, pid int32, minimized bool)
 	OnClose              func(windowID uint32, pid int32, byUser bool)
 	OnMouse              func(ev protocol.MouseEvent)
 	OnKey                func(ev protocol.KeyEvent)
@@ -75,6 +76,9 @@ type Manager interface {
 	OpenWindow(spec WindowSpec) error
 	UpdateWindow(spec WindowSpec) error
 	PushFrame(frame protocol.FramePacket) error
+	// PrepareFrame decodes a frame. The returned function must be called once to
+	// queue it for presentation or release its pixels if it is no longer current.
+	PrepareFrame(frame protocol.FramePacket) (finish func(present bool), err error)
 	CloseWindow(windowID uint32) error
 	HasWindow(windowID uint32) bool
 	WindowScaleMilli(windowID uint32) int

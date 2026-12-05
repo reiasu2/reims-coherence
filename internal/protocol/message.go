@@ -112,6 +112,12 @@ type UnsubscribeWindow struct {
 	WindowID uint32 `json:"windowId"`
 }
 
+type WindowVisibility struct {
+	WindowID  uint32 `json:"windowId"`
+	PID       int32  `json:"pid"`
+	Minimized bool   `json:"minimized"`
+}
+
 type FocusWindow struct {
 	WindowID uint32 `json:"windowId"`
 	PID      int32  `json:"pid"`
@@ -164,6 +170,7 @@ func (MenuBarSnapshot) messageType() string    { return "menu_bar_snapshot" }
 func (PressMenuItem) messageType() string      { return "press_menu_item" }
 func (SubscribeWindow) messageType() string    { return "subscribe_window" }
 func (UnsubscribeWindow) messageType() string  { return "unsubscribe_window" }
+func (WindowVisibility) messageType() string   { return "window_visibility" }
 func (FocusWindow) messageType() string        { return "focus_window" }
 func (ResizeWindow) messageType() string       { return "resize_window" }
 func (CloseWindow) messageType() string        { return "close_window" }
@@ -233,6 +240,8 @@ func DecodeMessage(raw []byte) (Message, error) {
 		msg = &SubscribeWindow{}
 	case (UnsubscribeWindow{}).messageType():
 		msg = &UnsubscribeWindow{}
+	case (WindowVisibility{}).messageType():
+		msg = &WindowVisibility{}
 	case (FocusWindow{}).messageType():
 		msg = &FocusWindow{}
 	case (ResizeWindow{}).messageType():

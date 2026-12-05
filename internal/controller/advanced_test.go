@@ -15,6 +15,7 @@ import (
 
 	"github.com/reiasu2/reims-coherence/internal/agentembed"
 	"github.com/reiasu2/reims-coherence/internal/protocol"
+	"github.com/reiasu2/reims-coherence/internal/store"
 	"github.com/reiasu2/reims-coherence/internal/winhost"
 )
 
@@ -85,9 +86,9 @@ func TestTraySettingsAndCallbacks(t *testing.T) {
 	equal(t, f.host.OpenWindowIDs(), []uint32{})
 	equal(t, tray().VMWindowHidden, false)
 	equal(t, tray().Windows[0].Open || tray().Windows[1].Open, false)
-	f.mu.Lock()
+	f.vmHideMu.Lock()
 	lastVMCall := hider.calls[len(hider.calls)-1]
-	f.mu.Unlock()
+	f.vmHideMu.Unlock()
 	equal(t, lastVMCall, false)
 
 	if err := f.agent.Close(); err != nil {
@@ -275,9 +276,9 @@ func TestFileDropWithoutGatewayUsesBase64(t *testing.T) {
 	f.openWindowForTest(window.ID, window.PID)
 	f.mu.Lock()
 	c := &Controller{
-		session:     f.session,
-		open:        map[uint32]openWindow{window.ID: f.open[window.ID]},
-		preferences: protocol.Preferences{FileDropEnabled: true},
+		session: f.session,
+		open:    map[uint32]openWindow{window.ID: f.open[window.ID]},
+		state:   store.State{Preferences: protocol.Preferences{FileDropEnabled: true}},
 	}
 	f.mu.Unlock()
 	path := filepath.Join(t.TempDir(), "a.png")
@@ -356,8 +357,8 @@ func TestAutoHideVMWindowLifecycle(t *testing.T) {
 	f.mu.Unlock()
 	check := func(want ...bool) {
 		t.Helper()
-		f.mu.Lock()
-		defer f.mu.Unlock()
+		f.vmHideMu.Lock()
+		defer f.vmHideMu.Unlock()
 		equal(t, hider.calls, want)
 		hider.calls = nil
 	}
@@ -401,6 +402,7 @@ func TestAutoHideVMWindowLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.waitFor(func(c *Controller) bool { return c.session == nil })
+	f.waitForHost(func() bool { return !f.host.HasWindow(first.ID) })
 	check(false)
 	f.connect()
 	f.snapshot(2, first)

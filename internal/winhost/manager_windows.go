@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"unsafe"
 
 	"github.com/reiasu2/reims-coherence/internal/protocol"
@@ -23,6 +25,9 @@ type uiCall struct {
 	run    func() error
 	result chan error
 }
+
+// The dispatcher already routes this private message to dispatch, including in modal loops.
+const wmWake = wmRun
 
 type callbackKind uint8
 
@@ -52,8 +57,18 @@ type windowsManager struct {
 	err     error
 	wake    uintptr
 
+	pendingMu        sync.Mutex
+	pendingStopped   bool
+	pendingCursor    string
+	hasPendingCursor bool
+	pendingTray      *TrayState
+	pendingFrames    map[uint32]bitmap
+	windowScales     map[uint32]int
+	wakePosted       atomic.Bool
+
 	// Only the UI thread accesses the windows and their state.
 	open           map[uint32]*nativeWindow
+	drainedFrames  map[uint32]bitmap
 	threadID       uintptr
 	instance       uintptr
 	keyboardHook   uintptr
@@ -75,10 +90,13 @@ type windowsManager struct {
 
 func NewManager(cb Callbacks) Manager {
 	m := &windowsManager{
-		cb:           cb,
-		done:         make(chan struct{}),
-		open:         make(map[uint32]*nativeWindow),
-		callbackCond: sync.NewCond(&sync.Mutex{}),
+		cb:            cb,
+		done:          make(chan struct{}),
+		open:          make(map[uint32]*nativeWindow),
+		windowScales:  make(map[uint32]int),
+		pendingFrames: make(map[uint32]bitmap),
+		drainedFrames: make(map[uint32]bitmap),
+		callbackCond:  sync.NewCond(&sync.Mutex{}),
 	}
 	ready := make(chan struct{})
 	go m.runCallbacks()
@@ -159,6 +177,15 @@ func (m *windowsManager) run(ready chan<- struct{}) {
 	m.closing = true
 	m.queue = nil
 	m.mu.Unlock()
+	m.pendingMu.Lock()
+	m.pendingStopped = true
+	for _, frame := range m.pendingFrames {
+		recyclePixels(frame.pixels)
+	}
+	clear(m.pendingFrames)
+	clear(m.windowScales)
+	m.pendingTray = nil
+	m.pendingMu.Unlock()
 	m.removeTray()
 	for _, w := range m.open {
 		m.recordError(w.close(false))
@@ -173,7 +200,7 @@ func (m *windowsManager) run(ready chan<- struct{}) {
 func (m *windowsManager) recordError(err error) {
 	if err != nil {
 		m.mu.Lock()
-		m.err = errors.Join(m.err, err)
+		m.err = err
 		m.mu.Unlock()
 	}
 }
@@ -194,11 +221,12 @@ func (m *windowsManager) submit(run func() error, closing bool) error {
 		}
 		return errClosed
 	}
-	if len(m.queue) == 0 {
-		if ok, _, err := postMessage.Call(m.wake, wmRun, 0, 0); ok == 0 {
-			m.mu.Unlock()
-			return fmt.Errorf("notify window dispatcher: %w", err)
-		}
+	m.pendingMu.Lock()
+	err := m.postWake()
+	m.pendingMu.Unlock()
+	if err != nil {
+		m.mu.Unlock()
+		return err
 	}
 	result := make(chan error, 1)
 	m.queue = append(m.queue, uiCall{run: run, result: result})
@@ -226,11 +254,50 @@ func (m *windowsManager) submit(run func() error, closing bool) error {
 	}
 }
 
+// postWake is called with pendingMu held.
+func (m *windowsManager) postWake() error {
+	if m.wakePosted.CompareAndSwap(false, true) {
+		if ok, _, err := postMessage.Call(m.wake, wmWake, 0, 0); ok == 0 {
+			m.wakePosted.Store(false)
+			return fmt.Errorf("notify window dispatcher: %w", err)
+		}
+	}
+	return nil
+}
+
 func (m *windowsManager) dispatch() {
 	m.mu.Lock()
+	m.pendingMu.Lock()
+	m.wakePosted.Store(false)
+	cursor, hasCursor, tray, frames := m.pendingCursor, m.hasPendingCursor, m.pendingTray, m.pendingFrames
+	m.hasPendingCursor, m.pendingTray, m.pendingFrames = false, nil, m.drainedFrames
 	calls := m.queue
 	m.queue = nil
+	m.pendingMu.Unlock()
 	m.mu.Unlock()
+
+	for id, frame := range frames {
+		w := m.open[id]
+		if w == nil {
+			recyclePixels(frame.pixels)
+			continue
+		}
+		previous := w.frame
+		w.frame = frame
+		recyclePixels(previous.pixels)
+		if ok, _, err := invalidateRect.Call(w.hwnd, 0, 0); ok == 0 {
+			m.recordError(fmt.Errorf("invalidate window %d: %w", id, err))
+		}
+	}
+	clear(frames)
+	m.drainedFrames = frames
+	if hasCursor {
+		m.recordError(m.applyCursor(cursor))
+	}
+	if tray != nil {
+		m.trayState = *tray
+		m.refreshTray()
+	}
 	for _, call := range calls {
 		call.result <- call.run()
 	}
@@ -321,21 +388,37 @@ func (m *windowsManager) UpdateWindow(spec WindowSpec) error {
 }
 
 func (m *windowsManager) PushFrame(frame protocol.FramePacket) error {
+	finish, err := m.PrepareFrame(frame)
+	if err == nil {
+		finish(true)
+	}
+	return err
+}
+
+func (m *windowsManager) PrepareFrame(frame protocol.FramePacket) (func(bool), error) {
 	b, err := decodeFrame(frame)
 	if err != nil {
-		return fmt.Errorf("window %d: %w", frame.WindowID, err)
+		return nil, fmt.Errorf("window %d: %w", frame.WindowID, err)
 	}
-	return m.submit(func() error {
-		w := m.open[frame.WindowID]
-		if w == nil {
-			return fmt.Errorf("window %d is not open", frame.WindowID)
+	id := frame.WindowID
+	return func(present bool) {
+		if !present {
+			recyclePixels(b.pixels)
+			return
 		}
-		if ok, _, err := invalidateRect.Call(w.hwnd, 0, 0); ok == 0 {
-			return fmt.Errorf("invalidate window %d: %w", frame.WindowID, err)
+		m.pendingMu.Lock()
+		if _, open := m.windowScales[id]; !open {
+			m.pendingMu.Unlock()
+			recyclePixels(b.pixels)
+			return
 		}
-		w.frame = b
-		return nil
-	}, false)
+		prior := m.pendingFrames[id]
+		m.pendingFrames[id] = b
+		err := m.postWake()
+		m.pendingMu.Unlock()
+		recyclePixels(prior.pixels)
+		m.recordError(err)
+	}, nil
 }
 
 func (m *windowsManager) CloseWindow(windowID uint32) error {
@@ -348,40 +431,25 @@ func (m *windowsManager) CloseWindow(windowID uint32) error {
 }
 
 func (m *windowsManager) HasWindow(windowID uint32) bool {
-	var found bool
-	if err := m.submit(func() error {
-		found = m.open[windowID] != nil
-		return nil
-	}, false); err != nil {
-		return false
-	}
-	return found
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	_, open := m.windowScales[windowID]
+	return open
 }
 
 func (m *windowsManager) WindowScaleMilli(windowID uint32) int {
-	var scale int
-	if err := m.submit(func() error {
-		if w := m.open[windowID]; w != nil && w.dpi > 0 {
-			scale = (w.dpi*1000 + 48) / 96
-		}
-		return nil
-	}, false); err != nil {
-		return 0
-	}
-	return scale
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	return m.windowScales[windowID]
 }
 
 func (m *windowsManager) OpenWindowIDs() []uint32 {
-	var ids []uint32
-	if err := m.submit(func() error {
-		ids = make([]uint32, 0, len(m.open))
-		for id := range m.open {
-			ids = append(ids, id)
-		}
-		return nil
-	}, false); err != nil {
-		return []uint32{}
+	m.pendingMu.Lock()
+	ids := make([]uint32, 0, len(m.windowScales))
+	for id := range m.windowScales {
+		ids = append(ids, id)
 	}
+	m.pendingMu.Unlock()
 	slices.Sort(ids)
 	return ids
 }
@@ -407,33 +475,43 @@ func (m *windowsManager) SetPreferences(prefs protocol.Preferences) {
 }
 
 func (m *windowsManager) SetCursor(name string) {
-	err := m.submit(func() error {
-		id := cursorResourceID(name)
-		if id == m.cursorID {
+	m.pendingMu.Lock()
+	if m.wake == 0 || m.pendingStopped {
+		m.pendingMu.Unlock()
+		return
+	}
+	m.pendingCursor, m.hasPendingCursor = name, true
+	err := m.postWake()
+	m.pendingMu.Unlock()
+	m.recordError(err)
+}
+
+func (m *windowsManager) applyCursor(name string) error {
+	id := cursorResourceID(name)
+	if id == m.cursorID {
+		return nil
+	}
+	cursor, _, err := loadCursor.Call(0, id)
+	if cursor == 0 {
+		return fmt.Errorf("load cursor %q: %w", name, err)
+	}
+	m.cursor, m.cursorID = cursor, id
+	var pt winPoint
+	if ok, _, err := getCursorPos.Call(uintptr(unsafe.Pointer(&pt))); ok == 0 {
+		if errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
 			return nil
 		}
-		cursor, _, err := loadCursor.Call(0, id)
-		if cursor == 0 {
-			return fmt.Errorf("load cursor %q: %w", name, err)
-		}
-		m.cursor, m.cursorID = cursor, id
-		var pt winPoint
-		if ok, _, err := getCursorPos.Call(uintptr(unsafe.Pointer(&pt))); ok == 0 {
-			return fmt.Errorf("get cursor position: %w", err)
-		}
-		hwnd := windowAtPoint(pt)
-		if entry, ok := windows.Load(hwnd); ok && entry.(*nativeWindow).manager == m {
-			position := uintptr(uint32(uint16(pt.x)) | uint32(uint16(pt.y))<<16)
-			hit, _, _ := sendMessage.Call(hwnd, wmNCHitTest, 0, position)
-			if hit == htClient {
-				setNativeCursor.Call(cursor)
-			}
-		}
-		return nil
-	}, false)
-	if !errors.Is(err, errClosed) {
-		m.recordError(err)
+		return fmt.Errorf("get cursor position: %w", err)
 	}
+	hwnd := windowAtPoint(pt)
+	if entry, ok := windows.Load(hwnd); ok && entry.(*nativeWindow).manager == m {
+		position := uintptr(uint32(uint16(pt.x)) | uint32(uint16(pt.y))<<16)
+		hit, _, _ := sendMessage.Call(hwnd, wmNCHitTest, 0, position)
+		if hit == htClient {
+			setNativeCursor.Call(cursor)
+		}
+	}
+	return nil
 }
 
 func (m *windowsManager) Close() error {

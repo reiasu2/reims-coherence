@@ -25,3 +25,7 @@ func (unsupportedManager) SetPreferences(protocol.Preferences)  {}
 func (unsupportedManager) SetCursor(string)                     {}
 func (unsupportedManager) BringToFront(uint32) error            { return errUnsupported }
 func (unsupportedManager) Close() error                         { return nil }
+
+func (unsupportedManager) PrepareFrame(protocol.FramePacket) (func(bool), error) {
+	return nil, errUnsupported
+}

@@ -71,11 +71,15 @@ func registerTaskbarCreated() uint32 {
 func (m *windowsManager) SetTrayState(state TrayState) {
 	state.Windows = slices.Clone(state.Windows)
 	state.Apps = slices.Clone(state.Apps)
-	_ = m.submit(func() error {
-		m.trayState = state
-		m.refreshTray()
-		return nil
-	}, false)
+	m.pendingMu.Lock()
+	if m.wake == 0 || m.pendingStopped {
+		m.pendingMu.Unlock()
+		return
+	}
+	m.pendingTray = &state
+	err := m.postWake()
+	m.pendingMu.Unlock()
+	m.recordError(err)
 }
 
 func (m *windowsManager) refreshTray() {

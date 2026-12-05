@@ -58,20 +58,32 @@ func (m *memoryHost) UpdateWindow(spec winhost.WindowSpec) error {
 }
 
 func (m *memoryHost) PushFrame(frame protocol.FramePacket) error {
+	finish, err := m.PrepareFrame(frame)
+	if err == nil {
+		finish(true)
+	}
+	return err
+}
+
+func (m *memoryHost) PrepareFrame(frame protocol.FramePacket) (func(bool), error) {
 	m.mu.Lock()
 	beforePush := m.beforePush
 	m.mu.Unlock()
 	if beforePush != nil {
 		beforePush(frame)
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.frames = append(m.frames, frame)
-	select {
-	case m.framePushed <- struct{}{}:
-	default:
-	}
-	return nil
+	return func(present bool) {
+		if !present {
+			return
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.frames = append(m.frames, frame)
+		select {
+		case m.framePushed <- struct{}{}:
+		default:
+		}
+	}, nil
 }
 
 func (m *memoryHost) CloseWindow(id uint32) error {
@@ -244,6 +256,11 @@ func (f *fixture) expectFocus() (protocol.FocusWindow, string) {
 	if _, ok := msg.(*protocol.FocusWindow); !ok {
 		f.t.Fatalf("unexpected host command %T, want focus_window", msg)
 	}
+	return f.decodeFocus(raw)
+}
+
+func (f *fixture) decodeFocus(raw []byte) (protocol.FocusWindow, string) {
+	f.t.Helper()
 	var req struct {
 		protocol.FocusWindow
 		RequestID string `json:"requestId"`
@@ -577,6 +594,11 @@ func TestWindowFollowingCallbacksAndDisconnect(t *testing.T) {
 	equal(t, focus.WindowID, main.ID)
 	f.send(protocol.CommandAckMessage{RequestID: requestID, OK: true, WindowID: main.ID})
 	<-focused
+	f.waitForHost(func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.focusBlocked[main.ID] == 0
+	})
 	f.host.callbacks.OnResize(main.ID, main.PID, 800, 500)
 	equal(t, expect[*protocol.ResizeWindow](f).Width, 800)
 	mouse := protocol.MouseEvent{WindowID: main.ID, PID: main.PID, Kind: "down", Button: "left", X: 2}
@@ -991,6 +1013,21 @@ func TestSubscriptionDeliversFirstFrameBeforeOpenRegistration(t *testing.T) {
 	}
 }
 
+func TestWindowVisibilityWhileSubscribing(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	w := protocol.GuestWindow{ID: 1, PID: 12, IsMain: true}
+	f.snapshot(1, w)
+	opened := f.begin("windows-open", `{"windowId":1,"pid":12}`)
+	req := expect[*protocol.SubscribeWindow](f)
+	f.host.callbacks.OnMinimized(w.ID, w.PID, true)
+	f.send(protocol.CommandAckMessage{RequestID: req.RequestID, OK: true, WindowID: w.ID})
+	equal(t, *expect[*protocol.WindowVisibility](f), protocol.WindowVisibility{WindowID: w.ID, PID: w.PID, Minimized: true})
+	f.finish(opened)
+	f.host.callbacks.OnMinimized(w.ID, w.PID, false)
+	equal(t, *expect[*protocol.WindowVisibility](f), protocol.WindowVisibility{WindowID: w.ID, PID: w.PID, Minimized: false})
+}
+
 func TestFrameWorkerKeepsLatestFrameForEachWindow(t *testing.T) {
 	f := newFixture(t)
 	f.connect()
@@ -1001,13 +1038,14 @@ func TestFrameWorkerKeepsLatestFrameForEachWindow(t *testing.T) {
 	f.openWindowForTest(second.ID, second.PID)
 
 	send, release := f.blockFirstFrame()
-	inFlight := send(first.ID, 1)
+	send(first.ID, 1)
 	send(first.ID, 2)
 	secondLatest := send(second.ID, 3)
+	equal(t, f.waitForFrames(1), []protocol.FramePacket{secondLatest})
 	firstLatest := send(first.ID, 4)
 	f.snapshot(2, first, second)
 	release()
-	equal(t, f.waitForFrames(3), []protocol.FramePacket{inFlight, firstLatest, secondLatest})
+	equal(t, f.waitForFrames(2), []protocol.FramePacket{secondLatest, firstLatest})
 }
 
 func TestCloseWaitsForFrameWorkerAndDiscardsQueuedFrames(t *testing.T) {
@@ -1018,7 +1056,7 @@ func TestCloseWaitsForFrameWorkerAndDiscardsQueuedFrames(t *testing.T) {
 	f.openWindowForTest(w.ID, w.PID)
 
 	send, release := f.blockFirstFrame()
-	inFlight := send(w.ID, 1)
+	send(w.ID, 1)
 	send(w.ID, 2)
 	f.snapshot(2, w)
 	closed := make(chan error, 1)
@@ -1040,11 +1078,11 @@ func TestCloseWaitsForFrameWorkerAndDiscardsQueuedFrames(t *testing.T) {
 	default:
 		t.Fatal("Close returned before the frame worker exited")
 	}
-	equal(t, f.waitForFrames(0), []protocol.FramePacket{inFlight})
+	equal(t, len(f.waitForFrames(0)), 0)
 	f.host.mu.Lock()
 	framesAtClose := f.host.framesAtClose
 	f.host.mu.Unlock()
-	equal(t, framesAtClose, 1)
+	equal(t, framesAtClose, 0)
 }
 
 func (f *fixture) blockFirstFrame() (func(uint32, byte) protocol.FramePacket, func()) {
@@ -1141,36 +1179,53 @@ func TestFocusRejectionBlocksKeyboardUntilConfirmed(t *testing.T) {
 	in := protocol.TextEvent{WindowID: w.ID, PID: w.PID, Text: "你好"}
 	mouse := protocol.MouseEvent{WindowID: w.ID, PID: w.PID, Kind: "down", Button: "left"}
 
-	for _, accept := range []bool{false, true} {
-		done := make(chan struct{})
-		go func() {
-			if accept {
-				f.host.callbacks.OnMouse(mouse)
-			} else {
-				f.host.callbacks.OnFocus(w.ID, w.PID)
-			}
-			close(done)
-		}()
-		focus, id := f.expectFocus()
-		equal(t, focus.WindowID, w.ID)
-		f.host.callbacks.OnKey(key)
-		f.host.callbacks.OnText(in)
-		if accept {
-			f.send(protocol.CommandAckMessage{RequestID: id, OK: true, WindowID: w.ID})
-		} else {
-			f.send(protocol.Error{RequestID: id, Code: "focus_failed"})
-		}
-		<-done
-		f.host.callbacks.OnKey(key)
-		f.host.callbacks.OnText(in)
-		if accept {
-			equal(t, expect[*protocol.InputMouse](f).MouseEvent, mouse)
-			equal(t, expect[*protocol.InputKey](f).KeyEvent, key)
-			equal(t, expect[*protocol.InputText](f).TextEvent, in)
-		}
-		f.host.callbacks.OnResize(w.ID, w.PID, 100, 100)
-		equal(t, expect[*protocol.ResizeWindow](f).WindowID, w.ID)
+	waitForFocus := func(blocked bool) {
+		f.waitForHost(func() bool {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.focusRequests[w.ID] == nil && (f.focusBlocked[w.ID] != 0) == blocked
+		})
 	}
+	f.host.callbacks.OnFocus(w.ID, w.PID)
+	focus, id := f.expectFocus()
+	equal(t, focus.WindowID, w.ID)
+	f.host.callbacks.OnKey(key)
+	f.host.callbacks.OnText(in)
+	f.host.callbacks.OnResize(w.ID, w.PID, 100, 100)
+	equal(t, expect[*protocol.ResizeWindow](f).WindowID, w.ID)
+	f.send(protocol.Error{RequestID: id, Code: "focus_failed"})
+	waitForFocus(true)
+
+	f.host.callbacks.OnMouse(mouse)
+	var retryID string
+	var click protocol.MouseEvent
+	for range 2 {
+		msg, raw, err := readHostMessage(f.agent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch msg := msg.(type) {
+		case *protocol.FocusWindow:
+			focus, retryID = f.decodeFocus(raw)
+			equal(t, focus.WindowID, w.ID)
+		case *protocol.InputMouse:
+			click = msg.MouseEvent
+		default:
+			t.Fatalf("unexpected reply to mouse down: %T", msg)
+		}
+	}
+	equal(t, click, mouse)
+	if retryID == "" {
+		t.Fatal("mouse down did not retry focus")
+	}
+	f.host.callbacks.OnKey(key)
+	f.host.callbacks.OnText(in)
+	f.send(protocol.CommandAckMessage{RequestID: retryID, OK: true, WindowID: w.ID})
+	waitForFocus(false)
+	f.host.callbacks.OnKey(key)
+	f.host.callbacks.OnText(in)
+	equal(t, expect[*protocol.InputKey](f).KeyEvent, key)
+	equal(t, expect[*protocol.InputText](f).TextEvent, in)
 }
 
 func TestOldAgentFocusAndKeyboardWithoutAck(t *testing.T) {

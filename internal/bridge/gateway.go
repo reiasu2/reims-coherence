@@ -137,15 +137,19 @@ func StartWithOptions(ctx context.Context, opts Options, cb Callbacks) (*Gateway
 		}
 	}))
 	mux.HandleFunc("GET /agent/drop/{dropId}/{index}", requireQueryToken(g.serveDrop))
-	mux.HandleFunc("GET /ws", func(w http.ResponseWriter, r *http.Request) {
-		scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
-		if !authenticated(r.URL.Query().Get("token")) &&
-			!(strings.EqualFold(scheme, "Bearer") && authenticated(token)) {
-			http.Error(w, "invalid gateway token", http.StatusUnauthorized)
-			return
+	requireWebSocketToken := func(handler http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+			if !authenticated(r.URL.Query().Get("token")) &&
+				!(strings.EqualFold(scheme, "Bearer") && authenticated(token)) {
+				http.Error(w, "invalid gateway token", http.StatusUnauthorized)
+				return
+			}
+			handler(w, r)
 		}
-		g.serveSession(w, r)
-	})
+	}
+	mux.HandleFunc("GET /ws", requireWebSocketToken(g.serveSession))
+	mux.HandleFunc("GET /ws/frames", requireWebSocketToken(g.serveFrames))
 	if cb.OnShortcutLaunch != nil {
 		mux.HandleFunc("POST /shortcut/launch", func(w http.ResponseWriter, r *http.Request) {
 			conn := r.Context().Value(connectionKey{}).(net.Conn)
@@ -314,33 +318,41 @@ func (g *Gateway) serveDrop(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (g *Gateway) serveSession(w http.ResponseWriter, r *http.Request) {
+func (g *Gateway) beginWebSocket(w http.ResponseWriter) bool {
 	g.lifecycle.Lock()
 	if g.closing {
 		g.lifecycle.Unlock()
 		http.Error(w, "gateway is shutting down", http.StatusServiceUnavailable)
-		return
+		return false
 	}
 	g.handlers.Add(1)
 	g.lifecycle.Unlock()
-	defer g.handlers.Done()
+	return true
+}
 
-	socket, err := ws.Upgrade(w, r)
-	if err != nil {
-		log.Printf("upgrade Coherence WebSocket: %v", err)
+func (g *Gateway) serveSession(w http.ResponseWriter, r *http.Request) {
+	if !g.beginWebSocket(w) {
 		return
 	}
-	s := newSession(socket, r.Context().Value(connectionKey{}).(net.Conn))
+	defer g.handlers.Done()
 
+	// A frame connection can arrive as soon as the control handshake is flushed.
 	g.events.Lock()
 	g.lifecycle.Lock()
 	closing := g.closing
 	g.lifecycle.Unlock()
 	if closing {
 		g.events.Unlock()
-		s.stop(1001)
+		http.Error(w, "gateway is shutting down", http.StatusServiceUnavailable)
 		return
 	}
+	socket, err := ws.Upgrade(w, r)
+	if err != nil {
+		g.events.Unlock()
+		log.Printf("upgrade Coherence WebSocket: %v", err)
+		return
+	}
+	s := newSession(socket, r.Context().Value(connectionKey{}).(net.Conn), r.URL.Query().Get("sessionId"))
 	if previous := g.current; previous != nil {
 		previous.stop(1000)
 		g.disconnect(previous)
@@ -381,6 +393,52 @@ func (g *Gateway) serveSession(w http.ResponseWriter, r *http.Request) {
 	<-heartbeatDone
 }
 
+func (g *Gateway) serveFrames(w http.ResponseWriter, r *http.Request) {
+	if !g.beginWebSocket(w) {
+		return
+	}
+	defer g.handlers.Done()
+
+	g.events.Lock()
+	s := g.current
+	g.events.Unlock()
+	if s == nil {
+		http.NotFound(w, r)
+		return
+	}
+	select {
+	case <-s.Done():
+		http.NotFound(w, r)
+		return
+	default:
+	}
+	if id := r.URL.Query().Get("sessionId"); id != "" && id != s.sessionID {
+		http.Error(w, "frame session does not match the active control session", http.StatusConflict)
+		return
+	}
+
+	socket, err := ws.Upgrade(w, r)
+	if err != nil {
+		log.Printf("upgrade Coherence frame WebSocket: %v", err)
+		return
+	}
+	defer socket.Close()
+	if !s.attachFrameConn(socket) {
+		return
+	}
+	defer s.detachFrameConn(socket)
+
+	for {
+		op, raw, err := socket.ReadMessage()
+		if err != nil || !s.hasFrameConn(socket) {
+			return
+		}
+		if op == ws.Binary {
+			g.dispatchFrame(s, raw)
+		}
+	}
+}
+
 func (g *Gateway) disconnect(s *Session) {
 	if g.current != s {
 		return
@@ -394,12 +452,7 @@ func (g *Gateway) disconnect(s *Session) {
 func (g *Gateway) dispatch(s *Session, op ws.Opcode, raw []byte) {
 	s.noteActivity()
 	if op == ws.Binary {
-		frame, err := protocol.DecodeFrame(raw)
-		if err != nil {
-			log.Printf("decode Coherence frame: %v", err)
-		} else if g.cb.OnFrame != nil {
-			g.cb.OnFrame(s, frame)
-		}
+		g.dispatchFrame(s, raw)
 		return
 	}
 	msg, err := protocol.DecodeMessage(raw)
@@ -414,6 +467,15 @@ func (g *Gateway) dispatch(s *Session, op ws.Opcode, raw []byte) {
 		}
 	}
 	s.deliver(msg)
+}
+
+func (g *Gateway) dispatchFrame(s *Session, raw []byte) {
+	frame, err := protocol.DecodeFrame(raw)
+	if err != nil {
+		log.Printf("decode Coherence frame: %v", err)
+	} else if g.cb.OnFrame != nil {
+		g.cb.OnFrame(s, frame)
+	}
 }
 
 func (g *Gateway) Close() error {

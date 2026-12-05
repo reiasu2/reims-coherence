@@ -201,7 +201,7 @@ func (c *Controller) createShortcut(raw json.RawMessage) (fields, error) {
 		return nil, errors.New("name and either bundleId or path are required")
 	}
 	c.mu.Lock()
-	if !c.preferences.DesktopShortcutsEnabled {
+	if !c.state.Preferences.DesktopShortcutsEnabled {
 		c.mu.Unlock()
 		return nil, errors.New("desktop shortcuts are disabled")
 	}
@@ -231,10 +231,6 @@ func (c *Controller) createShortcut(raw json.RawMessage) (fields, error) {
 }
 
 func (c *Controller) status(ctx context.Context) (fields, error) {
-	state, err := c.store.LoadState()
-	if err != nil {
-		return nil, err
-	}
 	vms := []HostVM{}
 	if c.hostRPC != nil {
 		listCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
@@ -262,8 +258,8 @@ func (c *Controller) status(ctx context.Context) (fields, error) {
 			"installCommand": installCommand(port, token),
 			"connectedSince": since,
 		},
-		"pinnedBundleIds": state.PinnedBundleIDs, "customApps": state.CustomApps,
-		"openWindowIds": c.openIDs(), "preferences": state.Preferences,
+		"pinnedBundleIds": slices.Clone(c.state.PinnedBundleIDs), "customApps": slices.Clone(c.state.CustomApps),
+		"openWindowIds": c.openIDs(), "preferences": c.state.Preferences,
 		"vms": vms,
 	}
 	if notice := c.lastDropNotice; notice != nil && time.Now().UnixMilli()-notice.TS < 20_000 {
@@ -296,14 +292,11 @@ func (c *Controller) list(ctx context.Context, command string, refresh bool) (fi
 		return result, nil
 	}
 	connected, apps := c.session != nil, append([]protocol.GuestApp{}, c.apps...)
+	pinned, custom := slices.Clone(c.state.PinnedBundleIDs), slices.Clone(c.state.CustomApps)
 	c.mu.Unlock()
-	state, err := c.store.LoadState()
-	if err != nil {
-		return nil, err
-	}
 	result := fields{
 		"connected": connected, "apps": apps,
-		"pinnedBundleIds": state.PinnedBundleIDs, "customApps": state.CustomApps,
+		"pinnedBundleIds": pinned, "customApps": custom,
 	}
 	payload, err := json.Marshal(result)
 	if err != nil {
@@ -311,7 +304,7 @@ func (c *Controller) list(ctx context.Context, command string, refresh bool) (fi
 	}
 	if len(payload) > 5<<20 {
 		for i := range apps {
-			if !slices.Contains(state.PinnedBundleIDs, apps[i].BundleID) {
+			if !slices.Contains(pinned, apps[i].BundleID) {
 				apps[i].IconPNGBase64 = ""
 			}
 		}
@@ -324,6 +317,23 @@ func (c *Controller) list(ctx context.Context, command string, refresh bool) (fi
 		}
 	}
 	return result, nil
+}
+
+func (c *Controller) updateState(update func(*store.State) error) (store.State, error) {
+	// Publish successful writes in their persistence order without holding c.mu during disk I/O.
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	state, err := c.store.UpdateState(update)
+	if err == nil {
+		c.mu.Lock()
+		c.state = store.State{
+			PinnedBundleIDs: slices.Clone(state.PinnedBundleIDs),
+			CustomApps:      slices.Clone(state.CustomApps),
+			Preferences:     state.Preferences,
+		}
+		c.mu.Unlock()
+	}
+	return state, err
 }
 
 func (c *Controller) updateApps(command string, raw json.RawMessage) (fields, error) {
@@ -339,8 +349,7 @@ func (c *Controller) updateApps(command string, raw json.RawMessage) (fields, er
 		if strings.TrimSpace(args.BundleID) == "" {
 			return nil, errors.New("bundleId is required")
 		}
-		c.mu.Lock()
-		state, err := c.store.UpdateState(func(s *store.State) error {
+		state, err := c.updateState(func(s *store.State) error {
 			if args.Pinned {
 				if !slices.Contains(s.PinnedBundleIDs, args.BundleID) {
 					s.PinnedBundleIDs = append(s.PinnedBundleIDs, args.BundleID)
@@ -350,10 +359,6 @@ func (c *Controller) updateApps(command string, raw json.RawMessage) (fields, er
 			}
 			return nil
 		})
-		if err == nil {
-			c.pinnedApps = state.PinnedBundleIDs
-		}
-		c.mu.Unlock()
 		if err == nil {
 			c.syncTrayState()
 		}
@@ -367,7 +372,7 @@ func (c *Controller) updateApps(command string, raw json.RawMessage) (fields, er
 			(strings.TrimSpace(app.BundleID) == "" && strings.TrimSpace(app.Path) == "") {
 			return nil, errors.New("name and either bundleId or path are required")
 		}
-		state, err := c.store.UpdateState(func(s *store.State) error {
+		state, err := c.updateState(func(s *store.State) error {
 			if app.ID == "" {
 				for {
 					app.ID = rand.Text()
@@ -388,7 +393,7 @@ func (c *Controller) updateApps(command string, raw json.RawMessage) (fields, er
 		if err != nil {
 			return nil, err
 		}
-		state, err := c.store.UpdateState(func(s *store.State) error {
+		state, err := c.updateState(func(s *store.State) error {
 			s.CustomApps = slices.DeleteFunc(s.CustomApps, func(saved protocol.CustomApp) bool { return saved.ID == args.ID })
 			return nil
 		})
@@ -427,7 +432,9 @@ func (c *Controller) closeWindow(ctx context.Context, id uint32, closeInGuest bo
 	return fields{"closed": true, "openWindowIds": c.openIDs()}, nil
 }
 
-func (c *Controller) closeWindowInGuest(ctx context.Context, s *bridge.Session, id uint32, pid int32) error {
+func (c *Controller) closeWindowInGuest(ctx context.Context, s *bridge.Session, id uint32, pid int32) (err error) {
+	start := time.Now()
+	defer func() { err = commandError("close_window", id, pid, start, err) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	reply := make(chan error, 1)
@@ -482,7 +489,7 @@ func (c *Controller) updateSettings(raw json.RawMessage) (fields, error) {
 	}
 	c.windowOps.Lock()
 	defer c.windowOps.Unlock()
-	state, err := c.store.UpdateState(func(s *store.State) error {
+	state, err := c.updateState(func(s *store.State) error {
 		if args.WindowStyle != nil {
 			s.Preferences.WindowStyle = *args.WindowStyle
 		}
@@ -512,9 +519,8 @@ func (c *Controller) updateSettings(raw json.RawMessage) (fields, error) {
 	if err != nil {
 		return nil, err
 	}
-	c.mu.Lock()
-	c.preferences = state.Preferences
 	c.syncVMWindow()
+	c.mu.Lock()
 	closed := c.closed
 	c.mu.Unlock()
 	if !closed {

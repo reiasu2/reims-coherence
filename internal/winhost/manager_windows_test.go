@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"image"
+	"image/png"
 	"math"
 	"os"
 	"os/exec"
@@ -20,6 +22,93 @@ import (
 
 	"github.com/reiasu2/reims-coherence/internal/protocol"
 )
+
+func TestWindowsPendingUpdatesWhileUIIsBusy(t *testing.T) {
+	m := NewManager(Callbacks{}).(*windowsManager)
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := m.OpenWindow(WindowSpec{WindowID: 1, PID: 2, Width: 100, Height: 100, IsPopup: true}); err != nil {
+		t.Fatal(err)
+	}
+	frame := protocol.FramePacket{
+		WindowID: 1, Width: 1, Height: 1, ScaleMilli: 1000,
+		Format: protocol.FrameFormatBGRA32, Payload: []byte{1, 2, 3, 255},
+	}
+	if err := m.PushFrame(frame); err != nil {
+		t.Fatal(err)
+	}
+	var encoded bytes.Buffer
+	if err := png.Encode(&encoded, image.NewNRGBA(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	imageFrame := frame
+	imageFrame.Format, imageFrame.Payload = protocol.FrameFormatPNG, encoded.Bytes()
+
+	started, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	uiResult := make(chan error, 1)
+	go func() {
+		uiResult <- m.submit(func() error {
+			close(started)
+			<-resume
+			if got := m.open[1].frame.pixels; !bytes.Equal(got, frame.Payload) {
+				return fmt.Errorf("displayed pixels changed while the UI was busy: %v", got)
+			}
+			return nil
+		}, false)
+	}()
+	select {
+	case <-started:
+	case err := <-uiResult:
+		t.Fatalf("UI did not start: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("UI did not start")
+	}
+
+	result := make(chan error, 1)
+	latest := frame
+	latest.Payload = []byte{8, 9, 10, 255}
+	go func() {
+		decodeResults := make(chan error, 3)
+		for range 3 {
+			go func() { decodeResults <- m.PushFrame(imageFrame) }()
+		}
+		var err error
+		for range 3 {
+			err = errors.Join(err, <-decodeResults)
+		}
+		m.SetCursor("crosshair")
+		m.SetTrayState(TrayState{Connected: true})
+		result <- errors.Join(err, m.PushFrame(latest))
+	}()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("pending updates waited for the UI thread")
+	}
+	release()
+	if err := <-uiResult; err != nil {
+		t.Fatal(err)
+	}
+	if err := m.submit(func() error {
+		if got := m.open[1].frame.pixels; !bytes.Equal(got, latest.Payload) {
+			return fmt.Errorf("latest pixels = %v, want %v", got, latest.Payload)
+		}
+		if m.cursorID != cursorResourceID("crosshair") || !m.trayState.Connected {
+			return errors.New("cursor or tray update was lost")
+		}
+		return nil
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestWindowsFirstWindowVisibleAfterHiddenStartup(t *testing.T) {
 	const childEnv = "REIMS_TEST_HIDDEN_STARTUP_CHILD"

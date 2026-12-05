@@ -12,6 +12,8 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"slices"
+	"sync"
 
 	"github.com/reiasu2/reims-coherence/internal/protocol"
 )
@@ -21,6 +23,51 @@ type bitmap struct {
 	scaleMilli    uint32
 	pixels        []byte
 	highQuality   bool
+}
+
+const (
+	maxPooledPixelBuffers = 12
+	maxPooledPixelBytes   = 128 << 20
+)
+
+var pixelPool = struct {
+	sync.Mutex
+	buffers [][]byte
+	bytes   int
+}{buffers: make([][]byte, 0, maxPooledPixelBuffers)}
+
+func acquirePixels(size int) []byte {
+	pixelPool.Lock()
+	best := -1
+	for i, pixels := range pixelPool.buffers {
+		if cap(pixels) >= size && cap(pixels) <= 2*size &&
+			(best < 0 || cap(pixels) < cap(pixelPool.buffers[best])) {
+			best = i
+		}
+	}
+	if best >= 0 {
+		pixels := pixelPool.buffers[best]
+		pixelPool.buffers = slices.Delete(pixelPool.buffers, best, best+1)
+		pixelPool.bytes -= cap(pixels)
+		pixelPool.Unlock()
+		return pixels[:size]
+	}
+	pixelPool.Unlock()
+	return make([]byte, size)
+}
+
+func recyclePixels(pixels []byte) {
+	if cap(pixels) == 0 || cap(pixels) > maxPooledPixelBytes {
+		return
+	}
+	pixelPool.Lock()
+	for len(pixelPool.buffers) == maxPooledPixelBuffers || pixelPool.bytes+cap(pixels) > maxPooledPixelBytes {
+		pixelPool.bytes -= cap(pixelPool.buffers[0])
+		pixelPool.buffers = slices.Delete(pixelPool.buffers, 0, 1)
+	}
+	pixelPool.buffers = append(pixelPool.buffers, pixels)
+	pixelPool.bytes += cap(pixels)
+	pixelPool.Unlock()
 }
 
 func checkFrameDimensions(width, height uint64) error {
@@ -51,19 +98,30 @@ func decodeFrameWithImageDecoder(frame protocol.FramePacket, nativeDecode func([
 		if len(frame.Payload) != size {
 			return bitmap{}, fmt.Errorf("BGRA frame has %d bytes, want %d", len(frame.Payload), size)
 		}
-		b.pixels = bytes.Clone(frame.Payload)
+		b.pixels = acquirePixels(size)
+		copy(b.pixels, frame.Payload)
 	case protocol.FrameFormatZlibBGRA32:
 		reader, err := zlib.NewReader(bytes.NewReader(frame.Payload))
 		if err != nil {
 			return bitmap{}, fmt.Errorf("open zlib BGRA frame: %w", err)
 		}
-		pixels, err := io.ReadAll(io.LimitReader(reader, int64(size)+1))
-		closeErr := reader.Close()
-		if err := errors.Join(err, closeErr); err != nil {
-			return bitmap{}, fmt.Errorf("read zlib BGRA frame: %w", err)
+		pixels := acquirePixels(size)
+		n, err := io.ReadFull(reader, pixels)
+		if err == nil {
+			// Read through the checksum and reject oversized output without allocating it.
+			var extra [1]byte
+			var more int
+			more, err = io.ReadFull(reader, extra[:])
+			n += more
 		}
-		if len(pixels) != size {
-			return bitmap{}, fmt.Errorf("zlib BGRA frame has %d decoded bytes, want %d", len(pixels), size)
+		closeErr := reader.Close()
+		if closeErr != nil || err != nil && err != io.EOF && (err != io.ErrUnexpectedEOF || n >= size) {
+			recyclePixels(pixels)
+			return bitmap{}, fmt.Errorf("read zlib BGRA frame: %w", errors.Join(err, closeErr))
+		}
+		if n != size || err != io.EOF {
+			recyclePixels(pixels)
+			return bitmap{}, fmt.Errorf("zlib BGRA frame has %d decoded bytes, want %d", n, size)
 		}
 		b.pixels = pixels
 	case protocol.FrameFormatPNG, protocol.FrameFormatJPEG:
@@ -124,9 +182,9 @@ func decodedBGRA(img image.Image, width, height int) []byte {
 		return decodedYCbCr(img, width, height)
 	}
 	if pixels == nil {
-		rgba := image.NewNRGBA(image.Rect(0, 0, width, height))
-		draw.Draw(rgba, rgba.Bounds(), img, img.Bounds().Min, draw.Src)
-		pixels = rgba.Pix
+		pixels = acquirePixels(size)
+		rgba := image.NRGBA{Pix: pixels, Stride: stride, Rect: image.Rect(0, 0, width, height)}
+		draw.Draw(&rgba, rgba.Bounds(), img, img.Bounds().Min, draw.Src)
 	}
 	for i := 0; i < len(pixels); i += 4 {
 		pixels[i], pixels[i+2] = pixels[i+2], pixels[i]
@@ -136,7 +194,7 @@ func decodedBGRA(img image.Image, width, height int) []byte {
 
 func decodedYCbCr(img *image.YCbCr, width, height int) []byte {
 	stride := width * 4
-	pixels := make([]byte, stride*height)
+	pixels := acquirePixels(stride * height)
 	bounds := img.Bounds()
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		luma := img.Y[img.YOffset(bounds.Min.X, y):][:width]

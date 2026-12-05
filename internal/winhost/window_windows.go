@@ -29,6 +29,7 @@ type nativeWindow struct {
 	smallIcon         uintptr
 	hasAppUserModelID bool
 	dwmMaximized      bool
+	minimized         bool
 
 	updating    bool
 	pendingUTF  uint16
@@ -167,6 +168,7 @@ func (m *windowsManager) create(spec WindowSpec) error {
 		}
 	}
 	m.open[spec.WindowID] = w
+	w.cacheScale()
 	w.updateFileDrop()
 	if !spec.IsPopup {
 		showWindow.Call(hwnd, 5) // SW_SHOW
@@ -396,6 +398,12 @@ func (w *nativeWindow) toPixels(logical int) int {
 	return int((scaled + 48) / 96)
 }
 
+func (w *nativeWindow) cacheScale() {
+	w.manager.pendingMu.Lock()
+	w.manager.windowScales[w.spec.WindowID] = (w.dpi*1000 + 48) / 96
+	w.manager.pendingMu.Unlock()
+}
+
 func (w *nativeWindow) borderlessResizeEdge() int {
 	if zoomed, _, _ := isZoomed.Call(w.hwnd); zoomed != 0 {
 		return 0
@@ -434,6 +442,9 @@ func (w *nativeWindow) destroy() error {
 		return fmt.Errorf("destroy window %d: %w", w.spec.WindowID, err)
 	}
 	windows.Delete(w.hwnd)
+	frame := w.frame
+	w.frame = bitmap{}
+	recyclePixels(frame.pixels)
 	w.releaseIcons()
 	return nil
 }
@@ -452,6 +463,12 @@ func (w *nativeWindow) close(byUser bool) error {
 	}
 	id, pid := w.spec.WindowID, w.spec.PID
 	delete(w.manager.open, id)
+	w.manager.pendingMu.Lock()
+	delete(w.manager.windowScales, id)
+	pending := w.manager.pendingFrames[id]
+	delete(w.manager.pendingFrames, id)
+	w.manager.pendingMu.Unlock()
+	recyclePixels(pending.pixels)
 	w.manager.refreshKeyboardHook()
 	if cb := w.manager.cb.OnClose; cb != nil {
 		w.manager.notify(func() { cb(id, pid, byUser) })
@@ -531,7 +548,15 @@ func (w *nativeWindow) message(message uint32, wParam, lParam uintptr) uintptr {
 			}
 		}
 	case wmSize:
-		if wParam != 1 { // SIZE_MINIMIZED
+		minimized := wParam == 1 // SIZE_MINIMIZED
+		if minimized != w.minimized {
+			w.minimized = minimized
+			if cb := w.manager.cb.OnMinimized; !w.spec.IsPopup && cb != nil {
+				id, pid := w.spec.WindowID, w.spec.PID
+				w.manager.notify(func() { cb(id, pid, minimized) })
+			}
+		}
+		if !minimized {
 			if w.spec.Borderless && !w.spec.IsPopup {
 				zoomed, _, _ := isZoomed.Call(w.hwnd)
 				if (zoomed != 0) != w.dwmMaximized {
@@ -543,7 +568,7 @@ func (w *nativeWindow) message(message uint32, wParam, lParam uintptr) uintptr {
 			w.cancelPendingDrag()
 		}
 		if !w.spec.IsPopup {
-			if wParam == 1 {
+			if minimized {
 				w.syncPopups(swpHideWindow)
 			} else {
 				w.syncPopups(swpShowWindow)
@@ -788,6 +813,9 @@ func (w *nativeWindow) dpiChanged(dpi int, rect uintptr) error {
 	}
 	dpiChanged := w.dpi != dpi
 	w.dpi = dpi
+	if dpiChanged && w.manager.open[w.spec.WindowID] == w {
+		w.cacheScale()
+	}
 	updating := w.updating
 	w.updating = true
 	defer func() { w.updating = updating }()
