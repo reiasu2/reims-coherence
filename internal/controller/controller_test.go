@@ -972,6 +972,10 @@ func TestSubscriptionDeliversFirstFrameBeforeOpenRegistration(t *testing.T) {
 	w := protocol.GuestWindow{ID: 1, PID: 12, IsMain: true}
 	f.snapshot(1, w)
 	frame := protocol.FramePacket{WindowID: w.ID, Width: 1, Height: 1, Format: protocol.FrameFormatPNG, Payload: []byte{1}}
+	patch := protocol.FramePacket{
+		WindowID: w.ID, Width: 1, Height: 1, Format: protocol.FrameFormatDirtyJPEG,
+		DirtyW: 1, DirtyH: 1, Payload: []byte{2},
+	}
 
 	for index, accept := range []bool{false, true} {
 		opened := f.begin("windows-open", `{"windowId":1,"pid":12}`)
@@ -989,12 +993,15 @@ func TestSubscriptionDeliversFirstFrameBeforeOpenRegistration(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if err := f.agent.WriteMessage(ws.Binary, protocol.EncodeFrame(patch)); err != nil {
+				t.Fatal(err)
+			}
 			f.snapshot(int32(index+2), w)
 			f.mu.Lock()
-			buffered, registered := f.pendingFrames[w.ID], len(f.open)
+			buffered, registered := f.pendingOpen[w.ID].frames, len(f.open)
 			f.mu.Unlock()
 			equal(t, registered, 0)
-			equal(t, buffered, frame)
+			equal(t, buffered, frameQueue{full: frame, patches: []protocol.FramePacket{patch}})
 			if !accept {
 				f.send(protocol.Error{RequestID: req.RequestID, Code: "screen_recording_denied"})
 			}
@@ -1002,11 +1009,11 @@ func TestSubscriptionDeliversFirstFrameBeforeOpenRegistration(t *testing.T) {
 		outcome := <-opened
 		equal(t, outcome.err == nil, accept)
 		f.mu.Lock()
-		pending := len(f.pendingOpen) + len(f.pendingFrames)
+		pending := len(f.pendingOpen)
 		f.mu.Unlock()
 		equal(t, pending, 0)
 		if accept {
-			equal(t, f.waitForFrames(1), []protocol.FramePacket{frame})
+			equal(t, f.waitForFrames(2), []protocol.FramePacket{frame, patch})
 		} else {
 			equal(t, len(f.waitForFrames(0)), 0)
 		}
@@ -1048,6 +1055,49 @@ func TestFrameWorkerKeepsLatestFrameForEachWindow(t *testing.T) {
 	equal(t, f.waitForFrames(2), []protocol.FramePacket{secondLatest, firstLatest})
 }
 
+func TestFrameWorkerDeliversDirtyPatchesInOrder(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		name := "preserve base and FIFO"
+		if replace {
+			name = "discard patches superseded by full frame"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.connect()
+			w := protocol.GuestWindow{ID: 1, PID: 12, IsMain: true}
+			f.snapshot(1, w)
+			f.openWindowForTest(w.ID, w.PID)
+			send, release := f.blockFirstFrame()
+			base := send(w.ID, 1)
+			pushPatch := func(marker byte) protocol.FramePacket {
+				patch := protocol.FramePacket{
+					WindowID: w.ID, Width: 1, Height: 1, Format: protocol.FrameFormatDirtyJPEG,
+					DirtyW: 1, DirtyH: 1, Payload: []byte{marker},
+				}
+				if err := f.agent.WriteMessage(ws.Binary, protocol.EncodeFrame(patch)); err != nil {
+					t.Fatal(err)
+				}
+				return patch
+			}
+			want := []protocol.FramePacket{base}
+			for i := range maxQueuedPatches + 1 {
+				patch := pushPatch(byte(2 + i))
+				if i < maxQueuedPatches {
+					want = append(want, patch)
+				}
+			}
+			if replace {
+				want = []protocol.FramePacket{send(w.ID, 20), pushPatch(21), pushPatch(22)}
+			}
+			f.snapshot(2, w)
+			release()
+			f.waitForFrames(len(want))
+			f.waitFor(func(c *Controller) bool { return len(c.frameInFlight) == 0 && len(c.queuedFrames) == 0 })
+			equal(t, f.waitForFrames(0), want)
+		})
+	}
+}
+
 func TestCloseWaitsForFrameWorkerAndDiscardsQueuedFrames(t *testing.T) {
 	f := newFixture(t)
 	f.connect()
@@ -1063,7 +1113,7 @@ func TestCloseWaitsForFrameWorkerAndDiscardsQueuedFrames(t *testing.T) {
 	go func() { closed <- f.Close() }()
 	f.waitFor(func(c *Controller) bool { return c.closed && c.session == nil })
 	f.mu.Lock()
-	queued := len(f.latestFrames) + len(f.frameOrder)
+	queued := len(f.queuedFrames) + len(f.frameOrder)
 	f.mu.Unlock()
 	equal(t, queued, 0)
 	release()

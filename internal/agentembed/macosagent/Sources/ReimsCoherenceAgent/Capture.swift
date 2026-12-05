@@ -75,15 +75,20 @@ struct CaptureSpec: Equatable, Sendable {
 
 struct CapturePolicy: Equatable, Sendable {
     let active: Bool
-    let multiWindow: Bool
+    let windowCount: Int
     let minimized: Bool
+
+    var multiWindow: Bool { windowCount > 1 }
 
     // The subscription's maxFPS still caps this policy.
     var targetFPS: Int32 {
         if minimized { return 1 }
         if !multiWindow { return .max }
-        return active ? 40 : 8
+        if windowCount == 2 { return active ? 45 : 6 }
+        return active ? 40 : 4
     }
+
+    var backgroundInterval: UInt64 { windowCount == 2 ? 160_000_000 : 240_000_000 }
 
     var jpegQuality: Double {
         if !multiWindow { return 0.80 }
@@ -92,6 +97,13 @@ struct CapturePolicy: Equatable, Sendable {
 }
 
 final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private static let rectValueEncoding = String(cString: NSValue(rect: .zero).objCType)
+
+    private struct LiveLayout: Equatable, Sendable {
+        let crop: CGRect
+        let scaleMilli: UInt32
+    }
+
     private struct Frame: Sendable {
         let spec: CaptureSpec
         let jpegQuality: Double
@@ -104,7 +116,8 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private let pngQueue = DispatchQueue(label: "com.reims.coherence.capture.png", qos: .utility)
     private let context = CIContext()
     private let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-    private let submit: @Sendable (CaptureOutput, Data) -> Void
+    private let hasPendingFrame: @Sendable () -> Bool
+    private let submit: @Sendable (CaptureOutput, Data, Bool) -> Bool
     private let failure: @Sendable (AgentFailure, CaptureOutput, Bool) -> Void
 
     // The state lock covers generation validation and packet publication as one operation.
@@ -115,16 +128,22 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var lastEncodeAt: UInt64 = 0
     private var lastPacket: Data?
     private var lastFrame: Data?
+    private var liveLayout: LiveLayout?
+    private var needsFullFrame = true
+    private var recoverySample: CMSampleBuffer?
+    private var recoveryScheduled = false
     private var finished = false
     private var frameGeneration: UInt64 = 0
     private var pngGeneration: UInt64 = 0
     private var pendingPNG: DispatchWorkItem?
     private var pendingImage: CGImage?
 
-    init(spec: CaptureSpec, policy: CapturePolicy, submit: @escaping @Sendable (CaptureOutput, Data) -> Void,
+    init(spec: CaptureSpec, policy: CapturePolicy, hasPendingFrame: @escaping @Sendable () -> Bool,
+         submit: @escaping @Sendable (CaptureOutput, Data, Bool) -> Bool,
          failure: @escaping @Sendable (AgentFailure, CaptureOutput, Bool) -> Void) {
         self.spec = spec
         self.policy = policy
+        self.hasPendingFrame = hasPendingFrame
         self.submit = submit
         self.failure = failure
     }
@@ -140,6 +159,7 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             cancelPendingPNG()
             lastPacket = nil
             lastFrame = nil
+            recoverySample = nil
         }
     }
 
@@ -151,6 +171,8 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         stateLock.withLock {
             self.spec = spec
             frameGeneration &+= 1
+            needsFullFrame = true
+            recoverySample = nil
             cancelPendingPNG()
         }
     }
@@ -159,6 +181,8 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         stateLock.withLock {
             if policy.minimized != updated.minimized {
                 frameGeneration &+= 1
+                needsFullFrame = true
+                recoverySample = nil
                 cancelPendingPNG()
                 if !updated.minimized {
                     lastFrame = nil
@@ -172,11 +196,22 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
     }
 
+    func markNeedsFullFrame() {
+        stateLock.withLock {
+            needsFullFrame = true
+            cancelPendingPNG()
+        }
+    }
+
     func replayLatestPacket() {
         stateLock.withLock {
+            needsFullFrame = true
             guard !finished, !policy.minimized else { return }
-            lastFrame = nil
-            if let lastPacket { submit(self, lastPacket) }
+            cancelPendingPNG()
+            if let lastPacket { _ = submit(self, lastPacket, false) }
+            if recoverySample != nil {
+                queue.async { self.recoverLatestSample() }
+            }
         }
     }
 
@@ -196,24 +231,64 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                 logAgentError("Fallback screenshot for window \(spec.windowID) failed: Could not encode the image as PNG.")
                 return
             }
-            self.publish(packet, spec: spec, generation: generation, firstFrameOnly: true)
+            self.publishFull(packet, spec: spec, generation: generation, firstFrameOnly: true)
         }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, sample.isValid,
+        guard type == .screen else { return }
+        processSample(sample)
+    }
+
+    private func recoverLatestSample(scheduled: Bool = false) {
+        let recovery = stateLock.withLock {
+            if scheduled { recoveryScheduled = false }
+            return needsFullFrame ? recoverySample.map { (sample: $0, generation: frameGeneration) } : nil
+        }
+        if let recovery {
+            processSample(recovery.sample, recoveryGeneration: recovery.generation, bypassRateLimit: !scheduled)
+        }
+    }
+
+    private func processSample(_ sample: CMSampleBuffer, recoveryGeneration: UInt64? = nil,
+                               bypassRateLimit: Bool = false) {
+        guard sample.isValid,
               let attachments = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
                                  as? [[SCStreamFrameInfo: Any]])?.first,
-              let rawStatus = attachments[.status] as? Int, let status = SCFrameStatus(rawValue: rawStatus),
-              let buffer = sample.imageBuffer else { return }
+              let rawStatus = attachments[.status] as? Int, let status = SCFrameStatus(rawValue: rawStatus) else {
+            markNeedsFullFrame()
+            return
+        }
+        if status != .complete && status != .started && status != .idle {
+            markNeedsFullFrame()
+            return
+        }
+        guard let buffer = sample.imageBuffer else {
+            if status != .idle { markNeedsFullFrame() }
+            return
+        }
 
         let frame: Frame? = stateLock.withLock {
             guard !finished, !policy.minimized,
+                  recoveryGeneration == nil || recoveryGeneration == frameGeneration,
                   status == .complete || status == .started || (status == .idle && lastPacket == nil) else { return nil }
             let now = DispatchTime.now().uptimeNanoseconds
             let refinesPNG = !policy.multiWindow && now - lastSampleAt >= 120_000_000
             lastSampleAt = now
-            if !policy.active && policy.multiWindow && now - lastEncodeAt < 120_000_000 { return nil }
+            if !bypassRateLimit, !policy.active, policy.multiWindow,
+               now - lastEncodeAt < policy.backgroundInterval {
+                needsFullFrame = true
+                cancelPendingPNG()
+                recoverySample = sample
+                // Deliver the final changed sample even when the stream becomes idle before the next interval.
+                if !recoveryScheduled {
+                    recoveryScheduled = true
+                    queue.asyncAfter(deadline: DispatchTime(uptimeNanoseconds: lastEncodeAt + policy.backgroundInterval)) {
+                        self.recoverLatestSample(scheduled: true)
+                    }
+                }
+                return nil
+            }
             lastEncodeAt = now
             frameGeneration &+= 1
             cancelPendingPNG()
@@ -221,7 +296,8 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                          generation: frameGeneration, pngGeneration: pngGeneration)
         }
         guard let frame else { return }
-        guard encodeFrame(buffer, attachments: attachments, frame: frame) else {
+        guard encodeFrame(buffer, sample: sample, attachments: attachments, frame: frame,
+                          allowsDelta: status == .complete && recoveryGeneration == nil) else {
             finish()
             failure(AgentFailure("capture_failed", "Could not encode the window frame as JPEG."), self, false)
             return
@@ -236,19 +312,23 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         pendingImage = nil
     }
 
-    private func publish(_ packet: Data, spec: CaptureSpec, generation: UInt64, refinement: UInt64? = nil,
-                         firstFrameOnly: Bool = false) {
+    private func publishFull(_ packet: Data, spec: CaptureSpec, generation: UInt64, layout: LiveLayout? = nil,
+                             refinement: UInt64? = nil, firstFrameOnly: Bool = false) {
         stateLock.withLock {
-            guard !finished, !policy.minimized, self.spec == spec, frameGeneration == generation, packet != lastFrame,
+            guard !finished, !policy.minimized, self.spec == spec, frameGeneration == generation,
                   refinement == nil || refinement == pngGeneration,
                   !firstFrameOnly || lastPacket == nil else { return }
+            guard needsFullFrame || packet != lastFrame || layout != liveLayout else { return }
             lastPacket = packet
             lastFrame = packet
-            submit(self, packet)
+            liveLayout = layout
+            recoverySample = nil
+            let continuous = submit(self, packet, false)
+            needsFullFrame = !continuous || layout == nil
         }
     }
 
-    private func schedulePNG(_ image: CGImage, frame: Frame, logicalWidth: CGFloat) {
+    private func schedulePNG(_ image: CGImage, frame: Frame, logicalWidth: CGFloat, layout: LiveLayout) {
         stateLock.withLock {
             guard !finished, pngGeneration == frame.pngGeneration else { return }
             pendingImage = image
@@ -266,19 +346,21 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                     logAgentError("Could not encode the static window frame as PNG for window \(frame.spec.windowID).")
                     return
                 }
-                self.publish(packet, spec: frame.spec, generation: frame.generation, refinement: frame.pngGeneration)
+                self.publishFull(packet, spec: frame.spec, generation: frame.generation,
+                                 layout: layout, refinement: frame.pngGeneration)
             }
             pendingPNG = work
             pngQueue.asyncAfter(deadline: .now() + .milliseconds(650), execute: work)
         }
     }
 
-    private func encodeFrame(_ buffer: CVPixelBuffer, attachments: [SCStreamFrameInfo: Any], frame: Frame) -> Bool {
+    private func encodeFrame(_ buffer: CVPixelBuffer, sample: CMSampleBuffer, attachments: [SCStreamFrameInfo: Any],
+                             frame: Frame, allowsDelta: Bool) -> Bool {
         if CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_32BGRA {
             let input = CIImage(cvPixelBuffer: buffer)
             guard let image = context.createCGImage(input, from: input.extent, format: .RGBA8,
                                                     colorSpace: srgbColorSpace, deferred: false) else { return false }
-            return encodeLiveImage(image, attachments: attachments, frame: frame) { image }
+            return encodeLiveImage(image, sample: sample, attachments: attachments, frame: frame, allowsDelta: false) { image }
         }
 
         guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return false }
@@ -299,15 +381,15 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         // The borrowed provider and its cropped image are used only by the synchronous JPEG encode.
         guard let provider = CGDataProvider(dataInfo: nil, data: baseAddress, size: byteCount, releaseData: { _, _, _ in }),
               let image = makeImage(provider) else { return false }
-        return encodeLiveImage(image, attachments: attachments, frame: frame) {
+        return encodeLiveImage(image, sample: sample, attachments: attachments, frame: frame, allowsDelta: allowsDelta) {
             guard let pixels = CFDataCreate(nil, baseAddress.assumingMemoryBound(to: UInt8.self), byteCount),
                   let ownedProvider = CGDataProvider(data: pixels) else { return nil }
             return makeImage(ownedProvider)
         }
     }
 
-    private func encodeLiveImage(_ bitmap: CGImage, attachments: [SCStreamFrameInfo: Any], frame: Frame,
-                                 snapshot: () -> CGImage?) -> Bool {
+    private func encodeLiveImage(_ bitmap: CGImage, sample: CMSampleBuffer, attachments: [SCStreamFrameInfo: Any],
+                                 frame: Frame, allowsDelta: Bool, snapshot: () -> CGImage?) -> Bool {
         let rect = (attachments[.contentRect] as? NSDictionary).flatMap {
             CGRect(dictionaryRepresentation: $0 as CFDictionary)
         }
@@ -323,20 +405,75 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         } else {
             crop = bounds
         }
+        guard !crop.isEmpty else { return false }
+        let layout = LiveLayout(crop: crop, scaleMilli: UInt32((crop.width / logicalWidth * 1000).rounded()))
+        if allowsDelta,
+           stateLock.withLock({ !needsFullFrame && liveLayout == layout && frameGeneration == frame.generation }),
+           let dirty = dirtyRegion(attachments[.dirtyRects], in: bounds, crop: crop) {
+            if dirty.isEmpty { return true }
+            if dirty.width * dirty.height * 100 <= crop.width * crop.height * 55,
+               !hasPendingFrame(), let image = bitmap.cropping(to: dirty.offsetBy(dx: crop.minX, dy: crop.minY)),
+               let packet = encode(image, spec: frame.spec, logicalWidth: logicalWidth, format: .jpeg,
+                                   jpegQuality: frame.jpegQuality, patch: (layout, dirty)) {
+                let accepted = stateLock.withLock {
+                    guard !finished, !policy.minimized, frameGeneration == frame.generation, !needsFullFrame else {
+                        return false
+                    }
+                    let continuous = submit(self, packet, true)
+                    if continuous {
+                        lastFrame = nil
+                        // Keep a single surface so an idle stream can rebuild the full frame after reconnect.
+                        recoverySample = sample
+                    }
+                    needsFullFrame = !continuous
+                    return continuous
+                }
+                if accepted { return true }
+            }
+        }
         guard let image = (crop == bounds ? bitmap : bitmap.cropping(to: crop)),
               let packet = encode(image, spec: frame.spec, logicalWidth: logicalWidth, format: .jpeg,
                                   jpegQuality: frame.jpegQuality) else { return false }
 
-        publish(packet, spec: frame.spec, generation: frame.generation)
+        publishFull(packet, spec: frame.spec, generation: frame.generation, layout: layout)
         if frame.refinesPNG, stateLock.withLock({ !finished && pngGeneration == frame.pngGeneration }),
            let owned = snapshot(), let pngImage = (crop == bounds ? owned : owned.cropping(to: crop)) {
-            schedulePNG(pngImage, frame: frame, logicalWidth: logicalWidth)
+            schedulePNG(pngImage, frame: frame, logicalWidth: logicalWidth, layout: layout)
         }
         return true
     }
 
+    private func dirtyRegion(_ value: Any?, in bounds: CGRect, crop: CGRect) -> CGRect? {
+        guard let entries = value as? [Any] else { return nil }
+        var union = CGRect.null
+        for entry in entries {
+            let rect: CGRect
+            if let dictionary = entry as? NSDictionary,
+               let decoded = CGRect(dictionaryRepresentation: dictionary as CFDictionary) {
+                rect = decoded
+            } else if let boxed = entry as? NSValue, String(cString: boxed.objCType) == Self.rectValueEncoding {
+                rect = boxed.rectValue
+            } else {
+                return nil
+            }
+            guard rect.origin.x.isFinite, rect.origin.y.isFinite, rect.size.width.isFinite, rect.size.height.isFinite,
+                  rect.size.width >= 0, rect.size.height >= 0 else { return nil }
+            if rect.isEmpty { continue }
+            guard bounds.contains(rect) else { return nil }
+            union = union.union(rect)
+        }
+        let clipped = union.intersection(crop)
+        if clipped.isEmpty { return .zero }
+        let relative = clipped.offsetBy(dx: -crop.minX, dy: -crop.minY).insetBy(dx: -8, dy: -8)
+        let x = floor(relative.minX / 8) * 8
+        let y = floor(relative.minY / 8) * 8
+        let aligned = CGRect(x: x, y: y, width: ceil(relative.maxX / 8) * 8 - x,
+                             height: ceil(relative.maxY / 8) * 8 - y)
+        return aligned.intersection(CGRect(origin: .zero, size: crop.size))
+    }
+
     private func encode(_ image: CGImage, spec: CaptureSpec, logicalWidth: CGFloat, format: UTType,
-                        jpegQuality: Double? = nil) -> Data? {
+                        jpegQuality: Double? = nil, patch: (layout: LiveLayout, dirty: CGRect)? = nil) -> Data? {
         let payload = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(payload as CFMutableData, format.identifier as CFString, 1, nil) else {
             return nil
@@ -346,10 +483,15 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         guard CGImageDestinationFinalize(destination) else { return nil }
 
         var packet = Data("RCFR".utf8)
-        let effectiveScale = Double(image.width) / Double(logicalWidth)
-        let scaleMilli = UInt32((effectiveScale * 1000).rounded())
-        let formatWord: UInt32 = format == .jpeg ? 3 : 1
-        for word in [spec.windowID, UInt32(image.width), UInt32(image.height), formatWord, scaleMilli, spec.popup ? 1 : 0] {
+        let width = patch.map { UInt32($0.layout.crop.width) } ?? UInt32(image.width)
+        let height = patch.map { UInt32($0.layout.crop.height) } ?? UInt32(image.height)
+        let scaleMilli = patch?.layout.scaleMilli ?? UInt32((Double(image.width) / Double(logicalWidth) * 1000).rounded())
+        let formatWord: UInt32 = patch != nil ? 5 : (format == .jpeg ? 3 : 1)
+        var words = [spec.windowID, width, height, formatWord, scaleMilli, spec.popup ? 1 : 0]
+        if let dirty = patch?.dirty {
+            words += [UInt32(dirty.minX), UInt32(dirty.minY), UInt32(dirty.width), UInt32(dirty.height)]
+        }
+        for word in words {
             var bigEndian = word.bigEndian
             withUnsafeBytes(of: &bigEndian) { packet.append(contentsOf: $0) }
         }

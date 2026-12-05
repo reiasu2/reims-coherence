@@ -47,6 +47,20 @@ type callbackEntry struct {
 	scrollMergeBlocked bool
 }
 
+const maxPendingPatches = 8
+
+type pendingFrame struct {
+	full    bitmap
+	patches []bitmap
+}
+
+func (p pendingFrame) recycle() {
+	recyclePixels(p.full.pixels)
+	for _, patch := range p.patches {
+		recyclePixels(patch.pixels)
+	}
+}
+
 type windowsManager struct {
 	cb   Callbacks
 	done chan struct{}
@@ -62,13 +76,13 @@ type windowsManager struct {
 	pendingCursor    string
 	hasPendingCursor bool
 	pendingTray      *TrayState
-	pendingFrames    map[uint32]bitmap
+	pendingFrames    map[uint32]pendingFrame
 	windowScales     map[uint32]int
 	wakePosted       atomic.Bool
 
 	// Only the UI thread accesses the windows and their state.
 	open           map[uint32]*nativeWindow
-	drainedFrames  map[uint32]bitmap
+	drainedFrames  map[uint32]pendingFrame
 	threadID       uintptr
 	instance       uintptr
 	keyboardHook   uintptr
@@ -94,8 +108,8 @@ func NewManager(cb Callbacks) Manager {
 		done:          make(chan struct{}),
 		open:          make(map[uint32]*nativeWindow),
 		windowScales:  make(map[uint32]int),
-		pendingFrames: make(map[uint32]bitmap),
-		drainedFrames: make(map[uint32]bitmap),
+		pendingFrames: make(map[uint32]pendingFrame),
+		drainedFrames: make(map[uint32]pendingFrame),
 		callbackCond:  sync.NewCond(&sync.Mutex{}),
 	}
 	ready := make(chan struct{})
@@ -180,7 +194,7 @@ func (m *windowsManager) run(ready chan<- struct{}) {
 	m.pendingMu.Lock()
 	m.pendingStopped = true
 	for _, frame := range m.pendingFrames {
-		recyclePixels(frame.pixels)
+		frame.recycle()
 	}
 	clear(m.pendingFrames)
 	clear(m.windowScales)
@@ -276,18 +290,13 @@ func (m *windowsManager) dispatch() {
 	m.pendingMu.Unlock()
 	m.mu.Unlock()
 
-	for id, frame := range frames {
+	for id, pending := range frames {
 		w := m.open[id]
 		if w == nil {
-			recyclePixels(frame.pixels)
+			pending.recycle()
 			continue
 		}
-		previous := w.frame
-		w.frame = frame
-		recyclePixels(previous.pixels)
-		if ok, _, err := invalidateRect.Call(w.hwnd, 0, 0); ok == 0 {
-			m.recordError(fmt.Errorf("invalidate window %d: %w", id, err))
-		}
+		m.recordError(w.presentFrames(pending))
 	}
 	clear(frames)
 	m.drainedFrames = frames
@@ -301,6 +310,44 @@ func (m *windowsManager) dispatch() {
 	for _, call := range calls {
 		call.result <- call.run()
 	}
+}
+
+func (w *nativeWindow) presentFrames(pending pendingFrame) error {
+	full := pending.full.pixels != nil
+	if full {
+		previous := w.frame
+		w.frame = pending.full
+		recyclePixels(previous.pixels)
+	}
+	dirty := winRect{left: int32(w.frame.width), top: int32(w.frame.height)}
+	for _, patch := range pending.patches {
+		applied := applyDirtyPatch(&w.frame, patch)
+		recyclePixels(patch.pixels)
+		if applied {
+			dirty.left = min(dirty.left, int32(patch.dirtyX))
+			dirty.top = min(dirty.top, int32(patch.dirtyY))
+			dirty.right = max(dirty.right, int32(patch.dirtyX+patch.dirtyW))
+			dirty.bottom = max(dirty.bottom, int32(patch.dirtyY+patch.dirtyH))
+		}
+	}
+	var update *winRect
+	if !full {
+		if dirty.width() <= 0 || dirty.height() <= 0 {
+			return nil
+		}
+		x, y, width, height := fitFrameRect(w.client.width(), w.client.height(), w.frame.width, w.frame.height)
+		if width == w.frame.width && height == w.frame.height {
+			dirty.left += int32(x)
+			dirty.right += int32(x)
+			dirty.top += int32(y)
+			dirty.bottom += int32(y)
+			update = &dirty
+		}
+	}
+	if ok, _, err := invalidateRect.Call(w.hwnd, uintptr(unsafe.Pointer(update)), 0); ok == 0 {
+		return fmt.Errorf("invalidate window %d: %w", w.spec.WindowID, err)
+	}
+	return nil
 }
 
 // Callbacks can call back into the manager, so they execute in order off the UI thread.
@@ -412,11 +459,23 @@ func (m *windowsManager) PrepareFrame(frame protocol.FramePacket) (func(bool), e
 			recyclePixels(b.pixels)
 			return
 		}
-		prior := m.pendingFrames[id]
-		m.pendingFrames[id] = b
+		pending := m.pendingFrames[id]
+		if b.isDirty {
+			if len(pending.patches) == maxPendingPatches {
+				m.pendingMu.Unlock()
+				recyclePixels(b.pixels)
+				return
+			}
+			pending.patches = append(pending.patches, b)
+			m.pendingFrames[id] = pending
+		} else {
+			m.pendingFrames[id] = pendingFrame{full: b}
+		}
 		err := m.postWake()
 		m.pendingMu.Unlock()
-		recyclePixels(prior.pixels)
+		if !b.isDirty {
+			pending.recycle()
+		}
 		m.recordError(err)
 	}, nil
 }

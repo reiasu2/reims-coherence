@@ -7,12 +7,29 @@ import (
 )
 
 const (
+	FrameFormatDirtyJPEG  uint32 = 5
+	dirtyFrameHeaderBytes        = FrameHeaderBytes + 16
+
 	MaxFrameDim    = 8192
 	MaxFramePixels = 4096 * 2160
 )
 
+func (f FramePacket) ValidDirtyRect() bool {
+	return f.DirtyW > 0 && f.DirtyH > 0 &&
+		uint64(f.DirtyX)+uint64(f.DirtyW) <= uint64(f.Width) &&
+		uint64(f.DirtyY)+uint64(f.DirtyH) <= uint64(f.Height)
+}
+
+// EncodeFrame returns nil when a dirty frame's rectangle is invalid.
 func EncodeFrame(f FramePacket) []byte {
-	raw := make([]byte, FrameHeaderBytes+len(f.Payload))
+	headerBytes := FrameHeaderBytes
+	if f.Format == FrameFormatDirtyJPEG {
+		if !f.ValidDirtyRect() {
+			return nil
+		}
+		headerBytes = dirtyFrameHeaderBytes
+	}
+	raw := make([]byte, headerBytes+len(f.Payload))
 	copy(raw[:4], FrameMagic)
 	binary.BigEndian.PutUint32(raw[4:8], f.WindowID)
 	binary.BigEndian.PutUint32(raw[8:12], f.Width)
@@ -20,7 +37,13 @@ func EncodeFrame(f FramePacket) []byte {
 	binary.BigEndian.PutUint32(raw[16:20], f.Format)
 	binary.BigEndian.PutUint32(raw[20:24], f.ScaleMilli)
 	binary.BigEndian.PutUint32(raw[24:28], f.Flags)
-	copy(raw[FrameHeaderBytes:], f.Payload)
+	if f.Format == FrameFormatDirtyJPEG {
+		binary.BigEndian.PutUint32(raw[28:32], f.DirtyX)
+		binary.BigEndian.PutUint32(raw[32:36], f.DirtyY)
+		binary.BigEndian.PutUint32(raw[36:40], f.DirtyW)
+		binary.BigEndian.PutUint32(raw[40:44], f.DirtyH)
+	}
+	copy(raw[headerBytes:], f.Payload)
 	return raw
 }
 
@@ -39,7 +62,6 @@ func DecodeFrame(raw []byte) (FramePacket, error) {
 		Format:     binary.BigEndian.Uint32(raw[16:20]),
 		ScaleMilli: binary.BigEndian.Uint32(raw[20:24]),
 		Flags:      binary.BigEndian.Uint32(raw[24:28]),
-		Payload:    raw[FrameHeaderBytes:],
 	}
 	if f.Width == 0 || f.Height == 0 || f.Width > MaxFrameDim || f.Height > MaxFrameDim ||
 		f.Width*f.Height > MaxFramePixels {
@@ -47,8 +69,21 @@ func DecodeFrame(raw []byte) (FramePacket, error) {
 	}
 	switch f.Format {
 	case FrameFormatPNG, FrameFormatBGRA32, FrameFormatJPEG, FrameFormatZlibBGRA32:
-		return f, nil
+		f.Payload = raw[FrameHeaderBytes:]
+	case FrameFormatDirtyJPEG:
+		if len(raw) < dirtyFrameHeaderBytes {
+			return FramePacket{}, errors.New("incomplete RCFR dirty rectangle header")
+		}
+		f.DirtyX = binary.BigEndian.Uint32(raw[28:32])
+		f.DirtyY = binary.BigEndian.Uint32(raw[32:36])
+		f.DirtyW = binary.BigEndian.Uint32(raw[36:40])
+		f.DirtyH = binary.BigEndian.Uint32(raw[40:44])
+		if !f.ValidDirtyRect() {
+			return FramePacket{}, errors.New("RCFR dirty rectangle outside frame bounds")
+		}
+		f.Payload = raw[dirtyFrameHeaderBytes:]
 	default:
 		return FramePacket{}, fmt.Errorf("unknown RCFR format %d", f.Format)
 	}
+	return f, nil
 }

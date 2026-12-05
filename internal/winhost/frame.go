@@ -19,10 +19,11 @@ import (
 )
 
 type bitmap struct {
-	width, height int
-	scaleMilli    uint32
-	pixels        []byte
-	highQuality   bool
+	width, height                  int
+	scaleMilli                     uint32
+	pixels                         []byte
+	highQuality, isDirty           bool
+	dirtyX, dirtyY, dirtyW, dirtyH int
 }
 
 const (
@@ -90,9 +91,19 @@ func decodeFrameWithImageDecoder(frame protocol.FramePacket, nativeDecode func([
 	}
 	b := bitmap{
 		width: int(frame.Width), height: int(frame.Height), scaleMilli: frame.ScaleMilli,
-		highQuality: frame.Format != protocol.FrameFormatJPEG,
+		highQuality: frame.Format != protocol.FrameFormatJPEG && frame.Format != protocol.FrameFormatDirtyJPEG,
+		isDirty:     frame.Format == protocol.FrameFormatDirtyJPEG,
 	}
-	size := b.width * b.height * 4
+	width, height := b.width, b.height
+	if b.isDirty {
+		if !frame.ValidDirtyRect() {
+			return bitmap{}, errors.New("dirty rectangle outside frame bounds")
+		}
+		b.dirtyX, b.dirtyY = int(frame.DirtyX), int(frame.DirtyY)
+		width, height = int(frame.DirtyW), int(frame.DirtyH)
+		b.dirtyW, b.dirtyH = width, height
+	}
+	size := width * height * 4
 	switch frame.Format {
 	case protocol.FrameFormatBGRA32:
 		if len(frame.Payload) != size {
@@ -124,9 +135,9 @@ func decodeFrameWithImageDecoder(frame protocol.FramePacket, nativeDecode func([
 			return bitmap{}, fmt.Errorf("zlib BGRA frame has %d decoded bytes, want %d", n, size)
 		}
 		b.pixels = pixels
-	case protocol.FrameFormatPNG, protocol.FrameFormatJPEG:
+	case protocol.FrameFormatPNG, protocol.FrameFormatJPEG, protocol.FrameFormatDirtyJPEG:
 		decode, decodeConfig := png.Decode, png.DecodeConfig
-		if frame.Format == protocol.FrameFormatJPEG {
+		if frame.Format != protocol.FrameFormatPNG {
 			decode, decodeConfig = jpeg.Decode, jpeg.DecodeConfig
 		}
 		// Validate the encoded dimensions before either decoder can allocate its image.
@@ -138,14 +149,14 @@ func decodeFrameWithImageDecoder(frame protocol.FramePacket, nativeDecode func([
 		if err := checkFrameDimensions(uint64(config.Width), uint64(config.Height)); err != nil {
 			return bitmap{}, fmt.Errorf("frame image: %w", err)
 		}
-		if config.Width != b.width || config.Height != b.height {
-			return bitmap{}, fmt.Errorf("image dimensions %dx%d do not match frame %dx%d", config.Width, config.Height, b.width, b.height)
+		if config.Width != width || config.Height != height {
+			return bitmap{}, fmt.Errorf("image dimensions %dx%d do not match frame %dx%d", config.Width, config.Height, width, height)
 		}
-		pixels, available, err := nativeDecode(frame.Payload, b.width, b.height)
-		if err != nil {
+		pixels, available, err := nativeDecode(frame.Payload, width, height)
+		if err != nil && !b.isDirty {
 			return bitmap{}, err
 		}
-		if available {
+		if available && err == nil {
 			b.pixels = pixels
 			break
 		}
@@ -154,14 +165,32 @@ func decodeFrameWithImageDecoder(frame protocol.FramePacket, nativeDecode func([
 		if err != nil {
 			return bitmap{}, fmt.Errorf("decode frame image: %w", err)
 		}
-		if bounds := img.Bounds(); bounds.Dx() != b.width || bounds.Dy() != b.height {
-			return bitmap{}, fmt.Errorf("image dimensions %dx%d do not match frame %dx%d", bounds.Dx(), bounds.Dy(), b.width, b.height)
+		if bounds := img.Bounds(); bounds.Dx() != width || bounds.Dy() != height {
+			return bitmap{}, fmt.Errorf("image dimensions %dx%d do not match frame %dx%d", bounds.Dx(), bounds.Dy(), width, height)
 		}
-		b.pixels = decodedBGRA(img, b.width, b.height)
+		b.pixels = decodedBGRA(img, width, height)
 	default:
 		return bitmap{}, fmt.Errorf("unknown frame format %d", frame.Format)
 	}
 	return b, nil
+}
+
+func applyDirtyPatch(dst *bitmap, patch bitmap) bool {
+	if !patch.isDirty || dst.width != patch.width || dst.height != patch.height ||
+		dst.width <= 0 || dst.height <= 0 || len(dst.pixels)/4/dst.width < dst.height ||
+		patch.dirtyW <= 0 || patch.dirtyH <= 0 || patch.dirtyX < 0 || patch.dirtyY < 0 ||
+		patch.dirtyX > dst.width-patch.dirtyW || patch.dirtyY > dst.height-patch.dirtyH {
+		return false
+	}
+	stride := patch.dirtyW * 4
+	if len(patch.pixels) < stride*patch.dirtyH {
+		return false
+	}
+	for row := range patch.dirtyH {
+		offset := ((patch.dirtyY+row)*dst.width + patch.dirtyX) * 4
+		copy(dst.pixels[offset:][:stride], patch.pixels[row*stride:][:stride])
+	}
+	return true
 }
 
 func decodedBGRA(img image.Image, width, height int) []byte {

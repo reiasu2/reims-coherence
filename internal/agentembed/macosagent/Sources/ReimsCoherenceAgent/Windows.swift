@@ -3,7 +3,12 @@ import ApplicationServices
 import Darwin
 import Dispatch
 
-private struct QuartzWindow {
+private struct QuartzWindow: Equatable, Sendable {
+    private static let excludedLayers = Set([CGWindowLevelForKey(.mainMenuWindow), CGWindowLevelForKey(.statusWindow),
+                                             CGWindowLevelForKey(.dockWindow), CGWindowLevelForKey(.desktopIconWindow)])
+    private static let ownPID = ProcessInfo.processInfo.processIdentifier
+    private static let shellOwnerNames: Set<String> = ["Window Server", "Dock", "Control Center", "Notification Center"]
+
     let id: UInt32
     let pid: Int32
     let bounds: CGRect
@@ -28,6 +33,14 @@ private struct QuartzWindow {
         title = entry[kCGWindowName as String] as? String ?? ""
         onScreen = entry[kCGWindowIsOnscreen as String] as? Bool ?? false
     }
+
+    var isCatalogCandidate: Bool {
+        guard onScreen else { return false }
+        if layer == 0 {
+            return pid != Self.ownPID && !Self.shellOwnerNames.contains(ownerName) && bounds.width >= 120 && bounds.height >= 80
+        }
+        return layer > 0 && !Self.excludedLayers.contains(layer)
+    }
 }
 
 private func quartzWindows() throws -> [QuartzWindow] {
@@ -43,24 +56,34 @@ private struct CatalogApplication: Sendable {
 }
 
 struct WindowCatalog: Equatable, Sendable {
+    struct QuartzSignature: Equatable, Sendable {
+        fileprivate let windows: [QuartzWindow]
+        fileprivate let activePID: Int32
+    }
+
     private static let scanQueue = DispatchQueue(label: "com.reims.coherence.window-scan", qos: .userInitiated)
     private static let shellBundleIDs: Set<String> = [
         "com.apple.dock", "com.apple.controlcenter", "com.apple.notificationcenterui",
         "com.apple.windowmanager", "com.apple.wallpaper.agent",
     ]
-    private static let shellOwnerNames: Set<String> = ["Window Server", "Dock", "Control Center", "Notification Center"]
     let windows: [GuestWindow]
     let activePID: Int32
 
     @MainActor
-    static func scan(accessibility: Bool) async throws -> WindowCatalog {
+    static func quickQuartzSignature() throws -> QuartzSignature {
+        try QuartzSignature(windows: quartzWindows().filter(\.isCatalogCandidate),
+                            activePID: NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
+    }
+
+    @MainActor
+    static func scan(accessibility: Bool, quartz: QuartzSignature? = nil) async throws -> WindowCatalog {
         let workspace = NSWorkspace.shared
         let apps = applicationDetails(workspace)
-        let activePID = workspace.frontmostApplication?.processIdentifier ?? 0
+        let activePID = quartz?.activePID ?? workspace.frontmostApplication?.processIdentifier ?? 0
         return try await withCheckedThrowingContinuation { continuation in
             scanQueue.async {
                 continuation.resume(with: Result {
-                    try WindowCatalog(apps: apps, activePID: activePID, accessibility: accessibility)
+                    try WindowCatalog(apps: apps, activePID: activePID, accessibility: accessibility, quartz: quartz)
                 })
             }
         }
@@ -82,21 +105,13 @@ struct WindowCatalog: Equatable, Sendable {
         })
     }
 
-    private init(apps: [Int32: CatalogApplication], activePID: Int32, accessibility: Bool) throws {
+    private init(apps: [Int32: CatalogApplication], activePID: Int32, accessibility: Bool,
+                 quartz: QuartzSignature? = nil) throws {
         self.activePID = activePID
         let budget = AXBudget()
-        let excludedLayers = Set([CGWindowLevelForKey(.mainMenuWindow), CGWindowLevelForKey(.statusWindow),
-                                  CGWindowLevelForKey(.dockWindow), CGWindowLevelForKey(.desktopIconWindow)])
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        let candidates = try quartzWindows().filter { window in
-            guard window.onScreen else { return false }
-            if window.layer == 0 {
-                let bundleID = apps[window.pid]?.bundleID?.lowercased() ?? ""
-                return window.pid != ownPID && !Self.shellBundleIDs.contains(bundleID)
-                    && !Self.shellOwnerNames.contains(window.ownerName)
-                    && window.bounds.width >= 120 && window.bounds.height >= 80
-            }
-            return window.layer > 0 && !excludedLayers.contains(window.layer)
+        let windows = try quartz?.windows ?? quartzWindows().filter(\.isCatalogCandidate)
+        let candidates = windows.filter { window in
+            window.layer != 0 || !Self.shellBundleIDs.contains(apps[window.pid]?.bundleID?.lowercased() ?? "")
         }
         let byProcess = Dictionary(grouping: candidates, by: \.pid)
         func classify(usingAX: Bool) -> [GuestWindow] {
@@ -106,7 +121,7 @@ struct WindowCatalog: Equatable, Sendable {
             }.sorted { $0.id < $1.id }
         }
         let classified = classify(usingAX: accessibility)
-        windows = accessibility && budget.expired ? classify(usingAX: false) : classified
+        self.windows = accessibility && budget.expired ? classify(usingAX: false) : classified
     }
 
     private static func classify(_ entries: [QuartzWindow], app: CatalogApplication, budget: AXBudget?) -> [GuestWindow] {

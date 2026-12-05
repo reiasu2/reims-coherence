@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"image"
@@ -240,6 +241,72 @@ func TestDecodeFrameJPEGWithWIC(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDecodeDirtyJPEGAndApplyPatch(t *testing.T) {
+	img := image.NewGray(image.Rect(0, 0, 2, 2))
+	copy(img.Pix, []byte{30, 90, 150, 220})
+	var payload bytes.Buffer
+	if err := jpeg.Encode(&payload, img, &jpeg.Options{Quality: 100}); err != nil {
+		t.Fatal(err)
+	}
+	frame := protocol.FramePacket{
+		Width: 5, Height: 4, ScaleMilli: 1000, Format: protocol.FrameFormatDirtyJPEG,
+		DirtyX: 2, DirtyY: 1, DirtyW: 2, DirtyH: 2, Payload: payload.Bytes(),
+	}
+	var native bool
+	patch, err := decodeFrameWithImageDecoder(frame, func(data []byte, width, height int) ([]byte, bool, error) {
+		if width != 2 || height != 2 {
+			t.Fatalf("WIC dimensions = %dx%d, want 2x2", width, height)
+		}
+		pixels, available, err := decodeImageWithWIC(data, width, height)
+		native = available && err == nil
+		return pixels, available, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recyclePixels(patch.pixels)
+	if want := runtime.GOOS == "windows" && runtime.GOARCH != "arm64"; native != want {
+		t.Fatalf("dirty JPEG used WIC = %v, want %v", native, want)
+	}
+	if !patch.isDirty || patch.highQuality || patch.width != 5 || patch.height != 4 ||
+		patch.dirtyX != 2 || patch.dirtyY != 1 || patch.dirtyW != 2 || patch.dirtyH != 2 || len(patch.pixels) != 16 {
+		t.Fatalf("decoded patch = %+v", patch)
+	}
+	fallback, err := decodeFrameWithImageDecoder(frame, func([]byte, int, int) ([]byte, bool, error) {
+		return nil, true, errors.New("WIC decode failed")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recyclePixels(fallback.pixels)
+	for i, channel := range patch.pixels {
+		if diff := int(channel) - int(fallback.pixels[i]); diff < -1 || diff > 1 || i%4 == 3 && diff != 0 {
+			t.Fatalf("pixel %d channel %d = %d, Go JPEG decoder gives %d", i/4, i%4, channel, fallback.pixels[i])
+		}
+	}
+	base := bitmap{width: 5, height: 4, pixels: bytes.Repeat([]byte{101}, 5*4*4)}
+	want := bytes.Clone(base.pixels)
+	copy(want[28:36], patch.pixels[:8])
+	copy(want[48:56], patch.pixels[8:])
+	if !applyDirtyPatch(&base, patch) || !bytes.Equal(base.pixels, want) {
+		t.Fatalf("patched pixels = %v, want %v", base.pixels, want)
+	}
+	invalid := patch
+	invalid.width++
+	if applyDirtyPatch(&base, invalid) {
+		t.Error("accepted a patch for a different canvas size")
+	}
+	invalid = patch
+	invalid.dirtyX = base.width - 1
+	if applyDirtyPatch(&base, invalid) || !bytes.Equal(base.pixels, want) {
+		t.Error("out-of-bounds patch changed the canvas")
+	}
+	frame.DirtyW++
+	if _, err := decodeFrame(frame); err == nil || !strings.Contains(err.Error(), "do not match frame") {
+		t.Errorf("dirty JPEG dimension mismatch: %v", err)
 	}
 }
 

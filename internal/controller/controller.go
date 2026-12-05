@@ -55,8 +55,7 @@ type Controller struct {
 	open            map[uint32]openWindow
 	stageParked     map[uint32]struct{}
 	pendingOpen     map[uint32]*pendingWindow
-	pendingFrames   map[uint32]protocol.FramePacket
-	latestFrames    map[uint32]protocol.FramePacket
+	queuedFrames    map[uint32]frameQueue
 	frameOrder      []uint32
 	frameInFlight   map[uint32]struct{}
 	frameGeneration map[uint32]uint64
@@ -73,7 +72,23 @@ type Controller struct {
 	lastDropNotice *protocol.DropNotice
 }
 
-const frameWorkerCount = 3
+const (
+	frameWorkerCount = 3
+	maxQueuedPatches = 8
+)
+
+type frameQueue struct {
+	full    protocol.FramePacket
+	patches []protocol.FramePacket
+}
+
+func (q *frameQueue) add(frame protocol.FramePacket) {
+	if frame.Format != protocol.FrameFormatDirtyJPEG {
+		*q = frameQueue{full: frame}
+	} else if len(q.patches) < maxQueuedPatches {
+		q.patches = append(q.patches, frame)
+	}
+}
 
 type focusRequest struct {
 	attempt uint64
@@ -84,6 +99,7 @@ type pendingWindow struct {
 	ready     chan struct{}
 	pid       int32
 	minimized *bool
+	frames    frameQueue
 }
 
 type openWindow struct {
@@ -125,9 +141,9 @@ func startContext(ctx context.Context, data *store.Store, port int, newManager f
 		vmHider: &winhost.VMWindowHider{},
 		hostRPC: opts.Host,
 		store:   data, open: make(map[uint32]openWindow), dismissed: make(map[uint32]int32),
-		stageParked: make(map[uint32]struct{}),
-		pendingOpen: make(map[uint32]*pendingWindow), pendingFrames: make(map[uint32]protocol.FramePacket),
-		latestFrames:  make(map[uint32]protocol.FramePacket),
+		stageParked:   make(map[uint32]struct{}),
+		pendingOpen:   make(map[uint32]*pendingWindow),
+		queuedFrames:  make(map[uint32]frameQueue),
 		frameInFlight: make(map[uint32]struct{}), frameGeneration: make(map[uint32]uint64),
 		frameWake: make(chan struct{}, frameWorkerCount), frameWorkerDone: make(chan struct{}),
 		loggedFrames:  make(map[uint32]struct{}),
@@ -216,8 +232,7 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 			c.vmManualHidden = nil
 			clear(c.stageParked)
 			clear(c.pendingOpen)
-			clear(c.pendingFrames)
-			clear(c.latestFrames)
+			clear(c.queuedFrames)
 			clear(c.frameGeneration)
 			c.frameOrder = c.frameOrder[:0]
 			clear(c.loggedFrames)
@@ -287,8 +302,8 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 			if _, parked := c.stageParked[frame.WindowID]; parked {
 				return
 			}
-			if _, pending := c.pendingOpen[frame.WindowID]; pending {
-				c.pendingFrames[frame.WindowID] = frame
+			if pending := c.pendingOpen[frame.WindowID]; pending != nil {
+				pending.frames.add(frame)
 				return
 			}
 			if _, open := c.open[frame.WindowID]; open {
@@ -363,14 +378,17 @@ func (c *Controller) signalWindows() {
 	}
 }
 
-// queueFrame runs under c.mu. Replacing a frame preserves its window's place in line.
+// queueFrame runs under c.mu. Only a full frame supersedes an in-flight decode.
 func (c *Controller) queueFrame(frame protocol.FramePacket) {
 	id := frame.WindowID
-	c.frameAttempt++
-	c.frameGeneration[id] = c.frameAttempt
-	_, queued := c.latestFrames[id]
+	if frame.Format != protocol.FrameFormatDirtyJPEG || c.frameGeneration[id] == 0 {
+		c.frameAttempt++
+		c.frameGeneration[id] = c.frameAttempt
+	}
+	queue, queued := c.queuedFrames[id]
 	_, decoding := c.frameInFlight[id]
-	c.latestFrames[id] = frame
+	queue.add(frame)
+	c.queuedFrames[id] = queue
 	if !queued && !decoding {
 		c.scheduleFrame(id)
 	}
@@ -387,8 +405,11 @@ func (c *Controller) scheduleFrame(id uint32) {
 
 // discardFrame runs under c.mu.
 func (c *Controller) discardFrame(id uint32) {
-	delete(c.latestFrames, id)
+	delete(c.queuedFrames, id)
 	delete(c.frameGeneration, id)
+	if pending := c.pendingOpen[id]; pending != nil {
+		pending.frames = frameQueue{}
+	}
 	if index := slices.Index(c.frameOrder, id); index >= 0 {
 		c.frameOrder = slices.Delete(c.frameOrder, index, index+1)
 	}
@@ -408,10 +429,21 @@ func (c *Controller) deliverFrame() bool {
 		return false
 	}
 	id := c.frameOrder[0]
-	frame := c.latestFrames[id]
+	queue := c.queuedFrames[id]
+	frame := queue.full
+	if frame.Format != 0 {
+		queue.full = protocol.FramePacket{}
+	} else {
+		frame = queue.patches[0]
+		queue.patches = slices.Delete(queue.patches, 0, 1)
+	}
+	if len(queue.patches) == 0 {
+		delete(c.queuedFrames, id)
+	} else {
+		c.queuedFrames[id] = queue
+	}
 	generation := c.frameGeneration[id]
 	c.frameInFlight[id] = struct{}{}
-	delete(c.latestFrames, id)
 	c.frameOrder = slices.Delete(c.frameOrder, 0, 1)
 	c.mu.Unlock()
 
@@ -419,7 +451,7 @@ func (c *Controller) deliverFrame() bool {
 	c.frameMu.Lock()
 	c.mu.Lock()
 	delete(c.frameInFlight, id)
-	if _, queued := c.latestFrames[id]; queued {
+	if _, queued := c.queuedFrames[id]; queued {
 		c.scheduleFrame(id)
 	}
 	entry, open := c.open[id]
@@ -968,7 +1000,6 @@ func (c *Controller) subscribeWindow(ctx context.Context, s *bridge.Session, id 
 		if err := c.host.OpenWindow(spec); err != nil {
 			c.mu.Lock()
 			delete(c.pendingOpen, id)
-			delete(c.pendingFrames, id)
 			c.mu.Unlock()
 			return err
 		}
@@ -980,9 +1011,7 @@ func (c *Controller) subscribeWindow(ctx context.Context, s *bridge.Session, id 
 	c.visibilityMu.Lock()
 	c.frameMu.Lock()
 	c.mu.Lock()
-	frame, buffered := c.pendingFrames[id]
 	delete(c.pendingOpen, id)
-	delete(c.pendingFrames, id)
 	_, registered := c.open[id]
 	cleanup := !registered && !open && (errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded))
@@ -999,8 +1028,11 @@ func (c *Controller) subscribeWindow(ctx context.Context, s *bridge.Session, id 
 				spec = entry.spec
 			}
 			c.open[id] = openWindow{spec: spec, ownerID: owner.ID, root: root || entry.root}
-			if buffered {
-				c.queueFrame(frame)
+			if pending.frames.full.Format != 0 {
+				c.queueFrame(pending.frames.full)
+			}
+			for _, patch := range pending.frames.patches {
+				c.queueFrame(patch)
 			}
 			delete(c.dismissed, id)
 			if !open || root && !entry.root {

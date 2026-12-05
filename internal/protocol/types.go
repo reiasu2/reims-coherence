@@ -19,6 +19,10 @@ type FramePacket struct {
 	Format     uint32
 	ScaleMilli uint32
 	Flags      uint32
+	DirtyX     uint32
+	DirtyY     uint32
+	DirtyW     uint32
+	DirtyH     uint32
 	Payload    []byte
 }
 

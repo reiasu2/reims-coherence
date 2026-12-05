@@ -289,13 +289,9 @@ func (w *nativeWindow) update(spec WindowSpec) error {
 	if !spec.Borderless || spec.IsPopup {
 		w.cancelPendingDrag()
 	}
-	move := (spec.IsPopup || spec.HasPosition) && (spec.X != old.X || spec.Y != old.Y || spec.IsPopup != old.IsPopup || !old.HasPosition && !old.IsPopup)
-	if owner != nil {
-		move = spec.OffsetX != old.OffsetX || spec.OffsetY != old.OffsetY
-	}
-	move = move || ownerChanged && (spec.IsPopup || spec.HasPosition)
 	resize := spec.Width != old.Width || spec.Height != old.Height
-	move = move || spec.IsPopup && resize
+	move := spec.IsPopup && (!old.IsPopup || ownerChanged || resize ||
+		spec.X != old.X || spec.Y != old.Y || spec.OffsetX != old.OffsetX || spec.OffsetY != old.OffsetY)
 	reframe := style != oldStyle || exStyle != oldExStyle
 	var err error
 	if !resize && reframe {
@@ -468,7 +464,7 @@ func (w *nativeWindow) close(byUser bool) error {
 	pending := w.manager.pendingFrames[id]
 	delete(w.manager.pendingFrames, id)
 	w.manager.pendingMu.Unlock()
-	recyclePixels(pending.pixels)
+	pending.recycle()
 	w.manager.refreshKeyboardHook()
 	if cb := w.manager.cb.OnClose; cb != nil {
 		w.manager.notify(func() { cb(id, pid, byUser) })
@@ -735,18 +731,15 @@ func (w *nativeWindow) paint() error {
 	if visible, _, _ := rectVisible.Call(dc, uintptr(unsafe.Pointer(&dst))); visible == 0 {
 		return nil
 	}
-	header := winBitmapHeader{
-		size: uint32(unsafe.Sizeof(winBitmapHeader{})), width: int32(w.frame.width), height: -int32(w.frame.height),
-		planes: 1, bits: 32,
-	}
 	if dstW == w.frame.width && dstH == w.frame.height {
-		rows, _, err := setDIBitsToDevice.Call(dc, uintptr(dstX), uintptr(dstY), uintptr(dstW), uintptr(dstH),
-			0, 0, 0, uintptr(w.frame.height), uintptr(unsafe.Pointer(&w.frame.pixels[0])),
-			uintptr(unsafe.Pointer(&header)), 0) // DIB_RGB_COLORS
-		if int32(rows) <= 0 {
+		if err := paintFrameRect(dc, w.frame, dst, ps.rect); err != nil {
 			return fmt.Errorf("paint window %d frame: %w", w.spec.WindowID, err)
 		}
 		return nil
+	}
+	header := winBitmapHeader{
+		size: uint32(unsafe.Sizeof(winBitmapHeader{})), width: int32(w.frame.width), height: -int32(w.frame.height),
+		planes: 1, bits: 32,
 	}
 	if previous, _, err := setStretchMode.Call(dc, 4); previous == 0 { // HALFTONE
 		return fmt.Errorf("set window %d bitmap stretch mode: %w", w.spec.WindowID, err)
@@ -759,6 +752,41 @@ func (w *nativeWindow) paint() error {
 		uintptr(unsafe.Pointer(&header)), 0, 0x00cc0020) // DIB_RGB_COLORS, SRCCOPY
 	if int32(rows) == -1 || rows == 0 {
 		return fmt.Errorf("paint window %d frame: %w", w.spec.WindowID, err)
+	}
+	return nil
+}
+
+func paintFrameRect(dc uintptr, frame bitmap, dst, update winRect) error {
+	clip := winRect{
+		left: max(dst.left, update.left), top: max(dst.top, update.top),
+		right: min(dst.right, update.right), bottom: min(dst.bottom, update.bottom),
+	}
+	width, height := clip.width(), clip.height()
+	if width <= 0 || height <= 0 {
+		return nil
+	}
+	x, y := int(clip.left-dst.left), int(clip.top-dst.top)
+	stride := width * 4
+	start := (y*frame.width + x) * 4
+	pixels := frame.pixels[start:]
+	if width != frame.width {
+		// Pack the cropped rows so GDI receives only the clipped pixels.
+		pixels = acquirePixels(stride * height)
+		defer recyclePixels(pixels)
+		for row := range height {
+			offset := start + row*frame.width*4
+			copy(pixels[row*stride:][:stride], frame.pixels[offset:][:stride])
+		}
+	}
+	header := winBitmapHeader{
+		size: uint32(unsafe.Sizeof(winBitmapHeader{})), width: int32(width), height: -int32(height),
+		planes: 1, bits: 32,
+	}
+	rows, _, err := setDIBitsToDevice.Call(dc, uintptr(clip.left), uintptr(clip.top), uintptr(width), uintptr(height),
+		0, 0, 0, uintptr(height), uintptr(unsafe.Pointer(&pixels[0])),
+		uintptr(unsafe.Pointer(&header)), 0) // DIB_RGB_COLORS
+	if int32(rows) <= 0 {
+		return err
 	}
 	return nil
 }

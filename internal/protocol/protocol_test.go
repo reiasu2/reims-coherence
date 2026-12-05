@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"reflect"
@@ -13,7 +14,10 @@ func TestFrameWireFormat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	packet := FramePacket{0x01020304, 1024, 768, FrameFormatJPEG, 2000, FrameFlagPopup, []byte{0xaa, 0xbb}}
+	packet := FramePacket{
+		WindowID: 0x01020304, Width: 1024, Height: 768, Format: FrameFormatJPEG,
+		ScaleMilli: 2000, Flags: FrameFlagPopup, Payload: []byte{0xaa, 0xbb},
+	}
 	if raw := EncodeFrame(packet); !bytes.Equal(raw, want) {
 		t.Fatalf("encoded frame = %x", raw)
 	}
@@ -35,10 +39,49 @@ func TestDecodeFrameRejectsInvalidHeader(t *testing.T) {
 		nil,
 		[]byte(FrameMagic),
 		make([]byte, FrameHeaderBytes),
-		EncodeFrame(FramePacket{Width: 1, Height: 1, Format: 5}),
+		EncodeFrame(FramePacket{Width: 1, Height: 1, Format: 6}),
 	} {
 		if _, err := DecodeFrame(raw); err == nil {
 			t.Errorf("accepted %x", raw)
+		}
+	}
+}
+
+func TestDirtyJPEGWireFormat(t *testing.T) {
+	frame := FramePacket{
+		WindowID: 42, Width: 1024, Height: 768, Format: FrameFormatDirtyJPEG, ScaleMilli: 1000,
+		DirtyX: 256, DirtyY: 128, DirtyW: 768, DirtyH: 640, Payload: []byte{0xff, 0xd8, 0xff, 0xd9},
+	}
+	want, err := hex.DecodeString("524346520000002a000004000000030000000005000003e80000000000000100000000800000030000000280ffd8ffd9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw := EncodeFrame(frame); !bytes.Equal(raw, want) {
+		t.Fatalf("encoded dirty frame = %x, want %x", raw, want)
+	}
+	if got, err := DecodeFrame(want); err != nil || !reflect.DeepEqual(frame, got) {
+		t.Fatalf("decoded dirty frame = %+v, %v", got, err)
+	}
+	for i := FrameHeaderBytes; i < dirtyFrameHeaderBytes; i++ {
+		if _, err := DecodeFrame(want[:i]); err == nil {
+			t.Errorf("accepted %d-byte dirty header", i)
+		}
+	}
+	for _, rect := range [][4]uint32{
+		{256, 128, 769, 640}, {256, 129, 768, 640}, {0, 0, 0, 1}, {0, 0, 1, 0},
+		{^uint32(0), 0, 2, 1}, {0, ^uint32(0), 1, 2},
+	} {
+		invalid := frame
+		invalid.DirtyX, invalid.DirtyY, invalid.DirtyW, invalid.DirtyH = rect[0], rect[1], rect[2], rect[3]
+		if raw := EncodeFrame(invalid); raw != nil {
+			t.Errorf("encoded invalid dirty rectangle %v", rect)
+		}
+		raw := bytes.Clone(want)
+		for i, word := range rect {
+			binary.BigEndian.PutUint32(raw[FrameHeaderBytes+4*i:], word)
+		}
+		if _, err := DecodeFrame(raw); err == nil {
+			t.Errorf("decoded invalid dirty rectangle %v", rect)
 		}
 	}
 }

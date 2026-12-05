@@ -129,11 +129,19 @@ private final class FrameScheduler: @unchecked Sendable {
         }
     }
 
-    func enqueueFrame(windowID: UInt32, output: CaptureOutput, data: Data) {
+    func hasPendingFrame(windowID: UInt32) -> Bool {
+        lock.withLock { pendingFrames[windowID] != nil }
+    }
+
+    // A delta can only follow a frame that has left the queue.
+    func enqueueFrame(windowID: UInt32, output: CaptureOutput, data: Data, isDelta: Bool) -> Bool {
         lock.withLock {
-            guard sources[windowID] == ObjectIdentifier(output) else { return }
+            guard sources[windowID] == ObjectIdentifier(output) else { return false }
+            let replaced = pendingFrames[windowID] != nil
+            if isDelta && replaced { return false }
             pendingFrames[windowID] = data
             signal.yield()
+            return !replaced
         }
     }
 
@@ -208,6 +216,8 @@ final class AgentConnection {
     private var permissions = readPermissions()
     private var stageManagerEnabled = readStageManagerEnabled()
     private var catalog: WindowCatalog?
+    private var lastQuartzSignature: WindowCatalog.QuartzSignature?
+    private var lastFullScanAt: UInt64 = 0
     private var subscriptions: [UInt32: Subscription] = [:]
     private var lastSentCursor: String?
     private var lastCursorCheckAt: UInt64 = 0
@@ -594,23 +604,33 @@ final class AgentConnection {
             let currentStageManager = readStageManagerEnabled()
             if currentPermissions != permissions || currentStageManager != stageManagerEnabled {
                 updatePermissions(currentPermissions)
+                if currentStageManager != stageManagerEnabled { lastQuartzSignature = nil }
                 stageManagerEnabled = currentStageManager
                 try await send(hello())
             }
             let revision = subscriptionRevision
-            let current = try await WindowCatalog.scan(accessibility: permissions.accessibility)
-            if current != catalog {
-                catalog = current
-                updateCapturePolicies()
-                try await send(snapshot(current))
+            let signature = try WindowCatalog.quickQuartzSignature()
+            let now = DispatchTime.now().uptimeNanoseconds
+            if catalog == nil || signature != lastQuartzSignature || now &- lastFullScanAt >= 2_500_000_000 {
+                lastQuartzSignature = signature
+                lastFullScanAt = now
+                let current = try await WindowCatalog.scan(accessibility: permissions.accessibility, quartz: signature)
+                if current != catalog {
+                    catalog = current
+                    updateCapturePolicies()
+                    try await send(snapshot(current))
+                }
             }
-            if revision == subscriptionRevision { try await reconcile(current.windows) }
+            if let catalog, revision == subscriptionRevision { try await reconcile(catalog.windows) }
             try await Task.sleep(nanoseconds: 250_000_000)
         }
     }
 
     private func updatePermissions(_ current: Permissions) {
         if !permissions.screenRecording && current.screenRecording { retries.removeAll() }
+        if permissions.accessibility != current.accessibility || permissions.screenRecording != current.screenRecording {
+            lastQuartzSignature = nil
+        }
         permissions = current
     }
 
@@ -625,21 +645,21 @@ final class AgentConnection {
         return parent
     }
 
-    private func capturePriorities(adding windowID: UInt32? = nil) -> (active: UInt32?, multiWindow: Bool) {
+    private func capturePriorities(adding windowID: UInt32? = nil) -> (active: UInt32?, windowCount: Int) {
         var ids = Set(captures.keys)
         if let windowID { ids.insert(windowID) }
         let visible = ids.subtracting(minimizedWindows)
         let preferred = preferredWindowID.flatMap { visible.contains($0) ? $0 : nil }
         let main = catalog?.windows.first { $0.isMain && $0.pid == catalog?.activePID && visible.contains($0.id) }
         let foreground = catalog?.windows.first { $0.pid == catalog?.activePID && visible.contains($0.id) }
-        return (preferred ?? main?.id ?? foreground?.id ?? visible.min(), ids.count > 1)
+        return (preferred ?? main?.id ?? foreground?.id ?? visible.min(), ids.count)
     }
 
     private func updateCapturePolicies() {
         let priorities = capturePriorities()
         for (id, capture) in captures {
             let previousFPS = capture.desiredFPS
-            capture.policy = CapturePolicy(active: id == priorities.active, multiWindow: priorities.multiWindow,
+            capture.policy = CapturePolicy(active: id == priorities.active, windowCount: priorities.windowCount,
                                            minimized: minimizedWindows.contains(id))
             if capture.desiredFPS != previousFPS { scheduleConfigurationUpdate(capture) }
         }
@@ -791,11 +811,13 @@ final class AgentConnection {
             throw AgentFailure("capture_unavailable", "ScreenCaptureKit cannot share window \(id) at the moment.")
         }
         let priorities = capturePriorities(adding: id)
-        let policy = CapturePolicy(active: id == priorities.active, multiWindow: priorities.multiWindow,
+        let policy = CapturePolicy(active: id == priorities.active, windowCount: priorities.windowCount,
                                    minimized: minimizedWindows.contains(id))
         let fps = min(spec.maxFPS, policy.targetFPS)
-        let output = CaptureOutput(spec: spec, policy: policy, submit: { [frameScheduler] output, data in
-            frameScheduler.enqueueFrame(windowID: id, output: output, data: data)
+        let output = CaptureOutput(spec: spec, policy: policy, hasPendingFrame: { [frameScheduler] in
+            frameScheduler.hasPendingFrame(windowID: id)
+        }, submit: { [frameScheduler] output, data, isDelta in
+            frameScheduler.enqueueFrame(windowID: id, output: output, data: data, isDelta: isDelta)
         }) { [weak self] error, output, stopped in
             Task { await self?.captureFailed(id: id, output: output, error: error, stopped: stopped) }
         }
@@ -876,7 +898,7 @@ final class AgentConnection {
             if opened, !Task.isCancelled {
                 let openedAt = DispatchTime.now()
                 if hasOpened {
-                    // A failed send may have dequeued the last frame of a now idle window.
+                    // Replay resets the delta chain before the new socket can drain the queue.
                     for capture in captures.values { capture.output.replayLatestPacket() }
                 }
                 hasOpened = true
@@ -928,6 +950,7 @@ final class AgentConnection {
                     try await activeSocket.send(.data(frame.data))
                 } catch {
                     guard !Task.isCancelled else { return }
+                    capture.output.markNeedsFullFrame()
                     logAgentError("Frame send failed: \(error.localizedDescription)")
                     if activeSocket === socket {
                         socket.cancel(with: .goingAway, reason: nil)

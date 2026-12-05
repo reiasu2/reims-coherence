@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/jpeg"
 	"image/png"
 	"math"
 	"os"
 	"os/exec"
 	"reflect"
+	"runtime"
 	"slices"
 	"sync"
 	"syscall"
@@ -103,6 +105,70 @@ func TestWindowsPendingUpdatesWhileUIIsBusy(t *testing.T) {
 		}
 		if m.cursorID != cursorResourceID("crosshair") || !m.trayState.Connected {
 			return errors.New("cursor or tray update was lost")
+		}
+		return nil
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWindowsDirtyFramesApplyInOrderAndInvalidateUnion(t *testing.T) {
+	m := NewManager(Callbacks{}).(*windowsManager)
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := m.OpenWindow(WindowSpec{WindowID: 1, Width: 40, Height: 40, IsPopup: true}); err != nil {
+		t.Fatal(err)
+	}
+	validateRect := user32.NewProc("ValidateRect")
+	getUpdateRect := user32.NewProc("GetUpdateRect")
+	if err := m.submit(func() error {
+		w := m.open[1]
+		width, height := w.client.width(), w.client.height()
+		base := protocol.FramePacket{
+			WindowID: 1, Width: uint32(width), Height: uint32(height), ScaleMilli: 1000,
+			Format: protocol.FrameFormatBGRA32, Payload: make([]byte, width*height*4),
+		}
+		patch := func(x, y uint32, shade byte) error {
+			img := image.NewGray(image.Rect(0, 0, 2, 1))
+			copy(img.Pix, []byte{shade, shade})
+			var payload bytes.Buffer
+			if err := jpeg.Encode(&payload, img, nil); err != nil {
+				return err
+			}
+			frame := base
+			frame.Format, frame.Payload = protocol.FrameFormatDirtyJPEG, payload.Bytes()
+			frame.DirtyX, frame.DirtyY, frame.DirtyW, frame.DirtyH = x, y, 2, 1
+			return m.PushFrame(frame)
+		}
+		if err := patch(0, 0, 200); err != nil {
+			return err
+		}
+		if err := m.PushFrame(base); err != nil {
+			return err
+		}
+		m.dispatch()
+		if !bytes.Equal(w.frame.pixels, base.Payload) {
+			return errors.New("new full frame retained an older patch")
+		}
+		if ok, _, err := validateRect.Call(w.hwnd, 0); ok == 0 {
+			return err
+		}
+		if err := errors.Join(patch(2, 3, 80), patch(3, 3, 160), patch(8, 1, 120)); err != nil {
+			return err
+		}
+		m.dispatch()
+		var update winRect
+		ok, _, _ := getUpdateRect.Call(w.hwnd, uintptr(unsafe.Pointer(&update)), 0)
+		if want := (winRect{left: 2, top: 1, right: 10, bottom: 4}); ok == 0 || update != want {
+			return fmt.Errorf("dirty update = %+v, want %+v", update, want)
+		}
+		for _, p := range [][3]int{{2, 3, 80}, {3, 3, 160}, {4, 3, 160}, {8, 1, 120}, {9, 1, 120}, {5, 3, 0}} {
+			if got := w.frame.pixels[(p[1]*width+p[0])*4]; got != byte(p[2]) {
+				return fmt.Errorf("pixel (%d,%d) = %d, want %d", p[0], p[1], got, p[2])
+			}
 		}
 		return nil
 	}, false); err != nil {
@@ -597,6 +663,110 @@ func TestWindowsInitialPositionUsesWorkArea(t *testing.T) {
 		return nil
 	}, false); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWindowsGuestPositionUpdatesKeepNormalWindowInPlace(t *testing.T) {
+	m := NewManager(Callbacks{}).(*windowsManager)
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	work := monitorWorkAreaAt(0, 0, 0)
+	spec := WindowSpec{WindowID: 1, Width: 100, Height: 100, HasPosition: true, X: int(work.left) + 30, Y: int(work.top) + 30}
+	if err := m.OpenWindow(spec); err != nil {
+		t.Fatal(err)
+	}
+	var before, after winRect
+	if err := m.submit(func() error {
+		hwnd := m.open[spec.WindowID].hwnd
+		if ok, _, err := setWindowPos.Call(hwnd, 0, uintptr(spec.X+50), uintptr(spec.Y+50), 0, 0, swpNoSize|swpNoZOrder|swpNoActivate); ok == 0 {
+			return err
+		}
+		if ok, _, err := getWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&before))); ok == 0 {
+			return err
+		}
+		return nil
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	spec.X += 100
+	spec.Y += 100
+	if err := m.UpdateWindow(spec); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.submit(func() error {
+		if ok, _, err := getWindowRect.Call(m.open[spec.WindowID].hwnd, uintptr(unsafe.Pointer(&after))); ok == 0 {
+			return err
+		}
+		return nil
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("guest update moved normal window from %+v to %+v", before, after)
+	}
+}
+
+func TestWindowsPaintFrameRect(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	createDC := gdi32.NewProc("CreateCompatibleDC")
+	deleteDC := gdi32.NewProc("DeleteDC")
+	createDIB := gdi32.NewProc("CreateDIBSection")
+	selectObject := gdi32.NewProc("SelectObject")
+	flush := gdi32.NewProc("GdiFlush")
+	dc, _, err := createDC.Call(0)
+	if dc == 0 {
+		t.Fatal(err)
+	}
+	defer deleteDC.Call(dc)
+	const width, height = 12, 10
+	header := winBitmapHeader{size: uint32(unsafe.Sizeof(winBitmapHeader{})), width: width, height: -height, planes: 1, bits: 32}
+	var bits unsafe.Pointer
+	handle, _, err := createDIB.Call(dc, uintptr(unsafe.Pointer(&header)), 0, uintptr(unsafe.Pointer(&bits)), 0, 0)
+	if handle == 0 {
+		t.Fatal(err)
+	}
+	defer deleteObject.Call(handle)
+	previous, _, err := selectObject.Call(dc, handle)
+	if previous == 0 || previous == ^uintptr(0) {
+		t.Fatal(err)
+	}
+	defer selectObject.Call(dc, previous)
+	surface := unsafe.Slice((*byte)(bits), width*height*4)
+	frame := bitmap{width: 8, height: 6, pixels: make([]byte, 8*6*4)}
+	for y := range frame.height {
+		for x := range frame.width {
+			copy(frame.pixels[(y*frame.width+x)*4:], []byte{byte(x * 17), byte(y * 23), byte(x + y*frame.width), 255})
+		}
+	}
+	dst := winRect{left: 2, top: 1, right: 10, bottom: 7}
+	for _, update := range []winRect{
+		{0, 0, 5, 4}, {8, 5, 12, 10}, {4, 3, 7, 5}, {2, 3, 10, 5}, dst, {0, 7, 12, 10},
+	} {
+		for i := range surface {
+			surface[i] = 0xcc
+		}
+		if err := paintFrameRect(dc, frame, dst, update); err != nil {
+			t.Fatalf("paint %+v: %v", update, err)
+		}
+		if ok, _, err := flush.Call(); ok == 0 {
+			t.Fatal(err)
+		}
+		for y := range int32(height) {
+			for x := range int32(width) {
+				want := [3]byte{0xcc, 0xcc, 0xcc}
+				if x >= dst.left && x < dst.right && y >= dst.top && y < dst.bottom &&
+					x >= update.left && x < update.right && y >= update.top && y < update.bottom {
+					want = [3]byte(frame.pixels[(int(y-dst.top)*frame.width+int(x-dst.left))*4:])
+				}
+				if got := [3]byte(surface[(y*width+x)*4:]); got != want {
+					t.Fatalf("update %+v pixel (%d,%d) = %v, want %v", update, x, y, got, want)
+				}
+			}
+		}
 	}
 }
 
