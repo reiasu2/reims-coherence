@@ -18,6 +18,8 @@
     desktopShortcutsEnabled: false,
     fileDropEnabled: false,
     trayIconEnabled: false,
+    autoPopOutNewWindows: false,
+    rememberWindowLayout: false,
   };
 
   const BASE64_RE = /^[A-Za-z0-9+/=\s]+$/;
@@ -165,9 +167,13 @@
       settingDesktopShortcuts: '启用 Windows 桌面快捷方式',
       settingDesktopShortcutsDesc: '开启后可在「应用库」为任意 macOS 应用一键创建带真实图标的 Windows 桌面快捷方式，双击即可直接启动并弹出窗口。',
       settingFileDrop: '支持拖放 Windows 文件到融合窗口',
-      settingFileDropDesc: '从 Windows 拖入普通文件到融合窗口并自动粘贴（单批最多 10 个，单文件 ≤ 32 MiB，暂不支持文件夹）。',
+      settingFileDropDesc: '从 Windows 拖入普通文件到融合窗口并自动粘贴（单批最多 10 个，单文件 ≤ 32 MiB，暂不支持文件夹；临时文件超 7 天或 500 MiB 自动清理）。',
       settingTrayIcon: 'Windows 系统托盘快捷入口',
-      settingTrayIconDesc: '在任务栏右下角显示托盘图标，可随时弹出后台 macOS 窗口、启动应用、显隐虚拟机主窗或一键收回全部融合窗口。',
+      settingTrayIconDesc: '在任务栏右下角显示托盘图标，可随时弹出后台 macOS 窗口、启动应用、显隐虚拟机主窗或一键收回全部融合窗口，并可在托盘内快捷切换常用开关。',
+      settingAutoPopOutNewWindows: '新窗口自动弹出（全自动融合）',
+      settingAutoPopOutNewWindowsDesc: '当 macOS 中新打开应用窗口（如微信里点开浏览器）时自动弹出到 Windows 桌面。',
+      settingRememberWindowLayout: '记住窗口位置与重连自动恢复',
+      settingRememberWindowLayoutDesc: '记住各应用在 Windows 桌面上的位置，重启虚拟机或重连助手后自动恢复上次打开的融合窗口。',
       settingsSaving: '正在保存…',
       settingsSaved: '已保存',
       settingsStageManagerTitle: '多窗口与 macOS 台前调度说明',
@@ -323,9 +329,13 @@
       settingDesktopShortcuts: 'Enable Windows desktop shortcuts',
       settingDesktopShortcutsDesc: 'Show a one-click button on Apps cards to create Windows Desktop shortcuts (.lnk) with native macOS app icons.',
       settingFileDrop: 'Drop Windows files into Coherence windows',
-      settingFileDropDesc: 'Drop regular Windows files into Coherence windows to save and paste (up to 10 files, 32 MiB each; folders not supported).',
+      settingFileDropDesc: 'Drop regular Windows files into Coherence windows to save and paste (up to 10 files, 32 MiB each; folders not supported; temporary files over 7 days or 500 MiB are auto-cleaned).',
       settingTrayIcon: 'Windows System Tray Menu',
-      settingTrayIconDesc: 'Show a Windows tray icon to pop out background macOS windows, launch apps, toggle the VM window, or retract all Coherence windows.',
+      settingTrayIconDesc: 'Show a Windows tray icon to pop out background macOS windows, launch apps, toggle the VM window, retract all Coherence windows, and toggle common preferences from the tray.',
+      settingAutoPopOutNewWindows: 'Auto-Pop Out New macOS Windows',
+      settingAutoPopOutNewWindowsDesc: 'Automatically pop out newly opened macOS app windows onto the Windows desktop.',
+      settingRememberWindowLayout: 'Remember Window Layout & Auto-Restore',
+      settingRememberWindowLayoutDesc: 'Save each app\'s Windows position and restore previously open Coherence windows after reconnecting.',
       settingsSaving: 'Saving…',
       settingsSaved: 'Saved',
       settingsStageManagerTitle: 'Multi-window & macOS Stage Manager',
@@ -374,6 +384,8 @@
       desktopShortcutsEnabled: prefs.desktopShortcutsEnabled !== undefined ? Boolean(prefs.desktopShortcutsEnabled) : DEFAULT_PREFERENCES.desktopShortcutsEnabled,
       fileDropEnabled: prefs.fileDropEnabled !== undefined ? Boolean(prefs.fileDropEnabled) : DEFAULT_PREFERENCES.fileDropEnabled,
       trayIconEnabled: prefs.trayIconEnabled !== undefined ? Boolean(prefs.trayIconEnabled) : DEFAULT_PREFERENCES.trayIconEnabled,
+      autoPopOutNewWindows: prefs.autoPopOutNewWindows !== undefined ? Boolean(prefs.autoPopOutNewWindows) : DEFAULT_PREFERENCES.autoPopOutNewWindows,
+      rememberWindowLayout: prefs.rememberWindowLayout !== undefined ? Boolean(prefs.rememberWindowLayout) : DEFAULT_PREFERENCES.rememberWindowLayout,
     };
   }
 
@@ -2661,6 +2673,18 @@
         trayIconToggle.checked = Boolean(state.preferences.trayIconEnabled);
         trayIconToggle.disabled = state.savingSettings;
       }
+
+      const autoPopOutToggle = el('pref-auto-popout-new');
+      if (autoPopOutToggle) {
+        autoPopOutToggle.checked = Boolean(state.preferences.autoPopOutNewWindows);
+        autoPopOutToggle.disabled = state.savingSettings;
+      }
+
+      const rememberLayoutToggle = el('pref-remember-layout');
+      if (rememberLayoutToggle) {
+        rememberLayoutToggle.checked = Boolean(state.preferences.rememberWindowLayout);
+        rememberLayoutToggle.disabled = state.savingSettings;
+      }
     }
 
     function bindDOM() {
@@ -2779,6 +2803,18 @@
         const trayIconToggle = el('pref-tray-icon');
         const checked = Boolean(e && e.target ? e.target.checked : (trayIconToggle && trayIconToggle.checked));
         void updateSettings({ trayIconEnabled: checked });
+      });
+
+      on('pref-auto-popout-new', 'change', (e) => {
+        const autoPopOutToggle = el('pref-auto-popout-new');
+        const checked = Boolean(e && e.target ? e.target.checked : (autoPopOutToggle && autoPopOutToggle.checked));
+        void updateSettings({ autoPopOutNewWindows: checked });
+      });
+
+      on('pref-remember-layout', 'change', (e) => {
+        const rememberLayoutToggle = el('pref-remember-layout');
+        const checked = Boolean(e && e.target ? e.target.checked : (rememberLayoutToggle && rememberLayoutToggle.checked));
+        void updateSettings({ rememberWindowLayout: checked });
       });
     }
 

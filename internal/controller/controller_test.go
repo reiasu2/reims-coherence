@@ -100,6 +100,13 @@ func (m *memoryHost) HasWindow(id uint32) bool {
 	return ok
 }
 
+func (m *memoryHost) WindowBounds(id uint32) (x, y, width, height int, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	spec, open := m.windows[id]
+	return spec.X, spec.Y, spec.Width, spec.Height, open && !spec.IsPopup
+}
+
 func (m *memoryHost) WindowScaleMilli(id uint32) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()

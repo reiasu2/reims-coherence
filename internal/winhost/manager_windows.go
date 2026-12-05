@@ -496,6 +496,18 @@ func (m *windowsManager) HasWindow(windowID uint32) bool {
 	return open
 }
 
+func (m *windowsManager) WindowBounds(windowID uint32) (x, y, width, height int, ok bool) {
+	if err := m.submit(func() error {
+		if w := m.open[windowID]; w != nil {
+			x, y, width, height, ok = w.screenBounds()
+		}
+		return nil
+	}, false); err != nil {
+		return 0, 0, 0, 0, false
+	}
+	return
+}
+
 func (m *windowsManager) WindowScaleMilli(windowID uint32) int {
 	m.pendingMu.Lock()
 	defer m.pendingMu.Unlock()

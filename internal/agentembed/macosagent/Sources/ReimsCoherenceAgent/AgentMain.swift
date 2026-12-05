@@ -42,7 +42,7 @@ private struct AgentConfig: Decodable, Sendable {
 
 @main
 struct AgentMain {
-    static let version = "0.1.18"
+    static let version = "0.1.19"
 
     @MainActor
     static func main() {
@@ -59,6 +59,9 @@ struct AgentMain {
             exit(EXIT_FAILURE)
         }
 
+        Task.detached(priority: .utility) {
+            GuestInput.cleanupDroppedFiles()
+        }
         Task { @MainActor in
             do {
                 try await runGatewayLoop(config: config)

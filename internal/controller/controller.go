@@ -65,6 +65,10 @@ type Controller struct {
 	focusRequests   map[uint32]*focusRequest
 	focusAttempt    uint64
 	dismissed       map[uint32]int32
+	seenWindows     map[uint32]int32
+	seededWindows   bool
+	initialWindows  []protocol.GuestWindow
+	restoredLayouts map[string]bool
 	vmHider         interface{ SetHidden(bool) }
 	vmManualHidden  *bool
 	changed         chan struct{}
@@ -216,6 +220,10 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 			c.mu.Lock()
 			if !c.closed {
 				c.session = s
+				c.seenWindows = make(map[uint32]int32)
+				c.seededWindows = false
+				c.initialWindows = nil
+				c.restoredLayouts = make(map[string]bool)
 			}
 			c.mu.Unlock()
 			c.syncTrayState()
@@ -272,11 +280,30 @@ func (c *Controller) gatewayCallbacks() bridge.Callbacks {
 				c.signalWindows()
 			case *protocol.WindowsSnapshot:
 				c.windows, c.activePID = slices.Clone(msg.Windows), msg.ActivePID
+				// The reconciliation worker can be waiting for an acknowledgment while snapshots arrive.
+				if !c.seededWindows && len(c.initialWindows) == 0 && len(c.windows) > 0 {
+					c.initialWindows = slices.Clone(c.windows)
+					for _, w := range c.windows {
+						c.seenWindows[w.ID] = w.PID
+					}
+				} else if len(c.seenWindows) > 0 || len(c.dismissed) > 0 {
+					present := make(map[uint32]int32, len(c.windows))
+					for _, w := range c.windows {
+						present[w.ID] = w.PID
+					}
+					gone := func(id uint32, pid int32) bool {
+						currentPID, exists := present[id]
+						return !exists || currentPID != pid
+					}
+					maps.DeleteFunc(c.seenWindows, gone)
+					maps.DeleteFunc(c.dismissed, gone)
+				}
 				c.signalWindows()
 			case *protocol.WindowClosed:
 				c.windows = slices.DeleteFunc(c.windows, func(w protocol.GuestWindow) bool { return w.ID == msg.WindowID })
 				c.discardFrame(msg.WindowID)
 				delete(c.dismissed, msg.WindowID)
+				delete(c.seenWindows, msg.WindowID)
 				c.signalWindows()
 			case *protocol.CursorChanged:
 				c.mu.Unlock()
@@ -344,6 +371,7 @@ func (c *Controller) syncTrayState() {
 	}
 	state := winhost.TrayState{
 		Enabled: c.state.Preferences.TrayIconEnabled, Connected: c.session != nil, VMWindowHidden: c.vmWindowHidden(),
+		Preferences: c.state.Preferences,
 	}
 	if state.Enabled && state.Connected {
 		for _, w := range c.windows {
@@ -492,9 +520,27 @@ func (c *Controller) windowCallbacks() winhost.Callbacks {
 				return s.ResizeWindow(context.Background(), id, pid, width, height, c.host.WindowScaleMilli(id))
 			})
 		},
+		OnBoundsChanged: func(id uint32, pid int32, x, y, width, height int) {
+			c.windowOps.Lock()
+			defer c.windowOps.Unlock()
+			c.mu.Lock()
+			entry, open := c.open[id]
+			remember := !c.closed && c.state.Preferences.RememberWindowLayout
+			c.mu.Unlock()
+			if remember && open && entry.spec.PID == pid && entry.root && !entry.spec.IsPopup {
+				report(c.saveWindowLayouts(protocol.WindowLayout{
+					Key: entry.layoutKey(), X: x, Y: y, Width: width, Height: height, Open: true,
+				}))
+			}
+		},
 		OnMinimized: c.windowVisibility,
 		OnClose: func(id uint32, pid int32, byUser bool) {
-			if byUser && !c.host.HasWindow(id) {
+			if byUser {
+				c.windowOps.Lock()
+				defer c.windowOps.Unlock()
+				if c.host.HasWindow(id) {
+					return
+				}
 				c.withOpenWindow("native_window_close", id, pid, false, func(s *bridge.Session) error {
 					err := c.closeWindowInGuest(context.Background(), s, id, pid)
 					if err != nil {
@@ -506,7 +552,7 @@ func (c *Controller) windowCallbacks() winhost.Callbacks {
 							return errors.Join(err, c.restoreNativeWindow(s, id, pid))
 						}
 					}
-					return c.withdraw(context.Background(), s, id, pid)
+					return c.withdrawWindow(context.Background(), s, id, pid, true)
 				})
 			}
 		},
@@ -550,6 +596,9 @@ func (c *Controller) windowCallbacks() winhost.Callbacks {
 			c.mu.Unlock()
 			c.syncVMWindow()
 			c.syncTrayState()
+		},
+		OnTrayTogglePreference: func(key string) {
+			go func() { report(c.toggleTrayPreference(key)) }()
 		},
 		OnMouse: func(ev protocol.MouseEvent) {
 			if ev.Kind == "down" {
@@ -772,9 +821,8 @@ func (c *Controller) runFocus(s *bridge.Session, id uint32, pid int32, request *
 	}
 }
 
+// restoreNativeWindow runs under windowOps.
 func (c *Controller) restoreNativeWindow(s *bridge.Session, id uint32, pid int32) error {
-	c.windowOps.Lock()
-	defer c.windowOps.Unlock()
 	nativeIDs := c.host.OpenWindowIDs()
 	c.frameMu.Lock()
 	c.mu.Lock()
@@ -839,6 +887,24 @@ func (c *Controller) reconcileWindows(s *bridge.Session, windows []protocol.Gues
 			delete(c.dismissed, id)
 		}
 	}
+	initial := c.initialWindows
+	if !c.seededWindows && len(initial) > 0 {
+		c.seededWindows = true
+		c.initialWindows = nil
+	}
+	var newWindows []protocol.GuestWindow
+	if c.seededWindows {
+		seen := make(map[uint32]int32, len(windows))
+		for _, w := range windows {
+			seen[w.ID] = w.PID
+			pid, previouslySeen := c.seenWindows[w.ID]
+			if c.state.Preferences.AutoPopOutNewWindows && !w.IsPopup && (!previouslySeen || pid != w.PID) {
+				newWindows = append(newWindows, w)
+			}
+		}
+		c.seenWindows = seen
+	}
+	remember := c.state.Preferences.RememberWindowLayout
 	c.mu.Unlock()
 
 	ctx := context.Background()
@@ -881,6 +947,19 @@ func (c *Controller) reconcileWindows(s *bridge.Session, windows []protocol.Gues
 		report(c.removeWindow(ctx, s, id))
 	}
 
+	if remember {
+		c.restoreWindowLayouts(ctx, s, initial)
+	}
+	for _, w := range newWindows {
+		c.mu.Lock()
+		_, open := c.open[w.ID]
+		_, dismissed := c.dismissed[w.ID]
+		current, exists := c.guestWindow(w.ID, w.PID)
+		c.mu.Unlock()
+		if exists && !current.IsPopup && !open && !dismissed {
+			report(c.subscribeWindow(ctx, s, w.ID, w.PID, true))
+		}
+	}
 	for _, w := range windows {
 		c.mu.Lock()
 		_, open := c.open[w.ID]
@@ -888,6 +967,32 @@ func (c *Controller) reconcileWindows(s *bridge.Session, windows []protocol.Gues
 		c.mu.Unlock()
 		if !open && !dismissed {
 			report(c.subscribeWindow(ctx, s, w.ID, w.PID, false))
+		}
+	}
+}
+
+// restoreWindowLayouts runs under windowOps and tries main windows before other windows of the same app.
+func (c *Controller) restoreWindowLayouts(ctx context.Context, s *bridge.Session, initial []protocol.GuestWindow) {
+	for _, main := range []bool{true, false} {
+		for _, w := range initial {
+			if w.IsPopup || w.IsMain != main {
+				continue
+			}
+			key := layoutKey(w)
+			c.mu.Lock()
+			_, open := c.open[w.ID]
+			_, dismissed := c.dismissed[w.ID]
+			current, exists := c.guestWindow(w.ID, w.PID)
+			layout, _ := c.savedWindowLayout(key)
+			restore := !c.closed && c.session == s && exists && !current.IsPopup &&
+				!open && !dismissed && layout.Open && !c.restoredLayouts[key]
+			if restore {
+				c.restoredLayouts[key] = true
+			}
+			c.mu.Unlock()
+			if restore {
+				report(c.subscribeWindow(ctx, s, w.ID, w.PID, true))
+			}
 		}
 	}
 }
@@ -957,7 +1062,60 @@ func (c *Controller) windowSpec(w, owner protocol.GuestWindow) winhost.WindowSpe
 		spec.OwnerWindowID = owner.ID
 		spec.OffsetX, spec.OffsetY = int(math.Round(w.X-owner.X)), int(math.Round(w.Y-owner.Y))
 	}
+	if !w.IsPopup && c.state.Preferences.RememberWindowLayout {
+		if layout, ok := c.savedWindowLayout(layoutKey(w)); ok {
+			spec.X, spec.Y = layout.X, layout.Y
+		}
+	}
 	return spec
+}
+
+func layoutKey(w protocol.GuestWindow) string {
+	if bundleID := strings.TrimSpace(w.BundleID); bundleID != "" {
+		return strings.ToLower(bundleID)
+	}
+	return "app:" + strings.ToLower(strings.TrimSpace(w.AppName))
+}
+
+func (w openWindow) layoutKey() string {
+	return layoutKey(protocol.GuestWindow{BundleID: w.spec.BundleID, AppName: w.spec.AppName})
+}
+
+// savedWindowLayout reads the state protected by c.mu.
+func (c *Controller) savedWindowLayout(key string) (protocol.WindowLayout, bool) {
+	for _, layout := range c.state.WindowLayouts {
+		if layout.Key == key {
+			return layout, true
+		}
+	}
+	return protocol.WindowLayout{}, false
+}
+
+func (c *Controller) snapshotWindowLayout(entry openWindow, open bool) protocol.WindowLayout {
+	key := entry.layoutKey()
+	if x, y, width, height, ok := c.host.WindowBounds(entry.spec.WindowID); ok {
+		return protocol.WindowLayout{Key: key, X: x, Y: y, Width: width, Height: height, Open: open}
+	}
+	if !open {
+		c.mu.Lock()
+		previous, found := c.savedWindowLayout(key)
+		c.mu.Unlock()
+		if found {
+			previous.Open = false
+			return previous
+		}
+	}
+	return protocol.WindowLayout{
+		Key: key, X: entry.spec.X, Y: entry.spec.Y, Width: entry.spec.Width, Height: entry.spec.Height, Open: open,
+	}
+}
+
+func (c *Controller) saveWindowLayouts(layouts ...protocol.WindowLayout) error {
+	_, err := c.updateState(func(state *store.State) error {
+		state.WindowLayouts = append(state.WindowLayouts, layouts...)
+		return nil
+	})
+	return err
 }
 
 func (c *Controller) openWindow(ctx context.Context, s *bridge.Session, id uint32, pid int32) error {
@@ -1013,6 +1171,7 @@ func (c *Controller) subscribeWindow(ctx context.Context, s *bridge.Session, id 
 	c.mu.Lock()
 	delete(c.pendingOpen, id)
 	_, registered := c.open[id]
+	remember := c.state.Preferences.RememberWindowLayout
 	cleanup := !registered && !open && (errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded))
 	if err == nil {
@@ -1050,12 +1209,15 @@ func (c *Controller) subscribeWindow(ctx context.Context, s *bridge.Session, id 
 	c.visibilityMu.Unlock()
 	if err != nil {
 		if open {
-			return errors.Join(err, c.withdrawWindow(ctx, s, id, pid))
+			return errors.Join(err, c.withdrawWindow(ctx, s, id, pid, false))
 		}
 		if cleanup {
 			err = errors.Join(err, s.UnsubscribeWindow(context.Background(), id))
 		}
 		return errors.Join(err, c.host.CloseWindow(id))
+	}
+	if remember && root && !spec.IsPopup {
+		report(c.saveWindowLayouts(c.snapshotWindowLayout(openWindow{spec: spec}, true)))
 	}
 	c.syncVMWindow()
 	c.syncTrayState()
@@ -1087,10 +1249,10 @@ func (c *Controller) removeWindow(ctx context.Context, s *bridge.Session, id uin
 func (c *Controller) withdraw(ctx context.Context, s *bridge.Session, id uint32, pid int32) error {
 	c.windowOps.Lock()
 	defer c.windowOps.Unlock()
-	return c.withdrawWindow(ctx, s, id, pid)
+	return c.withdrawWindow(ctx, s, id, pid, true)
 }
 
-func (c *Controller) withdrawWindow(ctx context.Context, s *bridge.Session, id uint32, pid int32) error {
+func (c *Controller) withdrawWindow(ctx context.Context, s *bridge.Session, id uint32, pid int32, byUser bool) error {
 	c.mu.Lock()
 	if c.closed || c.session != s {
 		c.mu.Unlock()
@@ -1102,6 +1264,7 @@ func (c *Controller) withdrawWindow(ctx context.Context, s *bridge.Session, id u
 		return fmt.Errorf("window %d is open for process %d", id, entry.spec.PID)
 	}
 	c.dismissed[id] = pid
+	remember := c.state.Preferences.RememberWindowLayout
 	var followers []uint32
 	for followerID, follower := range c.open {
 		if follower.ownerID == id && !follower.root {
@@ -1112,6 +1275,9 @@ func (c *Controller) withdrawWindow(ctx context.Context, s *bridge.Session, id u
 
 	var err error
 	if open {
+		if byUser && remember && entry.root && !entry.spec.IsPopup {
+			report(c.saveWindowLayouts(c.snapshotWindowLayout(entry, false)))
+		}
 		err = c.removeWindow(ctx, s, id)
 	}
 	for _, followerID := range followers {
@@ -1129,11 +1295,26 @@ func (c *Controller) retractAll() {
 		return
 	}
 	s, ids := c.session, c.openIDs()
+	var ordinary []openWindow
 	for id, entry := range c.open {
 		c.dismissed[id] = entry.spec.PID
 	}
+	if c.state.Preferences.RememberWindowLayout {
+		for _, id := range ids {
+			if entry := c.open[id]; entry.root && !entry.spec.IsPopup {
+				ordinary = append(ordinary, entry)
+			}
+		}
+	}
 	c.mu.Unlock()
 
+	if len(ordinary) > 0 {
+		layouts := make([]protocol.WindowLayout, 0, len(ordinary))
+		for _, entry := range ordinary {
+			layouts = append(layouts, c.snapshotWindowLayout(entry, false))
+		}
+		report(c.saveWindowLayouts(layouts...))
+	}
 	for _, id := range ids {
 		report(c.removeWindow(context.Background(), s, id))
 	}

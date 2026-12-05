@@ -9,12 +9,14 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/reiasu2/reims-coherence/internal/protocol"
 )
 
 const minPort, maxPort = 38420, 39420
+const maxWindowLayouts = 64
 
 var filesMu sync.Mutex
 
@@ -24,9 +26,10 @@ type Config struct {
 }
 
 type State struct {
-	PinnedBundleIDs []string             `json:"pinnedBundleIds"`
-	CustomApps      []protocol.CustomApp `json:"customApps"`
-	Preferences     protocol.Preferences `json:"preferences"`
+	PinnedBundleIDs []string                `json:"pinnedBundleIds"`
+	CustomApps      []protocol.CustomApp    `json:"customApps"`
+	Preferences     protocol.Preferences    `json:"preferences"`
+	WindowLayouts   []protocol.WindowLayout `json:"windowLayouts,omitempty"`
 }
 
 type Store struct {
@@ -135,6 +138,17 @@ func (s *State) normalizeLists() {
 	if s.CustomApps == nil {
 		s.CustomApps = []protocol.CustomApp{}
 	}
+	layouts := make([]protocol.WindowLayout, 0, min(len(s.WindowLayouts), maxWindowLayouts))
+	seen := make(map[string]struct{}, cap(layouts))
+	for i := len(s.WindowLayouts) - 1; i >= 0 && len(layouts) < maxWindowLayouts; i-- {
+		layout := s.WindowLayouts[i]
+		if _, ok := seen[layout.Key]; !ok {
+			layouts = append(layouts, layout)
+			seen[layout.Key] = struct{}{}
+		}
+	}
+	slices.Reverse(layouts)
+	s.WindowLayouts = layouts
 }
 
 func readJSON[T Config | State](path string) (T, error) {

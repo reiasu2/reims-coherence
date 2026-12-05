@@ -30,7 +30,7 @@ func TestStoreEmptyAndReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, err := json.Marshal(state)
-	if err != nil || string(raw) != `{"pinnedBundleIds":[],"customApps":[],"preferences":{"windowStyle":"native","inputMode":"host_ime","ctrlToCmd":true,"winToCmd":false,"autoHideVMWindow":false,"desktopShortcutsEnabled":false,"fileDropEnabled":false,"trayIconEnabled":false}}` {
+	if err != nil || string(raw) != `{"pinnedBundleIds":[],"customApps":[],"preferences":{"windowStyle":"native","inputMode":"host_ime","ctrlToCmd":true,"winToCmd":false,"autoHideVMWindow":false,"desktopShortcutsEnabled":false,"fileDropEnabled":false,"trayIconEnabled":false,"autoPopOutNewWindows":false,"rememberWindowLayout":false}}` {
 		t.Fatalf("empty state = %s, %v", raw, err)
 	}
 	if _, err := s.UpdateState(func(state *State) error {
@@ -56,6 +56,48 @@ func TestStoreEmptyAndReopen(t *testing.T) {
 		len(state.CustomApps) != 1 || state.CustomApps[0].BundleID != "com.apple.Safari" ||
 		state.Preferences != (protocol.Preferences{WindowStyle: "borderless", InputMode: "passthrough", CtrlToCmd: true}) {
 		t.Fatalf("reopened state = %+v", state)
+	}
+}
+
+func TestStoreWindowLayouts(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(`{"preferences":{"winToCmd":true}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	state, err := s.LoadState()
+	if err != nil || state.WindowLayouts == nil || len(state.WindowLayouts) != 0 || !state.Preferences.WinToCmd ||
+		state.Preferences.AutoPopOutNewWindows || state.Preferences.RememberWindowLayout {
+		t.Fatalf("legacy state = %+v, %v", state, err)
+	}
+	recent := protocol.WindowLayout{Key: "app.0", X: -50, Y: 24, Width: 600, Height: 450, Open: true}
+	if _, err := s.UpdateState(func(state *State) error {
+		for i := range maxWindowLayouts + 2 {
+			state.WindowLayouts = append(state.WindowLayouts, protocol.WindowLayout{Key: fmt.Sprintf("app.%d", i)})
+		}
+		state.WindowLayouts = append(state.WindowLayouts, recent)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err = s.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := make([]protocol.WindowLayout, 0, maxWindowLayouts)
+	for i := 3; i < maxWindowLayouts+2; i++ {
+		want = append(want, protocol.WindowLayout{Key: fmt.Sprintf("app.%d", i)})
+	}
+	want = append(want, recent)
+	if !slices.Equal(state.WindowLayouts, want) {
+		t.Fatalf("reopened layouts = %+v", state.WindowLayouts)
 	}
 }
 

@@ -666,6 +666,65 @@ func TestWindowsInitialPositionUsesWorkArea(t *testing.T) {
 	}
 }
 
+func TestWindowsBoundsAfterSizeMove(t *testing.T) {
+	type changedBounds struct {
+		id                  uint32
+		pid                 int32
+		x, y, width, height int
+	}
+	changes := make(chan changedBounds, 2)
+	m := NewManager(Callbacks{
+		OnBoundsChanged: func(id uint32, pid int32, x, y, width, height int) {
+			changes <- changedBounds{id, pid, x, y, width, height}
+		},
+	}).(*windowsManager)
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := m.OpenWindow(WindowSpec{WindowID: 1, PID: 42, Width: 240, Height: 160, Borderless: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.OpenWindow(WindowSpec{WindowID: 2, PID: 42, Width: 120, Height: 90, IsPopup: true, OwnerWindowID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	drained := make(chan struct{})
+	if err := m.submit(func() error {
+		w := m.open[1]
+		if ok, _, err := setWindowPos.Call(w.hwnd, 0, 70, 100, 0, 0, swpNoSize|swpNoZOrder|swpNoActivate); ok == 0 {
+			return fmt.Errorf("move window for bounds test: %w", err)
+		}
+		w.updating = true
+		sendMessage.Call(w.hwnd, wmExitSizeMove, 0, 0)
+		w.updating = false
+		sendMessage.Call(w.hwnd, wmExitSizeMove, 0, 0)
+		sendMessage.Call(m.open[2].hwnd, wmExitSizeMove, 0, 0)
+		m.notify(func() { close(drained) })
+		return nil
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	x, y, width, height, ok := m.WindowBounds(1)
+	if !ok || x != 70 || y != 100 || width != 240 || height != 160 {
+		t.Fatalf("bounds = %d, %d, %d, %d, %t", x, y, width, height, ok)
+	}
+	if _, _, _, _, ok := m.WindowBounds(2); ok {
+		t.Fatal("returned popup bounds")
+	}
+	select {
+	case <-drained:
+	case <-time.After(5 * time.Second):
+		t.Fatal("bounds callbacks did not drain")
+	}
+	if len(changes) != 1 {
+		t.Fatalf("bounds callback count = %d, want 1", len(changes))
+	}
+	if got, want := <-changes, (changedBounds{1, 42, x, y, width, height}); got != want {
+		t.Fatalf("bounds callback = %+v, want %+v", got, want)
+	}
+}
+
 func TestWindowsGuestPositionUpdatesKeepNormalWindowInPlace(t *testing.T) {
 	m := NewManager(Callbacks{}).(*windowsManager)
 	t.Cleanup(func() {

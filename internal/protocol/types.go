@@ -80,6 +80,17 @@ type Preferences struct {
 	DesktopShortcutsEnabled bool   `json:"desktopShortcutsEnabled"`
 	FileDropEnabled         bool   `json:"fileDropEnabled"`
 	TrayIconEnabled         bool   `json:"trayIconEnabled"`
+	AutoPopOutNewWindows    bool   `json:"autoPopOutNewWindows"`
+	RememberWindowLayout    bool   `json:"rememberWindowLayout"`
+}
+
+type WindowLayout struct {
+	Key    string `json:"key"`
+	X      int    `json:"x"`
+	Y      int    `json:"y"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+	Open   bool   `json:"open"`
 }
 
 type DroppedFile struct {

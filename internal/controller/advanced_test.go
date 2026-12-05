@@ -30,7 +30,7 @@ func TestTraySettingsAndCallbacks(t *testing.T) {
 		defer f.host.mu.Unlock()
 		return f.host.tray
 	}
-	equal(t, tray(), winhost.TrayState{})
+	equal(t, tray(), winhost.TrayState{Preferences: f.state.Preferences})
 	equal(t, f.invoke("status", "{}")["preferences"].(protocol.Preferences).TrayIconEnabled, false)
 	f.invoke("settings-update", `{"trayIconEnabled":true,"autoHideVMWindow":true}`)
 	equal(t, tray().Enabled, true)
@@ -95,10 +95,180 @@ func TestTraySettingsAndCallbacks(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.waitForHost(func() bool { return !tray().Connected })
-	equal(t, tray(), winhost.TrayState{Enabled: true})
+	equal(t, tray(), winhost.TrayState{Enabled: true, Preferences: f.state.Preferences})
 	prefs := f.invoke("settings-update", `{"trayIconEnabled":false}`)["preferences"].(protocol.Preferences)
 	equal(t, prefs.TrayIconEnabled, false)
-	equal(t, tray(), winhost.TrayState{})
+	equal(t, tray(), winhost.TrayState{Preferences: prefs})
+}
+
+func TestAutoPopOutNewWindows(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	old := protocol.GuestWindow{ID: 1, PID: 10, Width: 600, Height: 400}
+	newWindow := protocol.GuestWindow{ID: 2, PID: 20, Width: 600, Height: 400}
+	popup := protocol.GuestWindow{ID: 3, PID: 30, IsPopup: true, Width: 160, Height: 130}
+	f.snapshot(1, old)
+	prefs := f.invoke("settings-update", `{"autoPopOutNewWindows":true}`)["preferences"].(protocol.Preferences)
+	equal(t, prefs.AutoPopOutNewWindows, true)
+	f.snapshot(2, old, popup, newWindow)
+	equal(t, f.acceptSubscribe().WindowID, newWindow.ID)
+	f.waitFor(func(c *Controller) bool { return len(c.open) == 1 })
+	f.host.callbacks.OnRetract(newWindow.ID, newWindow.PID)
+	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, newWindow.ID)
+
+	another := protocol.GuestWindow{ID: 4, PID: 40, Width: 500, Height: 400}
+	f.snapshot(3, old, newWindow, popup, another)
+	equal(t, f.acceptSubscribe().WindowID, another.ID)
+	f.waitFor(func(c *Controller) bool { return c.open[another.ID].spec.PID == another.PID })
+
+	func() {
+		f.windowOps.Lock()
+		defer f.windowOps.Unlock()
+		f.snapshot(4, old)
+		f.snapshot(5, old, newWindow)
+	}()
+	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, another.ID)
+	equal(t, f.acceptSubscribe().WindowID, newWindow.ID)
+	f.waitFor(func(c *Controller) bool { return c.open[newWindow.ID].spec.PID == newWindow.PID })
+
+	if err := f.agent.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.waitFor(func(c *Controller) bool { return c.session == nil })
+	f.waitForHostIDs()
+	f.connect()
+	// Force snapshot coalescing while the reconciliation worker is busy.
+	func() {
+		f.windowOps.Lock()
+		defer f.windowOps.Unlock()
+		f.snapshot(6)
+		f.snapshot(7, old)
+		f.snapshot(8, old, newWindow)
+	}()
+	equal(t, f.acceptSubscribe().WindowID, newWindow.ID)
+	f.waitFor(func(c *Controller) bool { return c.open[newWindow.ID].spec.PID == newWindow.PID })
+}
+
+func TestRememberWindowLayout(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	editor := protocol.GuestWindow{ID: 10, PID: 12, BundleID: " Com.Example.Editor ", Width: 600, Height: 400, X: 9, Y: 10}
+	finder := protocol.GuestWindow{ID: 20, PID: 23, AppName: " Finder ", Width: 500, Height: 400, X: 20, Y: 30}
+	other := protocol.GuestWindow{ID: 30, PID: 33, BundleID: "com.example.other", Width: 400, Height: 300}
+	f.snapshot(1, editor, finder, other)
+	f.openWindowForTest(editor.ID, editor.PID)
+
+	layouts := func() []protocol.WindowLayout {
+		t.Helper()
+		state, err := f.store.LoadState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return state.WindowLayouts
+	}
+	equal(t, layouts(), []protocol.WindowLayout{})
+	prefs := f.invoke("settings-update", `{"rememberWindowLayout":true}`)["preferences"].(protocol.Preferences)
+	equal(t, prefs.RememberWindowLayout, true)
+	wantEditor := protocol.WindowLayout{Key: "com.example.editor", X: 9, Y: 10, Width: 600, Height: 400, Open: true}
+	equal(t, layouts(), []protocol.WindowLayout{wantEditor})
+
+	move := func(w protocol.GuestWindow, x, y, width, height int) {
+		f.host.mu.Lock()
+		spec := f.host.windows[w.ID]
+		spec.X, spec.Y, spec.Width, spec.Height = x, y, width, height
+		f.host.windows[w.ID] = spec
+		f.host.mu.Unlock()
+	}
+	wantEditor.X, wantEditor.Y, wantEditor.Width, wantEditor.Height = -640, 180, 700, 520
+	move(editor, wantEditor.X, wantEditor.Y, wantEditor.Width, wantEditor.Height)
+	f.host.callbacks.OnBoundsChanged(editor.ID, editor.PID, wantEditor.X, wantEditor.Y, wantEditor.Width, wantEditor.Height)
+	equal(t, layouts(), []protocol.WindowLayout{wantEditor})
+
+	f.openWindowForTest(finder.ID, finder.PID)
+	move(finder, 125, 95, 490, 315)
+	f.host.callbacks.OnRetract(finder.ID, finder.PID)
+	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, finder.ID)
+	wantFinder := protocol.WindowLayout{Key: "app:finder", X: 125, Y: 95, Width: 490, Height: 315}
+	equal(t, layouts(), []protocol.WindowLayout{wantEditor, wantFinder})
+	f.openWindowForTest(other.ID, other.PID)
+	move(other, 44, 55, 400, 300)
+	closeOther := f.begin("windows-close", `{"windowId":30,"closeInGuest":true}`)
+	closeReq := expect[*protocol.CloseWindow](f)
+	f.send(protocol.CommandAckMessage{RequestID: closeReq.RequestID, OK: true, WindowID: other.ID})
+	f.send(protocol.WindowClosed{WindowID: other.ID})
+	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, other.ID)
+	f.finish(closeOther)
+	wantOther := protocol.WindowLayout{Key: other.BundleID, X: 44, Y: 55, Width: 400, Height: 300}
+	equal(t, layouts(), []protocol.WindowLayout{wantEditor, wantFinder, wantOther})
+
+	if err := f.agent.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.waitFor(func(c *Controller) bool { return c.session == nil })
+	f.waitForHostIDs()
+	equal(t, layouts(), []protocol.WindowLayout{wantEditor, wantFinder, wantOther})
+	f.connect()
+	editor.ID, editor.PID, editor.IsMain = 100, 102, true
+	secondary := editor
+	secondary.ID, secondary.IsMain = 101, false
+	finder.ID, other.ID = 200, 300
+	editor.Width, editor.Height = float64(wantEditor.Width), float64(wantEditor.Height)
+	f.snapshot(2)
+	f.snapshot(3, finder, secondary, other, editor)
+	equal(t, f.acceptSubscribe().WindowID, editor.ID)
+	f.waitFor(func(c *Controller) bool { return len(c.open) == 1 })
+	spec := f.host.spec(editor.ID)
+	equal(t, []int{spec.X, spec.Y, spec.Width, spec.Height}, []int{wantEditor.X, wantEditor.Y, wantEditor.Width, wantEditor.Height})
+	equal(t, f.host.OpenWindowIDs(), []uint32{editor.ID})
+	f.host.callbacks.OnRetractAll()
+	equal(t, expect[*protocol.UnsubscribeWindow](f).WindowID, editor.ID)
+	wantEditor.Open = false
+	equal(t, layouts(), []protocol.WindowLayout{wantFinder, wantOther, wantEditor})
+
+	if err := f.agent.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.waitFor(func(c *Controller) bool { return c.session == nil })
+	f.connect()
+	f.snapshot(4, editor, finder, other)
+	f.waitForHost(func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.seededWindows
+	})
+	f.windowOps.Lock()
+	defer f.windowOps.Unlock()
+	equal(t, f.host.OpenWindowIDs(), []uint32{})
+}
+
+func TestTrayTogglePreference(t *testing.T) {
+	f := newFixture(t)
+	want := f.invoke("settings-update", `{"trayIconEnabled":true}`)["preferences"].(protocol.Preferences)
+	for _, setting := range []struct {
+		key   string
+		value *bool
+	}{
+		{"autoHideVMWindow", &want.AutoHideVMWindow},
+		{"winToCmd", &want.WinToCmd},
+		{"autoPopOutNewWindows", &want.AutoPopOutNewWindows},
+		{"rememberWindowLayout", &want.RememberWindowLayout},
+		{"fileDropEnabled", &want.FileDropEnabled},
+	} {
+		for _, enabled := range []bool{true, false} {
+			*setting.value = enabled
+			f.host.callbacks.OnTrayTogglePreference(setting.key)
+			f.waitForHost(func() bool {
+				f.host.mu.Lock()
+				defer f.host.mu.Unlock()
+				return f.host.tray.Preferences == want && f.host.preferences == want
+			})
+			state, err := f.store.LoadState()
+			if err != nil {
+				t.Fatal(err)
+			}
+			equal(t, state.Preferences, want)
+		}
+	}
 }
 
 func TestNativeCloseWithoutAXControlRetracts(t *testing.T) {

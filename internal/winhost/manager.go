@@ -34,19 +34,21 @@ type WindowSpec struct {
 }
 
 type Callbacks struct {
-	OnFocus              func(windowID uint32, pid int32)
-	OnResize             func(windowID uint32, pid int32, width, height int)
-	OnMinimized          func(windowID uint32, pid int32, minimized bool)
-	OnClose              func(windowID uint32, pid int32, byUser bool)
-	OnMouse              func(ev protocol.MouseEvent)
-	OnKey                func(ev protocol.KeyEvent)
-	OnText               func(ev protocol.TextEvent)
-	OnFileDrop           func(windowID uint32, pid int32, paths []string)
-	OnRetract            func(windowID uint32, pid int32)
-	OnRetractAll         func()
-	OnTrayOpenWindow     func(windowID uint32, pid int32)
-	OnTrayLaunchApp      func(bundleID, path string)
-	OnTrayToggleVMWindow func()
+	OnFocus                func(windowID uint32, pid int32)
+	OnResize               func(windowID uint32, pid int32, width, height int)
+	OnBoundsChanged        func(windowID uint32, pid int32, x, y, width, height int)
+	OnMinimized            func(windowID uint32, pid int32, minimized bool)
+	OnClose                func(windowID uint32, pid int32, byUser bool)
+	OnMouse                func(ev protocol.MouseEvent)
+	OnKey                  func(ev protocol.KeyEvent)
+	OnText                 func(ev protocol.TextEvent)
+	OnFileDrop             func(windowID uint32, pid int32, paths []string)
+	OnRetract              func(windowID uint32, pid int32)
+	OnRetractAll           func()
+	OnTrayOpenWindow       func(windowID uint32, pid int32)
+	OnTrayLaunchApp        func(bundleID, path string)
+	OnTrayToggleVMWindow   func()
+	OnTrayTogglePreference func(key string)
 }
 
 type TrayWindow struct {
@@ -68,6 +70,7 @@ type TrayState struct {
 	Enabled        bool
 	Connected      bool
 	VMWindowHidden bool
+	Preferences    protocol.Preferences
 	Windows        []TrayWindow
 	Apps           []TrayApp
 }
@@ -81,6 +84,7 @@ type Manager interface {
 	PrepareFrame(frame protocol.FramePacket) (finish func(present bool), err error)
 	CloseWindow(windowID uint32) error
 	HasWindow(windowID uint32) bool
+	WindowBounds(windowID uint32) (x, y, width, height int, ok bool)
 	WindowScaleMilli(windowID uint32) int
 	OpenWindowIDs() []uint32
 	SetPreferences(prefs protocol.Preferences)
@@ -99,15 +103,18 @@ const (
 	trayLaunch
 	trayToggleVM
 	trayRetractAll
+	trayTogglePreference
 )
 
 type trayMenuItem struct {
-	label    string
-	disabled bool
-	action   trayAction
-	window   TrayWindow
-	app      TrayApp
-	children []trayMenuItem
+	label      string
+	disabled   bool
+	checked    bool
+	action     trayAction
+	window     TrayWindow
+	app        TrayApp
+	preference string
+	children   []trayMenuItem
 }
 
 func (state TrayState) status() string {
@@ -188,7 +195,14 @@ func (state TrayState) menuItems() []trayMenuItem {
 	if state.VMWindowHidden {
 		vmLabel = "显示虚拟机主窗口"
 	}
-	return append(items, trayMenuItem{label: vmLabel, action: trayToggleVM},
+	prefs := state.Preferences
+	return append(items, trayMenuItem{label: "快捷设置", children: []trayMenuItem{
+		{label: "自动隐藏虚拟机主窗口", action: trayTogglePreference, preference: "autoHideVMWindow", checked: prefs.AutoHideVMWindow},
+		{label: "Win 键映射为 Cmd", action: trayTogglePreference, preference: "winToCmd", checked: prefs.WinToCmd},
+		{label: "新窗口自动弹出", action: trayTogglePreference, preference: "autoPopOutNewWindows", checked: prefs.AutoPopOutNewWindows},
+		{label: "记住窗口位置与自动恢复", action: trayTogglePreference, preference: "rememberWindowLayout", checked: prefs.RememberWindowLayout},
+		{label: "允许拖入 Windows 文件", action: trayTogglePreference, preference: "fileDropEnabled", checked: prefs.FileDropEnabled},
+	}}, trayMenuItem{label: vmLabel, action: trayToggleVM},
 		trayMenuItem{label: "收回全部融合窗口", action: trayRetractAll, disabled: len(retract) == 0})
 }
 

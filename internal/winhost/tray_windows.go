@@ -28,6 +28,7 @@ const (
 	nifTip     = 4
 
 	mfGrayed       = 0x0001
+	mfChecked      = 0x0008
 	mfPopup        = 0x0010
 	mfSeparator    = 0x0800
 	tpmRightButton = 0x0002
@@ -207,6 +208,9 @@ func createTrayMenu(items []trayMenuItem, commands *[]trayMenuItem) (uintptr, er
 		default:
 			*commands = append(*commands, item)
 			id = uintptr(len(*commands))
+			if item.checked {
+				flags |= mfChecked
+			}
 		}
 		label := strings.ReplaceAll(strings.ReplaceAll(item.label, "&", "&&"), "\x00", "")
 		if err := appendMenuItem(menu, flags, id, label); err != nil {
@@ -243,6 +247,10 @@ func (m *windowsManager) runTrayCommand(item trayMenuItem) error {
 	case trayRetractAll:
 		if cb := m.cb.OnRetractAll; cb != nil {
 			m.notify(cb)
+		}
+	case trayTogglePreference:
+		if cb := m.cb.OnTrayTogglePreference; cb != nil {
+			m.notify(func() { cb(item.preference) })
 		}
 	}
 	return nil

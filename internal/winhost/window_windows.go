@@ -94,6 +94,22 @@ func (w *nativeWindow) clampPosition(x, y, width, height int) (int, int) {
 	return clampRectToWorkArea(x, y, width, height, monitorWorkAreaAt(x, y, owner))
 }
 
+func (w *nativeWindow) screenBounds() (x, y, width, height int, ok bool) {
+	if w.spec.IsPopup {
+		return 0, 0, 0, 0, false
+	}
+	iconic, _, _ := isIconic.Call(w.hwnd)
+	zoomed, _, _ := isZoomed.Call(w.hwnd)
+	if iconic != 0 || zoomed != 0 {
+		return 0, 0, 0, 0, false
+	}
+	var rect winRect
+	if ok, _, _ := getWindowRect.Call(w.hwnd, uintptr(unsafe.Pointer(&rect))); ok == 0 {
+		return 0, 0, 0, 0, false
+	}
+	return int(rect.left), int(rect.top), w.toLogical(w.client.width()), w.toLogical(w.client.height()), true
+}
+
 func (m *windowsManager) create(spec WindowSpec) error {
 	if spec.Width <= 0 || spec.Height <= 0 || spec.Width > math.MaxInt32 || spec.Height > math.MaxInt32 {
 		return fmt.Errorf("invalid window %d dimensions %dx%d", spec.WindowID, spec.Width, spec.Height)
@@ -541,6 +557,13 @@ func (w *nativeWindow) message(message uint32, wParam, lParam uintptr) uintptr {
 		if !w.spec.IsPopup {
 			if iconic, _, _ := isIconic.Call(w.hwnd); iconic == 0 {
 				w.syncPopups(0)
+			}
+		}
+	case wmExitSizeMove:
+		if cb := w.manager.cb.OnBoundsChanged; !w.updating && cb != nil {
+			if x, y, width, height, ok := w.screenBounds(); ok {
+				id, pid := w.spec.WindowID, w.spec.PID
+				w.manager.notify(func() { cb(id, pid, x, y, width, height) })
 			}
 		}
 	case wmSize:

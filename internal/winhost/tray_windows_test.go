@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"github.com/reiasu2/reims-coherence/internal/protocol"
 )
 
 func TestWindowsTrayShellLifecycle(t *testing.T) {
@@ -65,16 +67,49 @@ func TestWindowsNotifyIconLayoutAndMenu(t *testing.T) {
 		t.Fatalf("destroy tray icon: %v", err)
 	}
 
-	state := TrayState{Connected: true, Windows: []TrayWindow{{ID: 1, AppName: "R&D", Open: true}}}
+	state := TrayState{
+		Connected: true, Windows: []TrayWindow{{ID: 1, AppName: "R&D", Open: true}},
+		Preferences: protocol.Preferences{WinToCmd: true, RememberWindowLayout: true},
+	}
 	var commands []trayMenuItem
 	menu, err := createTrayMenu(state.menuItems(), &commands)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer destroyMenu.Call(menu)
-	if len(commands) != 4 || commands[0].action != trayFocus || commands[1].action != trayRetract ||
-		commands[2].action != trayToggleVM || commands[3].action != trayRetractAll {
+	if len(commands) != 9 || commands[0].action != trayFocus || commands[1].action != trayRetract ||
+		commands[7].action != trayToggleVM || commands[8].action != trayRetractAll {
 		t.Fatalf("native menu command mapping = %+v", commands)
+	}
+	keys := []string{"autoHideVMWindow", "winToCmd", "autoPopOutNewWindows", "rememberWindowLayout", "fileDropEnabled"}
+	toggled := make(chan string, len(keys))
+	m := NewManager(Callbacks{OnTrayTogglePreference: func(key string) { toggled <- key }}).(*windowsManager)
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	getMenuState := user32.NewProc("GetMenuState")
+	for i, key := range keys {
+		item := commands[i+2]
+		if item.action != trayTogglePreference || item.preference != key {
+			t.Fatalf("command %d = %+v, want preference %s", i+3, item, key)
+		}
+		flags, _, _ := getMenuState.Call(menu, uintptr(i+3), 0)
+		if uint32(flags) == 0xffffffff || (flags&mfChecked != 0) != (i == 1 || i == 3) {
+			t.Fatalf("menu state for %s = %#x", key, flags)
+		}
+		if err := m.submit(func() error { return m.runTrayCommand(item) }, false); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-toggled:
+			if got != key {
+				t.Fatalf("toggle callback = %q, want %q", got, key)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("missing toggle callback for %s", key)
+		}
 	}
 }
 

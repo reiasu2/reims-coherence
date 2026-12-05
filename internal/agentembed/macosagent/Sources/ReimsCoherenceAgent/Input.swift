@@ -5,8 +5,44 @@ import Darwin
 import Dispatch
 import Foundation
 
+private final class DroppedFileReservations: @unchecked Sendable {
+    private let lock = NSLock()
+    private var paths: Set<String> = []
+    private var cleanupProtectedPaths: Set<String>?
+
+    func beginCleanup() {
+        lock.withLock { cleanupProtectedPaths = paths }
+    }
+
+    func endCleanup() {
+        lock.withLock { cleanupProtectedPaths = nil }
+    }
+
+    func reserve(_ url: URL) -> (descriptor: Int32, error: Int32) {
+        let path = url.standardizedFileURL.path
+        return lock.withLock {
+            guard !paths.contains(path) else { return (-1, EEXIST) }
+            let descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o600))
+            guard descriptor >= 0 else { return (descriptor, errno) }
+            paths.insert(path)
+            cleanupProtectedPaths?.insert(path)
+            return (descriptor, 0)
+        }
+    }
+
+    func release(_ urls: [URL]) {
+        lock.withLock { paths.subtract(urls.map { $0.standardizedFileURL.path }) }
+    }
+
+    func removeIfUnreserved(_ path: String) -> Bool {
+        lock.withLock { cleanupProtectedPaths?.contains(path) == false && unlink(path) == 0 }
+    }
+}
+
 @MainActor
 final class GuestInput {
+    nonisolated private static let droppedFileReservations = DroppedFileReservations()
+    nonisolated private static let droppedFileCleanupLock = NSLock()
     private let source = CGEventSource(stateID: .hidSystemState)
     private var buttonsDown: [UInt32: Set<String>] = [:]
     private var lastMouseLocation: CGPoint?
@@ -292,6 +328,10 @@ final class GuestInput {
             throw AgentFailure("input_failed", "Could not create paste keyboard events.")
         }
         let urls = try await Self.saveDroppedFiles(files, dropID: dropID, session: session, dropURL: dropURL)
+        defer { Self.droppedFileReservations.release(urls) }
+        Task.detached(priority: .utility) {
+            GuestInput.cleanupDroppedFiles(keeping: Set(urls))
+        }
         try Task.checkCancellation()
         try await focus(window, confirmKeyboardFocus: false)
         let pasteboard = NSPasteboard.general
@@ -303,6 +343,44 @@ final class GuestInput {
         up.flags = .maskCommand
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
+    }
+
+    nonisolated static func cleanupDroppedFiles(keeping: Set<URL> = []) {
+        droppedFileCleanupLock.lock()
+        defer { droppedFileCleanupLock.unlock() }
+        // A drop can finish while cleanup is still working from its directory snapshot.
+        droppedFileReservations.beginCleanup()
+        defer { droppedFileReservations.endCleanup() }
+
+        let fileManager = FileManager.default
+        let directory = fileManager.homeDirectoryForCurrentUser
+            .appendingPathComponent("Downloads/ReimsCoherenceDrop", isDirectory: true)
+        guard let directoryValues = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              directoryValues.isDirectory == true, directoryValues.isSymbolicLink != true else { return }
+
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey]
+        guard let urls = try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys),
+                                                              options: [.skipsHiddenFiles]) else { return }
+        let keptPaths = Set(keeping.map { $0.standardizedFileURL.path })
+        let cutoff = Date().addingTimeInterval(-7 * 24 * 60 * 60)
+        let sizeLimit = 500 * 1024 * 1024
+        var totalSize = 0
+        var candidates: [(path: String, modified: Date, size: Int)] = []
+        for url in urls {
+            guard let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true,
+                  values.isSymbolicLink != true, let size = values.fileSize else { continue }
+            totalSize += size
+            let path = url.standardizedFileURL.path
+            if !keptPaths.contains(path), let modified = values.contentModificationDate {
+                candidates.append((path, modified, size))
+            }
+        }
+        for file in candidates.sorted(by: { $0.modified < $1.modified }) {
+            guard file.modified < cutoff || totalSize > sizeLimit else { break }
+            if droppedFileReservations.removeIfUnreserved(file.path) {
+                totalSize -= file.size
+            }
+        }
     }
 
     nonisolated private static func saveDroppedFiles(_ files: [DroppedFile], dropID: String?, session: URLSession,
@@ -318,6 +396,7 @@ final class GuestInput {
                 for url in urls where unlink(url.path) != 0 {
                     logAgentError("Could not remove incomplete dropped file \(url.lastPathComponent): errno \(errno).")
                 }
+                droppedFileReservations.release(urls)
             }
         }
         let maxSize = 32 * 1024 * 1024
@@ -345,7 +424,7 @@ final class GuestInput {
             let ext = url.pathExtension.isEmpty ? "" : ".\(url.pathExtension)"
             var suffix = 2
             while true {
-                let descriptor = open(url.path, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o600))
+                let (descriptor, error) = droppedFileReservations.reserve(url)
                 if descriptor >= 0 {
                     urls.append(url)
                     let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
@@ -370,7 +449,6 @@ final class GuestInput {
                     try handle.close()
                     break
                 }
-                let error = errno
                 guard error == EEXIST else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(error)) }
                 url = directory.appendingPathComponent("\(stem)-\(suffix)\(ext)", isDirectory: false)
                 suffix += 1

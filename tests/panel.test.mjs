@@ -322,6 +322,12 @@ function createMockDocument() {
   make('pref-tray-icon', 'input');
   make('pref-tray-icon-label', 'label', 'settingTrayIcon');
   make('pref-tray-icon-desc', 'div', 'settingTrayIconDesc');
+  make('pref-auto-popout-new', 'input');
+  make('pref-auto-popout-new-label', 'label', 'settingAutoPopOutNewWindows');
+  make('pref-auto-popout-new-desc', 'div', 'settingAutoPopOutNewWindowsDesc');
+  make('pref-remember-layout', 'input');
+  make('pref-remember-layout-label', 'label', 'settingRememberWindowLayout');
+  make('pref-remember-layout-desc', 'div', 'settingRememberWindowLayoutDesc');
   make('settings-stage-manager-title', 'span', 'settingsStageManagerTitle');
   make('settings-stage-manager-desc', 'div', 'settingsStageManagerDesc');
   make('settings-tip-resize-label', 'span', 'settingsTipWindowResizeLabel');
@@ -2648,7 +2654,7 @@ test('drop-notice-banner shows skipped/failed notices, dismisses per ts, reappea
   assert.equal(dropDesc.textContent, '文件超过 32 MiB 上限');
 
   // Check updated file drop description and 3 usage tips in zh-CN
-  assert.match(doc.getElementById('pref-file-drop-desc').textContent, /单批最多 10 个.*32 MiB.*暂不支持文件夹/);
+  assert.match(doc.getElementById('pref-file-drop-desc').textContent, /单批最多 10 个.*32 MiB.*暂不支持文件夹.*7 天.*500 MiB/);
   assert.equal(doc.getElementById('settings-tip-resize-label').textContent, '窗口缩放建议');
   assert.match(doc.getElementById('settings-tip-resize-desc').textContent, /Windows 最大化\/最小化/);
   assert.equal(doc.getElementById('settings-tip-ime-label').textContent, '中文输入法');
@@ -2663,7 +2669,7 @@ test('drop-notice-banner shows skipped/failed notices, dismisses per ts, reappea
     data: { locale: 'en-US', dir: 'ltr' },
   });
   assert.equal(dropTitle.textContent, 'File Drop Failed');
-  assert.match(doc.getElementById('pref-file-drop-desc').textContent, /up to 10 files, 32 MiB each; folders not supported/);
+  assert.match(doc.getElementById('pref-file-drop-desc').textContent, /up to 10 files, 32 MiB each; folders not supported; temporary files over 7 days or 500 MiB are auto-cleaned/);
   assert.equal(doc.getElementById('settings-tip-resize-label').textContent, 'Window Resize');
   assert.equal(doc.getElementById('settings-tip-ime-label').textContent, 'Chinese / CJK IME');
   assert.match(doc.getElementById('settings-tip-win-desc').textContent, /Win\+L/);
@@ -2723,7 +2729,7 @@ test('trayIconEnabled defaults to false, handles legacy preferences, toggles via
   assert.equal(doc.getElementById('pref-tray-icon-label').textContent, 'Windows 系统托盘快捷入口');
   assert.equal(
     doc.getElementById('pref-tray-icon-desc').textContent,
-    '在任务栏右下角显示托盘图标，可随时弹出后台 macOS 窗口、启动应用、显隐虚拟机主窗或一键收回全部融合窗口。',
+    '在任务栏右下角显示托盘图标，可随时弹出后台 macOS 窗口、启动应用、显隐虚拟机主窗或一键收回全部融合窗口，并可在托盘内快捷切换常用开关。',
   );
   assert.equal(doc.getElementById('settings-tip-retract-label').textContent, '快捷收回');
   assert.equal(
@@ -2770,12 +2776,165 @@ test('trayIconEnabled defaults to false, handles legacy preferences, toggles via
   assert.equal(doc.getElementById('pref-tray-icon-label').textContent, 'Windows System Tray Menu');
   assert.equal(
     doc.getElementById('pref-tray-icon-desc').textContent,
-    'Show a Windows tray icon to pop out background macOS windows, launch apps, toggle the VM window, or retract all Coherence windows.',
+    'Show a Windows tray icon to pop out background macOS windows, launch apps, toggle the VM window, retract all Coherence windows, and toggle common preferences from the tray.',
   );
   assert.equal(doc.getElementById('settings-tip-retract-label').textContent, 'Quick Retract');
   assert.equal(
     doc.getElementById('settings-tip-retract-desc').textContent,
     'Right-click any Coherence window on the Windows taskbar (or press Alt+Space) to retract it or retract all windows without returning to this panel.',
+  );
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('autoPopOutNewWindows and rememberWindowLayout default to false, handle legacy preferences, toggle via settings-update, roll back/retry on error, and render zh-CN/en-US copy', async () => {
+  assert.equal(panel.DEFAULT_PREFERENCES.autoPopOutNewWindows, false);
+  assert.equal(panel.DEFAULT_PREFERENCES.rememberWindowLayout, false);
+
+  assert.equal(panel.normalizePreferences({}).autoPopOutNewWindows, false);
+  assert.equal(panel.normalizePreferences({}).rememberWindowLayout, false);
+  assert.equal(panel.normalizePreferences({ windowStyle: 'native', ctrlToCmd: true }).autoPopOutNewWindows, false);
+  assert.equal(panel.normalizePreferences({ windowStyle: 'native', ctrlToCmd: true }).rememberWindowLayout, false);
+  assert.equal(panel.normalizePreferences({ autoPopOutNewWindows: true }).autoPopOutNewWindows, true);
+  assert.equal(panel.normalizePreferences({ autoPopOutNewWindows: 1 }).autoPopOutNewWindows, true);
+  assert.equal(panel.normalizePreferences({ autoPopOutNewWindows: 0 }).autoPopOutNewWindows, false);
+  assert.equal(panel.normalizePreferences({ rememberWindowLayout: true }).rememberWindowLayout, true);
+  assert.equal(panel.normalizePreferences({ rememberWindowLayout: 1 }).rememberWindowLayout, true);
+  assert.equal(panel.normalizePreferences({ rememberWindowLayout: 0 }).rememberWindowLayout, false);
+
+  const doc = createMockDocument();
+  let prefs = {
+    windowStyle: 'native',
+    inputMode: 'host_ime',
+    ctrlToCmd: true,
+    // Legacy config without autoPopOutNewWindows or rememberWindowLayout
+  };
+  let failNextError = '';
+  const updateCalls = [];
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN', dir: 'ltr' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command, args }) => {
+      if (command === 'status') return sampleConnectedStatus({ preferences: prefs });
+      if (command === 'apps-list') return { connected: true, apps: [], pinnedBundleIds: [], customApps: [] };
+      if (command === 'windows-list') return { connected: true, activePid: 0, windows: [], openWindowIds: [] };
+      if (command === 'settings-update') {
+        updateCalls.push(args);
+        if (failNextError) {
+          const msg = failNextError;
+          failNextError = '';
+          throw new Error(msg);
+        }
+        prefs = { ...prefs, ...args };
+        return { preferences: prefs };
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+  ctrl.setActiveTab('settings');
+
+  const autoPopOutToggle = doc.getElementById('pref-auto-popout-new');
+  const rememberLayoutToggle = doc.getElementById('pref-remember-layout');
+
+  assert.equal(ctrl.getState().preferences.autoPopOutNewWindows, false);
+  assert.equal(ctrl.getState().preferences.rememberWindowLayout, false);
+  assert.equal(autoPopOutToggle.checked, false);
+  assert.equal(autoPopOutToggle.disabled, false);
+  assert.equal(rememberLayoutToggle.checked, false);
+  assert.equal(rememberLayoutToggle.disabled, false);
+
+  // Verify zh-CN copy
+  assert.equal(doc.getElementById('pref-auto-popout-new-label').textContent, '新窗口自动弹出（全自动融合）');
+  assert.equal(
+    doc.getElementById('pref-auto-popout-new-desc').textContent,
+    '当 macOS 中新打开应用窗口（如微信里点开浏览器）时自动弹出到 Windows 桌面。',
+  );
+  assert.equal(doc.getElementById('pref-remember-layout-label').textContent, '记住窗口位置与重连自动恢复');
+  assert.equal(
+    doc.getElementById('pref-remember-layout-desc').textContent,
+    '记住各应用在 Windows 桌面上的位置，重启虚拟机或重连助手后自动恢复上次打开的融合窗口。',
+  );
+
+  // Toggle autoPopOutNewWindows on -> settings-update
+  autoPopOutToggle.checked = true;
+  autoPopOutToggle.dispatchEvent('change', { target: autoPopOutToggle });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(updateCalls[0], { autoPopOutNewWindows: true });
+  assert.equal(ctrl.getState().preferences.autoPopOutNewWindows, true);
+  assert.equal(autoPopOutToggle.checked, true);
+
+  // Toggle autoPopOutNewWindows off with backend failure -> rolls back & shows error banner
+  failNextError = 'failed to save autoPopOutNewWindows';
+  autoPopOutToggle.checked = false;
+  autoPopOutToggle.dispatchEvent('change', { target: autoPopOutToggle });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(updateCalls[1], { autoPopOutNewWindows: false });
+  assert.equal(ctrl.getState().preferences.autoPopOutNewWindows, true);
+  assert.equal(autoPopOutToggle.checked, true);
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), false);
+  assert.equal(doc.getElementById('error-banner-text').textContent, 'failed to save autoPopOutNewWindows');
+
+  // Retry succeeds and persists autoPopOutNewWindows: false
+  await ctrl.retryLastAction();
+  assert.deepEqual(updateCalls[2], { autoPopOutNewWindows: false });
+  assert.equal(ctrl.getState().preferences.autoPopOutNewWindows, false);
+  assert.equal(autoPopOutToggle.checked, false);
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), true);
+
+  // Toggle rememberWindowLayout on -> settings-update
+  rememberLayoutToggle.checked = true;
+  rememberLayoutToggle.dispatchEvent('change', { target: rememberLayoutToggle });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(updateCalls[3], { rememberWindowLayout: true });
+  assert.equal(ctrl.getState().preferences.rememberWindowLayout, true);
+  assert.equal(rememberLayoutToggle.checked, true);
+
+  // Toggle rememberWindowLayout off with backend failure -> rolls back & shows error banner
+  failNextError = 'failed to save rememberWindowLayout';
+  rememberLayoutToggle.checked = false;
+  rememberLayoutToggle.dispatchEvent('change', { target: rememberLayoutToggle });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(updateCalls[4], { rememberWindowLayout: false });
+  assert.equal(ctrl.getState().preferences.rememberWindowLayout, true);
+  assert.equal(rememberLayoutToggle.checked, true);
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), false);
+  assert.equal(doc.getElementById('error-banner-text').textContent, 'failed to save rememberWindowLayout');
+
+  // Retry succeeds and persists rememberWindowLayout: false
+  await ctrl.retryLastAction();
+  assert.deepEqual(updateCalls[5], { rememberWindowLayout: false });
+  assert.equal(ctrl.getState().preferences.rememberWindowLayout, false);
+  assert.equal(rememberLayoutToggle.checked, false);
+  assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), true);
+
+  // Switch to en-US and verify bilingual copy
+  host.dispatchFromHost({
+    type: 'reims:event',
+    event: 'locale.changed',
+    data: { locale: 'en-US', dir: 'ltr' },
+  });
+  assert.equal(doc.getElementById('pref-auto-popout-new-label').textContent, 'Auto-Pop Out New macOS Windows');
+  assert.equal(
+    doc.getElementById('pref-auto-popout-new-desc').textContent,
+    'Automatically pop out newly opened macOS app windows onto the Windows desktop.',
+  );
+  assert.equal(doc.getElementById('pref-remember-layout-label').textContent, 'Remember Window Layout & Auto-Restore');
+  assert.equal(
+    doc.getElementById('pref-remember-layout-desc').textContent,
+    "Save each app's Windows position and restore previously open Coherence windows after reconnecting.",
   );
 
   ctrl.destroy();

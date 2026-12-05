@@ -330,6 +330,7 @@ func (c *Controller) updateState(update func(*store.State) error) (store.State, 
 			PinnedBundleIDs: slices.Clone(state.PinnedBundleIDs),
 			CustomApps:      slices.Clone(state.CustomApps),
 			Preferences:     state.Preferences,
+			WindowLayouts:   slices.Clone(state.WindowLayouts),
 		}
 		c.mu.Unlock()
 	}
@@ -402,6 +403,8 @@ func (c *Controller) updateApps(command string, raw json.RawMessage) (fields, er
 }
 
 func (c *Controller) closeWindow(ctx context.Context, id uint32, closeInGuest bool) (fields, error) {
+	c.windowOps.Lock()
+	defer c.windowOps.Unlock()
 	c.mu.Lock()
 	s, closed := c.session, c.closed
 	entry, open := c.open[id]
@@ -423,8 +426,17 @@ func (c *Controller) closeWindow(ctx context.Context, id uint32, closeInGuest bo
 		}
 	}
 	if open {
-		if err := c.withdraw(ctx, s, id, pid); err != nil {
+		if err := c.withdrawWindow(ctx, s, id, pid, true); err != nil {
 			return nil, err
+		}
+	} else if closeInGuest && exists && !w.IsPopup {
+		c.mu.Lock()
+		layout, found := c.savedWindowLayout(layoutKey(w))
+		remember := c.state.Preferences.RememberWindowLayout
+		c.mu.Unlock()
+		if remember && found && layout.Open {
+			layout.Open = false
+			report(c.saveWindowLayouts(layout))
 		}
 	}
 	c.mu.Lock()
@@ -477,6 +489,8 @@ func (c *Controller) updateSettings(raw json.RawMessage) (fields, error) {
 		DesktopShortcutsEnabled *bool `json:"desktopShortcutsEnabled"`
 		FileDropEnabled         *bool `json:"fileDropEnabled"`
 		TrayIconEnabled         *bool `json:"trayIconEnabled"`
+		AutoPopOutNewWindows    *bool `json:"autoPopOutNewWindows"`
+		RememberWindowLayout    *bool `json:"rememberWindowLayout"`
 	}](raw)
 	if err != nil {
 		return nil, err
@@ -487,47 +501,117 @@ func (c *Controller) updateSettings(raw json.RawMessage) (fields, error) {
 	if args.InputMode != nil && *args.InputMode != "host_ime" && *args.InputMode != "passthrough" {
 		return nil, errors.New("inputMode must be host_ime or passthrough")
 	}
-	c.windowOps.Lock()
-	defer c.windowOps.Unlock()
-	state, err := c.updateState(func(s *store.State) error {
+	prefs, err := c.changePreferences(func(prefs *protocol.Preferences) error {
 		if args.WindowStyle != nil {
-			s.Preferences.WindowStyle = *args.WindowStyle
+			prefs.WindowStyle = *args.WindowStyle
 		}
 		if args.InputMode != nil {
-			s.Preferences.InputMode = *args.InputMode
+			prefs.InputMode = *args.InputMode
 		}
 		if args.CtrlToCmd != nil {
-			s.Preferences.CtrlToCmd = *args.CtrlToCmd
+			prefs.CtrlToCmd = *args.CtrlToCmd
 		}
 		if args.WinToCmd != nil {
-			s.Preferences.WinToCmd = *args.WinToCmd
+			prefs.WinToCmd = *args.WinToCmd
 		}
 		if args.AutoHideVMWindow != nil {
-			s.Preferences.AutoHideVMWindow = *args.AutoHideVMWindow
+			prefs.AutoHideVMWindow = *args.AutoHideVMWindow
 		}
 		if args.DesktopShortcutsEnabled != nil {
-			s.Preferences.DesktopShortcutsEnabled = *args.DesktopShortcutsEnabled
+			prefs.DesktopShortcutsEnabled = *args.DesktopShortcutsEnabled
 		}
 		if args.FileDropEnabled != nil {
-			s.Preferences.FileDropEnabled = *args.FileDropEnabled
+			prefs.FileDropEnabled = *args.FileDropEnabled
 		}
 		if args.TrayIconEnabled != nil {
-			s.Preferences.TrayIconEnabled = *args.TrayIconEnabled
+			prefs.TrayIconEnabled = *args.TrayIconEnabled
+		}
+		if args.AutoPopOutNewWindows != nil {
+			prefs.AutoPopOutNewWindows = *args.AutoPopOutNewWindows
+		}
+		if args.RememberWindowLayout != nil {
+			prefs.RememberWindowLayout = *args.RememberWindowLayout
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	c.syncVMWindow()
+	return fields{"preferences": prefs}, nil
+}
+
+func (c *Controller) toggleTrayPreference(key string) error {
+	_, err := c.changePreferences(func(prefs *protocol.Preferences) error {
+		switch key {
+		case "autoHideVMWindow":
+			prefs.AutoHideVMWindow = !prefs.AutoHideVMWindow
+		case "winToCmd":
+			prefs.WinToCmd = !prefs.WinToCmd
+		case "autoPopOutNewWindows":
+			prefs.AutoPopOutNewWindows = !prefs.AutoPopOutNewWindows
+		case "rememberWindowLayout":
+			prefs.RememberWindowLayout = !prefs.RememberWindowLayout
+		case "fileDropEnabled":
+			prefs.FileDropEnabled = !prefs.FileDropEnabled
+		default:
+			return fmt.Errorf("unknown tray preference %q", key)
+		}
+		return nil
+	})
+	return err
+}
+
+func (c *Controller) changePreferences(change func(*protocol.Preferences) error) (protocol.Preferences, error) {
+	c.windowOps.Lock()
+	defer c.windowOps.Unlock()
 	c.mu.Lock()
 	closed := c.closed
 	c.mu.Unlock()
+	if closed {
+		return protocol.Preferences{}, bridge.ErrDisconnected
+	}
+	var seed bool
+	state, err := c.updateState(func(s *store.State) error {
+		previous := s.Preferences
+		if err := change(&s.Preferences); err != nil {
+			return err
+		}
+		seed = !previous.AutoPopOutNewWindows && s.Preferences.AutoPopOutNewWindows
+		if !previous.RememberWindowLayout && s.Preferences.RememberWindowLayout {
+			c.mu.Lock()
+			var ordinary []openWindow
+			for _, id := range c.openIDs() {
+				if entry := c.open[id]; entry.root && !entry.spec.IsPopup {
+					ordinary = append(ordinary, entry)
+				}
+			}
+			c.mu.Unlock()
+			for _, entry := range ordinary {
+				s.WindowLayouts = append(s.WindowLayouts, c.snapshotWindowLayout(entry, true))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return protocol.Preferences{}, err
+	}
+	c.mu.Lock()
+	if seed {
+		clear(c.seenWindows)
+		for _, w := range c.windows {
+			if !w.IsPopup {
+				c.seenWindows[w.ID] = w.PID
+			}
+		}
+	}
+	closed = c.closed
+	c.mu.Unlock()
+	c.syncVMWindow()
 	if !closed {
 		c.host.SetPreferences(state.Preferences)
 		c.syncTrayState()
 	}
-	return fields{"preferences": state.Preferences}, nil
+	return state.Preferences, nil
 }
 
 type launchArgs struct {

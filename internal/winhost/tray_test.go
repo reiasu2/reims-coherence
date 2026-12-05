@@ -5,13 +5,15 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/reiasu2/reims-coherence/internal/protocol"
 )
 
 func TestTrayMenuItems(t *testing.T) {
 	state := TrayState{Enabled: true}
 	items := state.menuItems()
-	if len(items) != 4 || !items[0].disabled || items[0].label != "macOS 应用融合 · 未连接" ||
-		items[2].action != trayToggleVM || !items[3].disabled {
+	if len(items) != 5 || !items[0].disabled || items[0].label != "macOS 应用融合 · 未连接" ||
+		items[2].label != "快捷设置" || items[3].action != trayToggleVM || !items[4].disabled {
 		t.Fatalf("disconnected items = %+v", items)
 	}
 	state.Connected, state.VMWindowHidden = true, true
@@ -44,6 +46,9 @@ func TestTrayMenuItems(t *testing.T) {
 		vm.action != trayToggleVM || all.action != trayRetractAll || all.disabled {
 		t.Fatalf("last items = %+v", items[len(items)-2:])
 	}
+	if items[6].label != "" || items[7].label != "快捷设置" {
+		t.Fatalf("quick settings position = %+v", items[5:])
+	}
 
 	for i := uint32(3); i <= 7; i++ {
 		state.Windows = append(state.Windows, TrayWindow{ID: i, Title: fmt.Sprint(i)})
@@ -55,5 +60,31 @@ func TestTrayMenuItems(t *testing.T) {
 	}
 	if !slices.IsSortedFunc(state.Apps[2:], func(a, b TrayApp) int { return strings.Compare(b.Name, a.Name) }) {
 		t.Fatal("menu construction reordered snapshot")
+	}
+}
+
+func TestTrayQuickSettingsMenu(t *testing.T) {
+	state := TrayState{Preferences: protocol.Preferences{
+		AutoHideVMWindow: true, AutoPopOutNewWindows: true, FileDropEnabled: true,
+	}}
+	items := state.menuItems()[2].children
+	want := []struct {
+		label, key string
+		checked    bool
+	}{
+		{"自动隐藏虚拟机主窗口", "autoHideVMWindow", true},
+		{"Win 键映射为 Cmd", "winToCmd", false},
+		{"新窗口自动弹出", "autoPopOutNewWindows", true},
+		{"记住窗口位置与自动恢复", "rememberWindowLayout", false},
+		{"允许拖入 Windows 文件", "fileDropEnabled", true},
+	}
+	if len(items) != len(want) {
+		t.Fatalf("quick settings = %+v", items)
+	}
+	for i, item := range items {
+		if item.label != want[i].label || item.preference != want[i].key ||
+			item.checked != want[i].checked || item.disabled || item.action != trayTogglePreference {
+			t.Errorf("quick settings item %d = %+v, want %+v", i, item, want[i])
+		}
 	}
 }

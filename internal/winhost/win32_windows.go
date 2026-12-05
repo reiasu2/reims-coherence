@@ -155,6 +155,7 @@ const (
 	wmMouseWheel     = 0x020a
 	wmMouseHWheel    = 0x020e
 	wmCaptureChanged = 0x0215
+	wmExitSizeMove   = 0x0232
 	wmDropFiles      = 0x0233
 	wmDPIChanged     = 0x02e0
 	wmRun            = 0x8001
