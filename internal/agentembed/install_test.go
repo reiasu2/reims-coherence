@@ -10,8 +10,8 @@ import (
 func TestRenderInstallScript(t *testing.T) {
 	opts := InstallOptions{Port: 8765, Token: "a'&+% `$HOME\nREIMS_CONFIG\n你好", VMName: "guest's \"VM\"\n$(false)"}
 	script := RenderInstallScript(opts)
-	if AgentVersion != "0.1.19" {
-		t.Errorf("AgentVersion = %q, want 0.1.19", AgentVersion)
+	if AgentVersion != "0.1.20" {
+		t.Errorf("AgentVersion = %q, want 0.1.20", AgentVersion)
 	}
 	for _, required := range []string{
 		"#!/bin/sh\nset -eu", `umask 077`, `Library/Application Support/ReimsCoherence`, `Library/LaunchAgents`,
@@ -28,7 +28,7 @@ func TestRenderInstallScript(t *testing.T) {
 		`<key>CFBundleExecutable</key><string>ReimsCoherenceAgent</string>`,
 		`<key>CFBundlePackageType</key><string>APPL</string>`,
 		`<key>CFBundleShortVersionString</key><string>` + AgentVersion + `</string>`,
-		`<key>CFBundleVersion</key><string>20</string>`,
+		`<key>CFBundleVersion</key><string>21</string>`,
 		`<key>LSMinimumSystemVersion</key><string>12.3</string>`,
 		`<key>LSUIElement</key><true/>`,
 		`<key>NSScreenCaptureUsageDescription</key><string>Reims Coherence Agent captures individual macOS application windows to display them on Windows.</string>`,
