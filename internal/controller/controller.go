@@ -30,6 +30,7 @@ type Controller struct {
 
 	closeOnce sync.Once
 	closeErr  error
+	dropWG    sync.WaitGroup
 
 	windowOps       sync.Mutex
 	reconcile       chan struct{}
@@ -117,7 +118,9 @@ func startContext(ctx context.Context, data *store.Store, port int, newManager f
 	if err != nil {
 		return nil, errors.Join(err, c.host.Close())
 	}
+	c.mu.Lock()
 	c.gateway = gateway
+	c.mu.Unlock()
 	go c.followWindows()
 	go c.frameWorker()
 	return c, nil
@@ -132,6 +135,7 @@ func (c *Controller) Close() error {
 		c.signalWindows()
 		c.mu.Unlock()
 		gatewayErr := c.gateway.Close()
+		c.dropWG.Wait()
 		close(c.frameWake)
 		<-c.frameWorkerDone
 		<-c.workerDone
@@ -372,27 +376,47 @@ func (c *Controller) dropFiles(id uint32, pid int32, paths []string) {
 	entry, open := c.open[id]
 	s := c.session
 	enabled := c.preferences.FileDropEnabled && !c.closed && open && !entry.spec.IsPopup && entry.spec.PID == pid
-	c.mu.Unlock()
-	if s == nil || !enabled {
+	if s == nil || !enabled || len(paths) == 0 {
+		c.mu.Unlock()
 		return
 	}
+	gateway := c.gateway
+	c.dropWG.Add(1)
+	c.mu.Unlock()
 
-	paths = paths[:min(len(paths), 10)]
-	dropped := make([]protocol.DroppedFile, 0, len(paths))
-	for _, path := range paths {
-		file, err := readDroppedFile(path)
-		if err != nil {
-			report(err)
-			continue
+	paths = slices.Clone(paths[:min(len(paths), 10)])
+	go func() {
+		defer c.dropWG.Done()
+		var dropID string
+		var dropped []protocol.DroppedFile
+		if gateway != nil {
+			id, files, cleanup, err := gateway.RegisterDrop(paths)
+			if err != nil {
+				report(err)
+				return
+			}
+			if len(files) == 0 {
+				return
+			}
+			defer cleanup()
+			dropID, dropped = id, files
+		} else {
+			for _, path := range paths {
+				file, err := readDroppedFile(path)
+				if err != nil {
+					report(err)
+					continue
+				}
+				dropped = append(dropped, file)
+			}
 		}
-		dropped = append(dropped, file)
-	}
-	if len(dropped) != 0 {
-		_, err := s.DropFiles(context.Background(), id, pid, dropped)
-		if err != nil {
-			report(fmt.Errorf("drop files on window %d: %w", id, err))
+		if len(dropped) != 0 {
+			_, err := s.DropFiles(context.Background(), id, pid, dropID, dropped)
+			if err != nil {
+				report(fmt.Errorf("drop files on window %d: %w", id, err))
+			}
 		}
-	}
+	}()
 }
 
 func readDroppedFile(path string) (protocol.DroppedFile, error) {

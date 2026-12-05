@@ -1,7 +1,10 @@
 package controller
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -60,17 +63,77 @@ func TestFileDropPreferenceAndTransfer(t *testing.T) {
 	}
 	equal(t, req.WindowID, window.ID)
 	equal(t, req.PID, window.PID)
-	equal(t, req.Files, []protocol.DroppedFile{{Name: "a.png", DataBase64: "AQI="}})
-	f.send(protocol.CommandAckMessage{RequestID: req.RequestID, OK: true})
+	if req.DropID == "" {
+		t.Fatal("drop_files has no dropId")
+	}
+	equal(t, req.Files, []protocol.DroppedFile{{Name: "a.png", Size: 2}})
 	select {
 	case <-done:
 	case <-f.ctx.Done():
-		t.Fatal(f.ctx.Err())
+		t.Fatal("file-drop callback blocked while waiting for ACK")
 	}
+
+	mouse := protocol.MouseEvent{WindowID: window.ID, PID: window.PID, Kind: "move", X: 1, Y: 2}
+	f.host.callbacks.OnMouse(mouse)
+	equal(t, expect[*protocol.InputMouse](f).MouseEvent, mouse)
+
+	address := fmt.Sprintf("http://127.0.0.1:%d/agent/drop/%s/0?token=%s", f.gateway.Port(), req.DropID, f.store.Config().Token)
+	download, err := http.NewRequestWithContext(f.ctx, http.MethodGet, address, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.DefaultClient.Do(download)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(res.Body)
+	if err := errors.Join(err, res.Body.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != http.StatusOK || !bytes.Equal(body, []byte{1, 2}) {
+		t.Fatalf("drop download: status=%s body=%x", res.Status, body)
+	}
+	f.send(protocol.CommandAckMessage{RequestID: req.RequestID, OK: true})
+	f.dropWG.Wait()
+	res, err = http.DefaultClient.Do(download)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	equal(t, res.StatusCode, http.StatusNotFound)
 
 	f.invoke("settings-update", `{"fileDropEnabled":false}`)
 	equal(t, f.host.spec(window.ID).FileDropEnabled, false)
 	equal(t, f.host.spec(second.ID).FileDropEnabled, false)
+}
+
+func TestFileDropWithoutGatewayUsesBase64(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	window := protocol.GuestWindow{ID: 42, PID: 123, IsMain: true}
+	f.snapshot(window.PID, window)
+	f.openWindowForTest(window.ID, window.PID)
+	f.mu.Lock()
+	c := &Controller{
+		session:     f.session,
+		open:        map[uint32]openWindow{window.ID: f.open[window.ID]},
+		preferences: protocol.Preferences{FileDropEnabled: true},
+	}
+	f.mu.Unlock()
+	path := filepath.Join(t.TempDir(), "a.png")
+	if err := os.WriteFile(path, []byte{1, 2}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.windowCallbacks().OnFileDrop(window.ID, window.PID, []string{path})
+	t.Cleanup(func() {
+		_ = f.agent.Close()
+		c.dropWG.Wait()
+	})
+	req := expect[*protocol.DropFiles](f)
+	equal(t, req.DropID, "")
+	equal(t, req.Files, []protocol.DroppedFile{{Name: "a.png", DataBase64: "AQI="}})
+	f.send(protocol.CommandAckMessage{RequestID: req.RequestID, OK: true})
+	c.dropWG.Wait()
 }
 
 func TestMenuBarCommands(t *testing.T) {
@@ -192,6 +255,7 @@ func TestAutoHideVMWindowLifecycle(t *testing.T) {
 func TestShortcutLaunchAuthorizationAndPopOut(t *testing.T) {
 	f := newFixture(t)
 	url := fmt.Sprintf("http://127.0.0.1:%d/shortcut/launch", f.gateway.Port())
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 	post := func(token string) (int, error) {
 		req, err := http.NewRequestWithContext(f.ctx, http.MethodPost, url,
 			strings.NewReader("{\"bundleId\":\"com.apple.Safari\",\"path\":\"/Applications/Safari.app\",\"args\":[\"\",\"--option\",\"a b\"]}"))
@@ -201,10 +265,11 @@ func TestShortcutLaunchAuthorizationAndPopOut(t *testing.T) {
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			return 0, err
 		}
+		_, _ = io.Copy(io.Discard, resp.Body)
 		return resp.StatusCode, resp.Body.Close()
 	}
 	f.connect()

@@ -183,11 +183,13 @@ func (w *nativeWindow) emitMouse(pt winPoint, kind, button string, clicks, delta
 			Button: button, ClickCount: clicks, DeltaX: deltaX, DeltaY: deltaY,
 			Modifiers: w.currentModifiers().names(false),
 		}
-		callback := func() { cb(ev) }
-		if kind == "move" {
-			w.manager.enqueueCallback(callbackEntry{run: callback, windowID: ev.WindowID, kind: callbackMouseMove})
-		} else {
-			w.manager.notify(callback)
+		switch kind {
+		case "scroll":
+			w.manager.enqueueCallback(callbackEntry{windowID: ev.WindowID, kind: callbackMouseScroll, mouse: ev})
+		case "move":
+			w.manager.enqueueCallback(callbackEntry{run: func() { cb(ev) }, windowID: ev.WindowID, kind: callbackMouseMove})
+		default:
+			w.manager.notify(func() { cb(ev) })
 		}
 	}
 }

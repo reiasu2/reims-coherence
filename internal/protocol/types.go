@@ -79,7 +79,8 @@ type Preferences struct {
 
 type DroppedFile struct {
 	Name       string `json:"name"`
-	DataBase64 string `json:"dataBase64"`
+	Size       int64  `json:"size,omitempty"`
+	DataBase64 string `json:"dataBase64,omitempty"`
 }
 
 type MenuItem struct {

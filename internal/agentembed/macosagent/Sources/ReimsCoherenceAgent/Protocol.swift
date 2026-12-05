@@ -15,7 +15,8 @@ struct AgentFailure: LocalizedError {
 
 struct DroppedFile: Decodable, Sendable {
     let name: String
-    let dataBase64: String
+    let size: Int64?
+    let dataBase64: String?
 }
 
 struct GuestMenuItem: Encodable, Sendable {
@@ -41,8 +42,8 @@ struct GuestMenuItem: Encodable, Sendable {
     }
 }
 
-struct Command: Decodable {
-    private enum TargetPath: Decodable {
+struct Command: Decodable, Sendable {
+    private enum TargetPath: Decodable, Sendable {
         case application(String)
         case menu([Int])
 
@@ -58,7 +59,7 @@ struct Command: Decodable {
 
     private enum CodingKeys: String, CodingKey {
         case type, requestId, ts, includeIcons, bundleId, args, windowId, pid, followPopups, maxFps, format
-        case width, height, kind, x, y, button, clickCount, deltaX, deltaY, modifiers, vkCode, scanCode, extended, text, files
+        case width, height, kind, x, y, button, clickCount, deltaX, deltaY, modifiers, vkCode, scanCode, extended, text, files, dropId
         case targetPath = "path"
     }
 
@@ -81,14 +82,26 @@ struct Command: Decodable {
     let y: Double?
     let button: String?
     let clickCount: Int64?
-    let deltaX: Int32?
-    let deltaY: Int32?
+    private(set) var deltaX: Int32?
+    private(set) var deltaY: Int32?
     let modifiers: [String]?
     let vkCode: UInt32?
     let scanCode: UInt32?
     let extended: Bool?
     let text: String?
     let files: [DroppedFile]?
+    let dropId: String?
+
+    func mergingScroll(after previous: Command) -> Command? {
+        // Keep both events when their sum cannot fit in a Quartz wheel delta.
+        let (x, xOverflow) = (previous.deltaX ?? 0).addingReportingOverflow(deltaX ?? 0)
+        let (y, yOverflow) = (previous.deltaY ?? 0).addingReportingOverflow(deltaY ?? 0)
+        guard !xOverflow, !yOverflow else { return nil }
+        var merged = self
+        merged.deltaX = x
+        merged.deltaY = y
+        return merged
+    }
 
     var path: String? {
         guard case let .application(path)? = targetPath else { return nil }

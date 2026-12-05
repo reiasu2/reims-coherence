@@ -33,10 +33,17 @@ private final class CommandQueue: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         let entry = (command: command, enqueuedAt: DispatchTime.now())
-        if let tail = pending.last?.command, tail.windowId == command.windowId, tail.type == command.type,
-           command.type == "resize_window" || (command.type == "input_mouse" && command.kind == "move" && tail.kind == "move") {
-            pending[pending.count - 1] = entry
-            return true
+        if let tail = pending.last?.command, tail.windowId == command.windowId, tail.type == command.type {
+            if command.type == "resize_window" || (command.type == "input_mouse" && command.kind == "move" && tail.kind == "move") {
+                pending[pending.count - 1] = entry
+                return true
+            }
+            if command.type == "input_mouse", command.kind == "scroll", tail.kind == "scroll",
+               tail.pid == command.pid, (tail.modifiers ?? []) == (command.modifiers ?? []),
+               let merged = command.mergingScroll(after: tail) {
+                pending[pending.count - 1] = (merged, entry.enqueuedAt)
+                return true
+            }
         }
         guard pending.count < 256 else { return false }
         pending.append(entry)
@@ -78,6 +85,8 @@ final class AgentConnection {
     }()
 
     private let socket: URLSessionWebSocketTask
+    private let session: URLSession
+    private let dropURL: @Sendable (String, Int) -> URL?
     private let input = GuestInput()
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
@@ -86,14 +95,18 @@ final class AgentConnection {
     private var catalog: WindowCatalog?
     private var subscriptions: [UInt32: Subscription] = [:]
     private var lastSentCursor: String?
+    private var lastCursorCheckAt: UInt64 = 0
+    private var dropTasks: [UUID: Task<Void, Never>] = [:]
     private var subscriptionRevision = 0
     private var tracked: [UInt32: Int32] = [:]
     private var captures: [UInt32: WindowCapture] = [:]
     private var starting: [UInt32: Task<Void, Error>] = [:]
     private var retries: [UInt32: CaptureRetry] = [:]
 
-    init(socket: URLSessionWebSocketTask) {
+    init(socket: URLSessionWebSocketTask, session: URLSession, dropURL: @escaping @Sendable (String, Int) -> URL?) {
         self.socket = socket
+        self.session = session
+        self.dropURL = dropURL
     }
 
     func run() async throws {
@@ -118,8 +131,12 @@ final class AgentConnection {
 
     func shutdown() async {
         socket.cancel(with: .goingAway, reason: nil)
+        let drops = Array(dropTasks.values)
+        dropTasks.removeAll()
+        for task in drops { task.cancel() }
         let pending = Array(starting.values)
         for task in pending { task.cancel() }
+        for task in drops { await task.value }
         for task in pending { _ = await task.result }
         let active = Array(captures.values)
         captures.removeAll()
@@ -157,6 +174,7 @@ final class AgentConnection {
 
     private func sendCursorChange() async throws {
         guard !subscriptions.isEmpty else { return }
+        lastCursorCheckAt = DispatchTime.now().uptimeNanoseconds
         let name = currentCursorName()
         guard name != lastSentCursor else { return }
         lastSentCursor = name
@@ -211,7 +229,10 @@ final class AgentConnection {
                                     message: error.localizedDescription)
         }
         guard let response else {
-            if command.type == "input_mouse" { try await sendCursorChange() }
+            if command.type == "input_mouse", command.kind != "scroll",
+               DispatchTime.now().uptimeNanoseconds - lastCursorCheckAt >= 60_000_000 {
+                try await sendCursorChange()
+            }
             return
         }
         try await send(response)
@@ -271,7 +292,33 @@ final class AgentConnection {
             tracked.removeValue(forKey: id)
             retries.removeValue(forKey: id)
             input.discardWindow(id)
-        case "focus_window", "resize_window", "close_window", "input_mouse", "input_key", "input_text", "drop_files":
+        case "drop_files":
+            guard permissions.accessibility else {
+                throw AgentFailure("permission_required", "Grant Accessibility permission to control windows and send input.")
+            }
+            let requestID = try command.require(command.requestId, "requestId")
+            let files = try command.require(command.files, "files")
+            guard (1...10).contains(files.count) else {
+                throw AgentFailure("invalid_request", "drop_files requires between 1 and 10 files.")
+            }
+            let window = try requestedWindow(command, refresh: true)
+            let taskID = UUID()
+            dropTasks[taskID] = Task {
+                defer { dropTasks.removeValue(forKey: taskID) }
+                let response: any Encodable
+                do {
+                    try await input.dropFiles(files, dropID: command.dropId, window: window, session: session, dropURL: dropURL)
+                    response = CommandAckMessage(requestId: requestID, windowId: window.id)
+                } catch {
+                    let code = (error as? AgentFailure)?.code ?? "operation_failed"
+                    response = AgentMessage(type: "error", requestId: requestID, windowId: window.id, code: code,
+                                            message: error.localizedDescription)
+                }
+                guard !Task.isCancelled else { return }
+                do { try await send(response) }
+                catch { logAgentError("Could not report file drop result: \(error.localizedDescription)") }
+            }
+        case "focus_window", "resize_window", "close_window", "input_mouse", "input_key", "input_text":
             guard permissions.accessibility else {
                 throw AgentFailure("permission_required", "Grant Accessibility permission to control windows and send input.")
             }
@@ -292,6 +339,8 @@ final class AgentConnection {
             case "input_mouse":
                 if command.kind == "down" {
                     try? await input.focus(window, confirmKeyboardFocus: false)
+                } else if command.kind == "scroll", !input.isWindowReadyForScroll(window) {
+                    try? await input.focus(window, confirmKeyboardFocus: false)
                 }
                 try input.mouse(command, window: window)
             case "input_key":
@@ -301,10 +350,6 @@ final class AgentConnection {
                 let value = try command.require(command.text, "text")
                 try await input.focus(window)
                 try input.text(value)
-            case "drop_files":
-                let requestID = try command.require(command.requestId, "requestId")
-                try await input.dropFiles(command.require(command.files, "files"), window: window)
-                return CommandAckMessage(requestId: requestID, windowId: window.id)
             default: break
             }
         case "request_permissions":

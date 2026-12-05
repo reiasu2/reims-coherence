@@ -9,41 +9,108 @@ import Foundation
 final class GuestInput {
     private let source = CGEventSource(stateID: .hidSystemState)
     private var buttonsDown: [UInt32: Set<String>] = [:]
+    private var lastMouseLocation: CGPoint?
+    private var lastFocusedWindowID: UInt32?
+    private static let shellOwnerNames: Set<String> = ["Window Server", "Dock", "Control Center", "Notification Center"]
+    private static let shellBundleIDs: Set<String> = [
+        "com.apple.dock", "com.apple.controlcenter", "com.apple.notificationcenterui",
+        "com.apple.windowmanager", "com.apple.wallpaper.agent",
+    ]
 
     func discardWindow(_ id: UInt32) {
         buttonsDown.removeValue(forKey: id)
+        if lastFocusedWindowID == id { lastFocusedWindowID = nil }
+    }
+
+    private func isFrontmostApp(pid: Int32) -> Bool {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+            || NSRunningApplication(processIdentifier: pid)?.isActive == true
+    }
+
+    private func isWindowUnoccluded(_ window: GuestWindow) -> Bool {
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return false }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        for entry in windows {
+            if entry[kCGWindowNumber as String] as? UInt32 == window.id { return true }
+            guard entry[kCGWindowLayer as String] as? Int32 == 0,
+                  let alpha = entry[kCGWindowAlpha as String] as? Double, alpha > 0,
+                  let pid = entry[kCGWindowOwnerPID as String] as? Int32, pid != ownPID,
+                  let rect = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: rect as CFDictionary),
+                  bounds.width >= 120, bounds.height >= 80,
+                  !bounds.intersection(window.bounds).isEmpty,
+                  !Self.shellOwnerNames.contains(entry[kCGWindowOwnerName as String] as? String ?? "")
+            else { continue }
+            if let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier?.lowercased(),
+               Self.shellBundleIDs.contains(bundleID) { continue }
+            return false
+        }
+        return false
+    }
+
+    func isWindowReadyForScroll(_ window: GuestWindow) -> Bool {
+        lastFocusedWindowID == window.id && isFrontmostApp(pid: window.pid) && isWindowUnoccluded(window)
     }
 
     func focus(_ window: GuestWindow, confirmKeyboardFocus: Bool = true) async throws {
+        if isWindowReadyForScroll(window) { return }
         guard let app = NSRunningApplication(processIdentifier: window.pid) else {
             throw AgentFailure("focus_failed", "Could not activate the application for window \(window.id).")
         }
-        let wasActive = app.isActive
-        guard wasActive || app.activate(options: [.activateIgnoringOtherApps]) else {
-            throw AgentFailure("focus_failed", "Could not activate the application for window \(window.id).")
+        lastFocusedWindowID = nil
+        if !isFrontmostApp(pid: window.pid) {
+            _ = app.activate(options: [.activateIgnoringOtherApps])
         }
         do {
             try await WindowAccessibility.control(window) { element in
-                let application = AXUIElementCreateApplication(window.pid)
-                AXUIElementSetMessagingTimeout(application, 0.1)
-                if (confirmKeyboardFocus || wasActive) && isFocused(element, in: application) { return }
+                _ = AXUIElementSetAttributeValue(element, kAXMainAttribute as CFString, kCFBooleanTrue)
                 let raised = AXUIElementPerformAction(element, kAXRaiseAction as CFString)
-                guard confirmKeyboardFocus else { return }
-                try check(raised, operation: "raise", window: window)
-                guard isFocused(element, in: application) else {
-                    throw AgentFailure("focus_failed", "Accessibility did not confirm keyboard focus.")
-                }
+                if confirmKeyboardFocus { try check(raised, operation: "raise", window: window) }
             }
-        } catch let error as AgentFailure where error.code == "window_control_unavailable" {
-            if !confirmKeyboardFocus { return }
-            if await WindowAccessibility.permitsFocusWithoutWindow(window) { return }
-            throw AgentFailure("focus_failed", "Could not focus window \(window.id): \(error.localizedDescription)")
         } catch {
-            throw AgentFailure("focus_failed", "Could not focus window \(window.id): \(error.localizedDescription)")
+            if confirmKeyboardFocus {
+                logAgentError("Could not raise window \(window.id) through Accessibility: \(error.localizedDescription)")
+            }
         }
-        guard app.isActive else {
+        let deadline = (DispatchTime.now() + .milliseconds(200)).uptimeNanoseconds
+        while true {
+            try Task.checkCancellation()
+            if isFrontmostApp(pid: window.pid) && isWindowUnoccluded(window) {
+                lastFocusedWindowID = window.id
+                return
+            }
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline else { break }
+            try await Task.sleep(nanoseconds: min(10_000_000, deadline - now))
+        }
+        guard isFrontmostApp(pid: window.pid) else {
             throw AgentFailure("focus_failed", "The application for window \(window.id) is not active.")
         }
+        guard confirmKeyboardFocus else { return }
+
+        var confirmed = isWindowUnoccluded(window)
+        if !confirmed {
+            do {
+                try await WindowAccessibility.control(window) { element in
+                    let application = AXUIElementCreateApplication(window.pid)
+                    AXUIElementSetMessagingTimeout(application, 0.1)
+                    guard isFocused(element, in: application) else {
+                        throw AgentFailure("focus_failed", "Accessibility did not confirm keyboard focus.")
+                    }
+                }
+                confirmed = true
+            } catch let error as AgentFailure where error.code == "window_control_unavailable" {
+                confirmed = await WindowAccessibility.permitsFocusWithoutWindow(window)
+            } catch {
+                confirmed = false
+            }
+        }
+        try Task.checkCancellation()
+        guard isFrontmostApp(pid: window.pid), confirmed || isWindowUnoccluded(window) else {
+            throw AgentFailure("focus_failed", "Could not confirm keyboard focus for window \(window.id).")
+        }
+        lastFocusedWindowID = window.id
     }
 
     func resize(_ window: GuestWindow, width: Double, height: Double) async throws {
@@ -151,11 +218,14 @@ final class GuestInput {
                 buttonsDown[window.id]?.remove(button)
             }
         }
-        if kind == "down" || kind == "scroll" {
+        if kind == "down" || (kind == "scroll" && (lastMouseLocation.map {
+            hypot(location.x - $0.x, location.y - $0.y) > 1.0
+        } ?? true)) {
             CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: location, mouseButton: .left)?
                 .post(tap: .cghidEventTap)
         }
         event.post(tap: .cghidEventTap)
+        lastMouseLocation = location
     }
 
     func key(_ command: Command) throws {
@@ -187,32 +257,29 @@ final class GuestInput {
         event.post(tap: .cghidEventTap)
     }
 
-    func dropFiles(_ files: [DroppedFile], window: GuestWindow) async throws {
-        guard (1...10).contains(files.count) else {
-            throw AgentFailure("invalid_request", "drop_files requires between 1 and 10 files.")
-        }
+    func dropFiles(_ files: [DroppedFile], dropID: String?, window: GuestWindow, session: URLSession,
+                   dropURL: @Sendable (String, Int) -> URL?) async throws {
         guard let source,
               let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false) else {
             throw AgentFailure("input_failed", "Could not create paste keyboard events.")
         }
-        let urls = try await Task.detached(priority: .userInitiated) {
-            try Self.saveDroppedFiles(files)
-        }.value
+        let urls = try await Self.saveDroppedFiles(files, dropID: dropID, session: session, dropURL: dropURL)
+        try Task.checkCancellation()
+        try await focus(window, confirmKeyboardFocus: false)
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         guard pasteboard.writeObjects(urls as [NSURL]) else {
             throw AgentFailure("drop_failed", "Could not add dropped files to the pasteboard.")
         }
-        try? await focus(window, confirmKeyboardFocus: false)
-        try await Task.sleep(nanoseconds: 40_000_000)
         down.flags = .maskCommand
         up.flags = .maskCommand
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
     }
 
-    nonisolated private static func saveDroppedFiles(_ files: [DroppedFile]) throws -> [URL] {
+    nonisolated private static func saveDroppedFiles(_ files: [DroppedFile], dropID: String?, session: URLSession,
+                                                     dropURL: @Sendable (String, Int) -> URL?) async throws -> [URL] {
         let fileManager = FileManager.default
         let directory = fileManager.homeDirectoryForCurrentUser
             .appendingPathComponent("Downloads/ReimsCoherenceDrop", isDirectory: true)
@@ -226,10 +293,22 @@ final class GuestInput {
                 }
             }
         }
-        for file in files {
-            guard let data = Data(base64Encoded: file.dataBase64), data.count <= 32 * 1024 * 1024 else {
-                throw AgentFailure("invalid_request", "Each dropped file must be valid Base64 and at most 32 MiB.")
+        let maxSize = 32 * 1024 * 1024
+        for (index, file) in files.enumerated() {
+            try Task.checkCancellation()
+            let download: URL?
+            if let dropID, !dropID.isEmpty {
+                guard let url = dropURL(dropID, index) else {
+                    throw AgentFailure("invalid_request", "Could not construct the dropped file URL.")
+                }
+                download = try await downloadDroppedFile(from: url, session: session, maxSize: maxSize)
+            } else {
+                download = nil
             }
+            defer {
+                if let download { try? fileManager.removeItem(at: download) }
+            }
+            try Task.checkCancellation()
             let component = ["", ".", ".."].contains(file.name) ? "file" : URL(fileURLWithPath: file.name).lastPathComponent
             let cleaned = component.replacingOccurrences(of: "/", with: "file")
                 .replacingOccurrences(of: ":", with: "file").replacingOccurrences(of: "\0", with: "file")
@@ -243,7 +322,24 @@ final class GuestInput {
                 if descriptor >= 0 {
                     urls.append(url)
                     let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-                    try handle.write(contentsOf: data)
+                    if let download {
+                        // The exclusive open reserves the name before replacing it with the download.
+                        if rename(download.path, url.path) != 0 {
+                            let error = errno
+                            guard error == EXDEV else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(error)) }
+                            let source = try FileHandle(forReadingFrom: download)
+                            while let chunk = try source.read(upToCount: 64 * 1024), !chunk.isEmpty {
+                                try Task.checkCancellation()
+                                try handle.write(contentsOf: chunk)
+                            }
+                            try source.close()
+                        }
+                    } else {
+                        guard let base64 = file.dataBase64, let data = Data(base64Encoded: base64), data.count <= maxSize else {
+                            throw AgentFailure("invalid_request", "Each dropped file must be valid Base64 and at most 32 MiB.")
+                        }
+                        try handle.write(contentsOf: data)
+                    }
                     try handle.close()
                     break
                 }
@@ -255,6 +351,23 @@ final class GuestInput {
         }
         complete = true
         return urls
+    }
+
+    nonisolated private static func downloadDroppedFile(from url: URL, session: URLSession, maxSize: Int) async throws -> URL {
+        let (download, response) = try await session.download(from: url)
+        do {
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                throw AgentFailure("drop_failed", "The gateway did not return HTTP 200 for the dropped file.")
+            }
+            let size = try download.resourceValues(forKeys: [.fileSizeKey]).fileSize
+            guard let size, size <= maxSize else {
+                throw AgentFailure("invalid_request", "Each dropped file must be at most 32 MiB.")
+            }
+            return download
+        } catch {
+            try? FileManager.default.removeItem(at: download)
+            throw error
+        }
     }
 
     func text(_ value: String) throws {

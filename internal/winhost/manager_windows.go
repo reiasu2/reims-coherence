@@ -29,14 +29,17 @@ type callbackKind uint8
 const (
 	callbackCritical callbackKind = iota
 	callbackMouseMove
+	callbackMouseScroll
 	callbackResize
 	maxPendingCallbacks = 256
 )
 
 type callbackEntry struct {
-	run      func()
-	windowID uint32
-	kind     callbackKind
+	run                func()
+	windowID           uint32
+	kind               callbackKind
+	mouse              protocol.MouseEvent
+	scrollMergeBlocked bool
 }
 
 type windowsManager struct {
@@ -234,19 +237,31 @@ func (m *windowsManager) enqueueCallback(callback callbackEntry) {
 	defer m.callbackCond.L.Unlock()
 	if last := len(m.callbackQueue) - 1; last >= 0 && callback.kind != callbackCritical &&
 		m.callbackQueue[last].kind == callback.kind && m.callbackQueue[last].windowID == callback.windowID {
-		m.callbackQueue[last] = callback
-		return
+		tail := &m.callbackQueue[last]
+		if callback.kind != callbackMouseScroll {
+			*tail = callback
+			return
+		}
+		if !tail.scrollMergeBlocked && tail.mouse.PID == callback.mouse.PID &&
+			slices.Equal(tail.mouse.Modifiers, callback.mouse.Modifiers) {
+			tail.mouse.DeltaX += callback.mouse.DeltaX
+			tail.mouse.DeltaY += callback.mouse.DeltaY
+			tail.mouse.X, tail.mouse.Y = callback.mouse.X, callback.mouse.Y
+			return
+		}
 	}
 	if len(m.callbackQueue) >= maxPendingCallbacks {
 		oldest := slices.IndexFunc(m.callbackQueue, func(entry callbackEntry) bool {
-			return entry.kind != callbackCritical
+			return entry.kind == callbackMouseMove || entry.kind == callbackResize
 		})
 		if oldest >= 0 {
 			m.callbackQueue = slices.Delete(m.callbackQueue, oldest, oldest+1)
-		} else if callback.kind != callbackCritical {
+		} else if callback.kind == callbackMouseMove || callback.kind == callbackResize {
+			// A discarded callback still separates the scrolls on either side.
+			m.callbackQueue[len(m.callbackQueue)-1].scrollMergeBlocked = true
 			return
 		}
-		// Critical-only bursts may exceed the cap. Blocking the UI thread here
+		// Critical and scroll bursts may exceed the cap. Blocking the UI thread here
 		// can deadlock a callback that is waiting for the UI thread.
 	}
 	m.callbackQueue = append(m.callbackQueue, callback)
@@ -267,7 +282,11 @@ func (m *windowsManager) runCallbacks() {
 		m.callbackQueue[0] = callbackEntry{}
 		m.callbackQueue = m.callbackQueue[1:]
 		m.callbackCond.L.Unlock()
-		callback.run()
+		if callback.kind == callbackMouseScroll {
+			m.cb.OnMouse(callback.mouse)
+		} else {
+			callback.run()
+		}
 	}
 }
 

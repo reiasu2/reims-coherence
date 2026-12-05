@@ -838,6 +838,53 @@ func TestWindowsCallbackQueue(t *testing.T) {
 	}
 }
 
+func TestWindowsScrollCallbacksAccumulateInOrder(t *testing.T) {
+	var got []protocol.MouseEvent
+	m := &windowsManager{
+		cb:             Callbacks{OnMouse: func(ev protocol.MouseEvent) { got = append(got, ev) }},
+		callbackCond:   sync.NewCond(&sync.Mutex{}),
+		callbacksEnded: true,
+	}
+	scroll := func(ev protocol.MouseEvent) {
+		m.enqueueCallback(callbackEntry{windowID: ev.WindowID, kind: callbackMouseScroll, mouse: ev})
+	}
+	first := protocol.MouseEvent{Kind: "scroll", WindowID: 1, X: 3, Y: 5, DeltaX: 120, DeltaY: -240}
+	second := protocol.MouseEvent{Kind: "scroll", WindowID: 1, X: 7, Y: 9, DeltaX: -40, DeltaY: 120, Modifiers: []string{}}
+	modified := protocol.MouseEvent{Kind: "scroll", WindowID: 1, DeltaY: 120, Modifiers: []string{"shift"}}
+	otherWindow := protocol.MouseEvent{Kind: "scroll", WindowID: 2, DeltaY: -120, Modifiers: []string{"shift"}}
+	click := protocol.MouseEvent{Kind: "down", WindowID: 2}
+	move := protocol.MouseEvent{Kind: "move", WindowID: 2}
+	scroll(first)
+	scroll(second)
+	scroll(modified)
+	scroll(otherWindow)
+	m.notify(func() { m.cb.OnMouse(click) })
+	scroll(otherWindow)
+	m.enqueueCallback(callbackEntry{windowID: move.WindowID, kind: callbackMouseMove, run: func() { m.cb.OnMouse(move) }})
+	scroll(otherWindow)
+	if count := len(m.callbackQueue); count != 7 {
+		t.Fatalf("queued callbacks = %d, want 7", count)
+	}
+	m.runCallbacks()
+	merged := protocol.MouseEvent{Kind: "scroll", WindowID: 1, X: 7, Y: 9, DeltaX: 80, DeltaY: -120}
+	want := []protocol.MouseEvent{merged, modified, otherWindow, click, otherWindow, move, otherWindow}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("delivered callbacks = %+v, want %+v", got, want)
+	}
+
+	got = nil
+	for range maxPendingCallbacks - 1 {
+		m.notify(func() {})
+	}
+	scroll(otherWindow)
+	m.enqueueCallback(callbackEntry{windowID: move.WindowID, kind: callbackMouseMove, run: func() { m.cb.OnMouse(move) }})
+	scroll(otherWindow)
+	m.runCallbacks()
+	if want := []protocol.MouseEvent{otherWindow, otherWindow}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("scrolls under queue pressure = %+v, want %+v", got, want)
+	}
+}
+
 func TestWindowsInputMessages(t *testing.T) {
 	type inputEvent struct {
 		mouse protocol.MouseEvent

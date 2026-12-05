@@ -77,6 +77,7 @@ type DropFiles struct {
 	RequestID string        `json:"requestId"`
 	WindowID  uint32        `json:"windowId"`
 	PID       int32         `json:"pid"`
+	DropID    string        `json:"dropId,omitempty"`
 	Files     []DroppedFile `json:"files"`
 }
 

@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,8 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -25,6 +28,12 @@ import (
 const HostForGuest = "10.0.2.2"
 
 const defaultBindRetryTimeout = 7 * time.Second
+
+const (
+	maxDropFiles        = 10
+	maxDropBytes        = 32 << 20
+	dropTransferTimeout = 60 * time.Second
+)
 
 const wsaAddressInUse = syscall.Errno(10048)
 
@@ -60,12 +69,18 @@ type Gateway struct {
 	lifecycle sync.Mutex
 	closing   bool
 	handlers  sync.WaitGroup
+	drops     map[string]registeredDrop // Guarded by lifecycle.
 	closeOnce sync.Once
 	closeErr  error
 
 	// Session transitions and callbacks are ordered, including across replacements.
 	events  sync.Mutex
 	current *Session
+}
+
+type registeredDrop struct {
+	paths []string
+	timer *time.Timer
 }
 
 type connectionKey struct{}
@@ -89,7 +104,7 @@ func StartWithOptions(ctx context.Context, opts Options, cb Callbacks) (*Gateway
 	if opts.Host == "" {
 		opts.Host = HostForGuest
 	}
-	g := &Gateway{port: opts.Port, done: make(chan struct{}), cb: cb}
+	g := &Gateway{port: opts.Port, done: make(chan struct{}), cb: cb, drops: make(map[string]registeredDrop)}
 	authenticated := func(token string) bool {
 		return token != "" && subtle.ConstantTimeCompare([]byte(token), []byte(opts.Token)) == 1
 	}
@@ -121,6 +136,7 @@ func StartWithOptions(ctx context.Context, opts Options, cb Callbacks) (*Gateway
 			log.Printf("write Coherence agent bundle: %v", err)
 		}
 	}))
+	mux.HandleFunc("GET /agent/drop/{dropId}/{index}", requireQueryToken(g.serveDrop))
 	mux.HandleFunc("GET /ws", func(w http.ResponseWriter, r *http.Request) {
 		scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
 		if !authenticated(r.URL.Query().Get("token")) &&
@@ -195,6 +211,83 @@ func listenGateway(ctx context.Context, address string) (net.Listener, error) {
 }
 
 func (g *Gateway) Port() int { return g.port }
+
+func (g *Gateway) RegisterDrop(paths []string) (dropID string, files []protocol.DroppedFile, cleanup func(), err error) {
+	paths = paths[:min(len(paths), maxDropFiles)]
+	valid := make([]string, 0, len(paths))
+	files = make([]protocol.DroppedFile, 0, len(paths))
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		switch {
+		case err != nil:
+			log.Printf("skip Coherence dropped file: %v", err)
+		case !info.Mode().IsRegular():
+			log.Printf("skip Coherence dropped path %q: not a regular file", path)
+		case info.Size() > maxDropBytes:
+			log.Printf("skip Coherence dropped file %q: exceeds 32 MiB", path)
+		default:
+			valid = append(valid, path)
+			files = append(files, protocol.DroppedFile{Name: filepath.Base(path), Size: info.Size()})
+		}
+	}
+	if len(files) == 0 {
+		return "", files, nil, nil
+	}
+
+	dropID = rand.Text()
+	cleanup = func() {
+		g.lifecycle.Lock()
+		defer g.lifecycle.Unlock()
+		if drop, ok := g.drops[dropID]; ok {
+			drop.timer.Stop()
+			delete(g.drops, dropID)
+		}
+	}
+	g.lifecycle.Lock()
+	defer g.lifecycle.Unlock()
+	if g.closing {
+		return "", nil, nil, http.ErrServerClosed
+	}
+	g.drops[dropID] = registeredDrop{paths: valid, timer: time.AfterFunc(dropTransferTimeout, cleanup)}
+	return dropID, files, cleanup, nil
+}
+
+func (g *Gateway) serveDrop(w http.ResponseWriter, r *http.Request) {
+	index, err := strconv.ParseUint(r.PathValue("index"), 10, 64)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	g.lifecycle.Lock()
+	drop := g.drops[r.PathValue("dropId")]
+	g.lifecycle.Unlock()
+	if index >= uint64(len(drop.paths)) {
+		http.NotFound(w, r)
+		return
+	}
+
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(dropTransferTimeout)); err != nil {
+		log.Printf("set Coherence drop download deadline: %v", err)
+		http.Error(w, "could not set drop download deadline", http.StatusInternalServerError)
+		return
+	}
+	file, err := os.Open(drop.paths[index])
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxDropBytes {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+	if _, err := io.Copy(w, io.LimitReader(file, info.Size())); err != nil {
+		log.Printf("stream Coherence dropped file: %v", err)
+	}
+}
 
 func (g *Gateway) serveSession(w http.ResponseWriter, r *http.Request) {
 	g.lifecycle.Lock()
@@ -301,6 +394,10 @@ func (g *Gateway) Close() error {
 	g.closeOnce.Do(func() {
 		g.lifecycle.Lock()
 		g.closing = true
+		for _, drop := range g.drops {
+			drop.timer.Stop()
+		}
+		clear(g.drops)
 		g.lifecycle.Unlock()
 
 		g.events.Lock()

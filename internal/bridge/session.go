@@ -258,9 +258,13 @@ func (s *Session) CloseWindow(ctx context.Context, windowID uint32, pid int32) (
 	return s.command(ctx, id, protocol.CloseWindow{RequestID: id, WindowID: windowID, PID: pid}, requestTimeout, writeTimeout)
 }
 
-func (s *Session) DropFiles(ctx context.Context, windowID uint32, pid int32, files []protocol.DroppedFile) (*protocol.CommandAckMessage, error) {
+func (s *Session) DropFiles(ctx context.Context, windowID uint32, pid int32, dropID string, files []protocol.DroppedFile) (*protocol.CommandAckMessage, error) {
 	id := s.requestID()
-	return s.command(ctx, id, protocol.DropFiles{RequestID: id, WindowID: windowID, PID: pid, Files: files}, dropFilesTimeout, dropFilesTimeout)
+	msg := protocol.DropFiles{RequestID: id, WindowID: windowID, PID: pid, DropID: dropID, Files: files}
+	if dropID != "" {
+		return s.command(ctx, id, msg, dropTransferTimeout, writeTimeout)
+	}
+	return s.command(ctx, id, msg, dropFilesTimeout, dropFilesTimeout)
 }
 
 func (s *Session) PressMenuItem(ctx context.Context, pid int32, path []int) (*protocol.CommandAckMessage, error) {

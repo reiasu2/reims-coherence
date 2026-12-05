@@ -10,6 +10,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +23,81 @@ import (
 )
 
 const testToken = "test-gateway-token"
+
+func TestDropDownload(t *testing.T) {
+	g, ctx := testGateway(t, Callbacks{})
+	dir := t.TempDir()
+	path := filepath.Join(dir, "binary.dat")
+	data := []byte{0, 1, 0xff, '\n'}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oversized := filepath.Join(dir, "oversized.dat")
+	file, err := os.Create(oversized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(file.Truncate(maxDropBytes+1), file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	invalid := []string{dir, oversized, filepath.Join(dir, "missing")}
+	if id, files, cleanup, err := g.RegisterDrop(invalid); err != nil || id != "" || len(files) != 0 || cleanup != nil {
+		t.Fatalf("invalid-only registration: id=%q files=%v cleanup=%t err=%v", id, files, cleanup != nil, err)
+	}
+	id, files, cleanup, err := g.RegisterDrop(append(invalid, path))
+	if err != nil || id == "" || !reflect.DeepEqual(files, []protocol.DroppedFile{{Name: "binary.dat", Size: int64(len(data))}}) {
+		t.Fatalf("register drop: id=%q files=%v err=%v", id, files, err)
+	}
+	defer cleanup()
+	get := func(path, token string, wantStatus int) (*http.Response, []byte) {
+		t.Helper()
+		address := fmt.Sprintf("http://127.0.0.1:%d/agent/drop/%s?token=%s", g.Port(), path, token)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(res.Body)
+		if err := errors.Join(err, res.Body.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if res.StatusCode != wantStatus {
+			t.Fatalf("GET /agent/drop/%s: status = %d, want %d", path, res.StatusCode, wantStatus)
+		}
+		return res, body
+	}
+	get(id+"/0", "", http.StatusUnauthorized)
+	get(id+"/0", "wrong", http.StatusUnauthorized)
+	res, body := get(id+"/0", testToken, http.StatusOK)
+	if res.Header.Get("Content-Type") != "application/octet-stream" || res.ContentLength != int64(len(data)) || !bytes.Equal(body, data) {
+		t.Fatalf("unexpected download: headers=%v data=%x", res.Header, body)
+	}
+	for _, path := range []string{"unknown/0", id + "/1", id + "/-1", id + "/abc"} {
+		get(path, testToken, http.StatusNotFound)
+	}
+	cleanup()
+	cleanup()
+	get(id+"/0", testToken, http.StatusNotFound)
+
+	changedID, _, changedCleanup, err := g.RegisterDrop([]string{path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer changedCleanup()
+	if err := os.Truncate(path, maxDropBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	get(changedID+"/0", testToken, http.StatusNotFound)
+	if err := g.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(g.drops) != 0 {
+		t.Fatal("gateway closed with registered drops")
+	}
+}
 
 func testGateway(t *testing.T, cb Callbacks) (*Gateway, context.Context) {
 	t.Helper()
