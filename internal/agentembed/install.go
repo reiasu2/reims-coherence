@@ -9,6 +9,8 @@ import (
 	"strings"
 )
 
+const AgentVersion = "0.1.15"
+
 type InstallOptions struct {
 	Host   string
 	Port   int
@@ -86,8 +88,8 @@ cat > "$work/Info.plist" <<'REIMS_INFO'
     <key>CFBundleDisplayName</key><string>Reims Coherence Agent</string>
     <key>CFBundleExecutable</key><string>ReimsCoherenceAgent</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.14</string>
-    <key>CFBundleVersion</key><string>15</string>
+    <key>CFBundleShortVersionString</key><string>` + AgentVersion + `</string>
+    <key>CFBundleVersion</key><string>16</string>
     <key>LSMinimumSystemVersion</key><string>12.3</string>
     <key>LSUIElement</key><true/>
     <key>NSScreenCaptureUsageDescription</key><string>Reims Coherence Agent captures individual macOS application windows to display them on Windows.</string>

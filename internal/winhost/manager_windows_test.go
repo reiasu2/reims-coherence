@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"os/exec"
 	"reflect"
 	"slices"
 	"sync"
@@ -18,6 +20,42 @@ import (
 
 	"github.com/reiasu2/reims-coherence/internal/protocol"
 )
+
+func TestWindowsFirstWindowVisibleAfterHiddenStartup(t *testing.T) {
+	const childEnv = "REIMS_TEST_HIDDEN_STARTUP_CHILD"
+	if os.Getenv(childEnv) != "1" {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(exe, "-test.run=^TestWindowsFirstWindowVisibleAfterHiddenStartup$")
+		cmd.Env = append(os.Environ(), childEnv+"=1")
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("hidden-startup subprocess: %v\n%s", err, output)
+		}
+		return
+	}
+
+	m := NewManager(Callbacks{}).(*windowsManager)
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	spec := WindowSpec{WindowID: 1, Title: "Coherence hidden startup test", Width: 260, Height: 180}
+	if err := m.OpenWindow(spec); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.submit(func() error {
+		if visible, _, _ := isWindowVisible.Call(m.open[spec.WindowID].hwnd); visible == 0 {
+			return errors.New("first window is hidden after OpenWindow")
+		}
+		return nil
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestWindowsAppUserModelIDAndDWM(t *testing.T) {
 	m := NewManager(Callbacks{}).(*windowsManager)
@@ -340,7 +378,7 @@ func TestWindowsManagerLifecycle(t *testing.T) {
 	if err := m.submit(func() error {
 		w := m.open[1]
 		for range 2 {
-			if err := w.placeClient(false, true, false, false, w.toPixels(310), w.toPixels(190)); err != nil {
+			if err := w.placeClient(false, true, false, false, w.toPixels(310), w.toPixels(190), false); err != nil {
 				return err
 			}
 		}
@@ -416,6 +454,63 @@ func TestWindowsManagerLifecycle(t *testing.T) {
 	}
 }
 
+func TestClampRectToWorkArea(t *testing.T) {
+	work := winRect{left: -1000, top: 40, right: 0, bottom: 740}
+	for _, tc := range []struct {
+		name                              string
+		work                              winRect
+		x, y, width, height, wantX, wantY int
+	}{
+		{"right edge", work, -40, 200, 200, 150, -200, 200},
+		{"bottom edge", work, -400, 700, 200, 150, -400, 590},
+		{"left and top edges", work, -1200, 0, 200, 150, -1000, 40},
+		{"oversized", work, -600, 500, 1001, 701, -1000, 40},
+		{"exact fit", work, -600, 500, 1000, 700, -1000, 40},
+		{"fits", work, -600, 500, 200, 150, -600, 500},
+		{"empty work area", winRect{bottom: 740}, -600, 500, 200, 150, -600, 500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x, y := clampRectToWorkArea(tc.x, tc.y, tc.width, tc.height, tc.work)
+			if x != tc.wantX || y != tc.wantY {
+				t.Fatalf("position = (%d, %d), want (%d, %d)", x, y, tc.wantX, tc.wantY)
+			}
+		})
+	}
+}
+
+func TestWindowsInitialPositionUsesWorkArea(t *testing.T) {
+	work := monitorWorkAreaAt(0, 0, 0)
+	if work.width() <= 0 || work.height() <= 0 {
+		t.Fatalf("invalid work area: %+v", work)
+	}
+	m := NewManager(Callbacks{}).(*windowsManager)
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	spec := WindowSpec{
+		WindowID: 1, HasPosition: true, X: int(work.right) - 1, Y: int(work.bottom) - 1,
+		Width: 250, Height: 180,
+	}
+	if err := m.OpenWindow(spec); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.submit(func() error {
+		w := m.open[spec.WindowID]
+		var rect winRect
+		if ok, _, err := getWindowRect.Call(w.hwnd, uintptr(unsafe.Pointer(&rect))); ok == 0 {
+			return err
+		}
+		if rect.right != work.right || rect.bottom != work.bottom || rect.left < work.left || rect.top < work.top {
+			return fmt.Errorf("window bounds %+v do not fit the bottom right of work area %+v", rect, work)
+		}
+		return nil
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestWindowsOwnedPopups(t *testing.T) {
 	m := NewManager(Callbacks{}).(*windowsManager)
 	t.Cleanup(func() {
@@ -479,6 +574,7 @@ func TestWindowsOwnedPopups(t *testing.T) {
 				if ok, _, err := getWindowRect.Call(popup.hwnd, uintptr(unsafe.Pointer(&rect))); ok == 0 {
 					return err
 				}
+				x, y = clampRectToWorkArea(x, y, rect.width(), rect.height(), monitorWorkAreaAt(x, y, hwnd))
 				if int(rect.left) != x || int(rect.top) != y {
 					return fmt.Errorf("popup %d position = (%d, %d), want (%d, %d)", id, rect.left, rect.top, x, y)
 				}
@@ -521,7 +617,8 @@ func TestWindowsOwnedPopups(t *testing.T) {
 		}
 		popup := m.open[3]
 		spec := popup.spec
-		spec.OffsetY++
+		work := monitorWorkAreaAt(0, 0, first.hwnd)
+		spec.OffsetX, spec.OffsetY = work.width(), work.height()
 		if err := popup.update(spec); err != nil {
 			return err
 		}

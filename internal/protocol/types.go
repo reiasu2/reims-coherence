@@ -83,6 +83,13 @@ type DroppedFile struct {
 	DataBase64 string `json:"dataBase64,omitempty"`
 }
 
+type DropNotice struct {
+	Code         string `json:"code"`
+	Message      string `json:"message"`
+	SkippedCount int    `json:"skippedCount,omitempty"`
+	TS           int64  `json:"ts"`
+}
+
 type MenuItem struct {
 	Title     string     `json:"title"`
 	Enabled   bool       `json:"enabled"`

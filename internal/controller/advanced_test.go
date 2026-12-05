@@ -8,14 +8,18 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/reiasu2/reims-coherence/internal/agentembed"
 	"github.com/reiasu2/reims-coherence/internal/protocol"
 )
 
 func TestFileDropPreferenceAndTransfer(t *testing.T) {
 	f := newFixture(t)
+	equal(t, f.invoke("status", "{}")["expectedAgentVersion"], agentembed.AgentVersion)
 	f.connect()
 	window := protocol.GuestWindow{ID: 42, PID: 123, IsMain: true}
 	second := protocol.GuestWindow{ID: 43, PID: 123}
@@ -95,12 +99,55 @@ func TestFileDropPreferenceAndTransfer(t *testing.T) {
 	}
 	f.send(protocol.CommandAckMessage{RequestID: req.RequestID, OK: true})
 	f.dropWG.Wait()
+	notice := f.invoke("status", "{}")["lastDropNotice"].(protocol.DropNotice)
+	equal(t, notice.Code, "drop_skipped")
+	equal(t, notice.SkippedCount, 2)
+	equal(t, notice.Message, "skipped 1 folder(s) or non-regular file(s), 1 file(s) over 32 MiB")
 	res, err = http.DefaultClient.Do(download)
 	if err != nil {
 		t.Fatal(err)
 	}
 	res.Body.Close()
 	equal(t, res.StatusCode, http.StatusNotFound)
+
+	f.host.callbacks.OnFileDrop(window.ID, window.PID, []string{dir, oversized})
+	f.dropWG.Wait()
+	equal(t, f.invoke("status", "{}")["lastDropNotice"].(protocol.DropNotice).SkippedCount, 2)
+
+	f.host.callbacks.OnFileDrop(window.ID, window.PID, slices.Repeat([]string{valid}, 12))
+	req = expect[*protocol.DropFiles](f)
+	equal(t, len(req.Files), 10)
+	f.send(protocol.CommandAckMessage{RequestID: req.RequestID, OK: true})
+	f.dropWG.Wait()
+	notice = f.invoke("status", "{}")["lastDropNotice"].(protocol.DropNotice)
+	equal(t, notice.Code, "drop_skipped")
+	equal(t, notice.SkippedCount, 2)
+	equal(t, notice.Message, "skipped 2 file(s) beyond the 10-file limit")
+
+	f.host.callbacks.OnFileDrop(window.ID, window.PID, []string{dir, valid})
+	req = expect[*protocol.DropFiles](f)
+	f.send(protocol.CommandAckMessage{RequestID: req.RequestID, Code: "drop_failed", Message: "transfer rejected"})
+	f.dropWG.Wait()
+	notice = f.invoke("status", "{}")["lastDropNotice"].(protocol.DropNotice)
+	equal(t, notice.Code, "drop_failed")
+	equal(t, notice.Message, "macOS agent drop_failed: transfer rejected")
+	equal(t, notice.SkippedCount, 0)
+	if age := time.Now().UnixMilli() - notice.TS; age < 0 || age >= 20_000 {
+		t.Fatalf("drop notice age = %d ms", age)
+	}
+	f.mu.Lock()
+	f.lastDropNotice.TS = time.Now().UnixMilli() - 20_000
+	f.mu.Unlock()
+	equal(t, f.invoke("status", "{}")["lastDropNotice"], nil)
+
+	f.host.callbacks.OnFileDrop(window.ID, window.PID, []string{valid})
+	req = expect[*protocol.DropFiles](f)
+	f.send(protocol.CommandAckMessage{RequestID: req.RequestID, OK: true})
+	f.dropWG.Wait()
+	f.mu.Lock()
+	remaining := f.lastDropNotice
+	f.mu.Unlock()
+	equal(t, remaining, (*protocol.DropNotice)(nil))
 
 	f.invoke("settings-update", `{"fileDropEnabled":false}`)
 	equal(t, f.host.spec(window.ID).FileDropEnabled, false)

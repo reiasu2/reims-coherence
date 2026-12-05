@@ -10,10 +10,10 @@ import (
 	"maps"
 	"math"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/reiasu2/reims-coherence/internal/agentembed"
 	"github.com/reiasu2/reims-coherence/internal/bridge"
@@ -59,6 +59,8 @@ type Controller struct {
 	preferences   protocol.Preferences
 	vmHider       interface{ SetHidden(bool) }
 	changed       chan struct{}
+
+	lastDropNotice *protocol.DropNotice
 }
 
 type openWindow struct {
@@ -384,65 +386,80 @@ func (c *Controller) dropFiles(id uint32, pid int32, paths []string) {
 	c.dropWG.Add(1)
 	c.mu.Unlock()
 
-	paths = slices.Clone(paths[:min(len(paths), 10)])
+	paths = slices.Clone(paths)
 	go func() {
 		defer c.dropWG.Done()
 		var dropID string
 		var dropped []protocol.DroppedFile
+		var skipped bridge.DropSkipReport
+		var err error
 		if gateway != nil {
-			id, files, cleanup, err := gateway.RegisterDrop(paths)
-			if err != nil {
-				report(err)
-				return
+			var cleanup func()
+			dropID, dropped, skipped, cleanup, err = gateway.RegisterDropWithReport(paths)
+			if cleanup != nil {
+				defer cleanup()
 			}
-			if len(files) == 0 {
-				return
-			}
-			defer cleanup()
-			dropID, dropped = id, files
 		} else {
-			for _, path := range paths {
-				file, err := readDroppedFile(path)
+			valid, files, skips := bridge.InspectDrop(paths)
+			skipped = skips
+			for i, path := range valid {
+				data, err := readDroppedFile(path)
 				if err != nil {
+					skipped.Unreadable++
 					report(err)
 					continue
 				}
-				dropped = append(dropped, file)
+				if len(data) > bridge.MaxDropFileBytes {
+					skipped.TooLarge++
+					report(fmt.Errorf("dropped file %q exceeds 32 MiB", path))
+					continue
+				}
+				dropped = append(dropped, protocol.DroppedFile{Name: files[i].Name, DataBase64: base64.StdEncoding.EncodeToString(data)})
 			}
 		}
 		if len(dropped) != 0 {
-			_, err := s.DropFiles(context.Background(), id, pid, dropID, dropped)
-			if err != nil {
-				report(fmt.Errorf("drop files on window %d: %w", id, err))
+			_, err = s.DropFiles(context.Background(), id, pid, dropID, dropped)
+		}
+		var notice *protocol.DropNotice
+		if err != nil {
+			report(fmt.Errorf("drop files on window %d: %w", id, err))
+			notice = &protocol.DropNotice{Code: "drop_failed", Message: err.Error(), TS: time.Now().UnixMilli()}
+		} else if total := skipped.Directories + skipped.TooLarge + skipped.TooMany + skipped.Unreadable; total != 0 {
+			var reasons []string
+			for _, reason := range []struct {
+				count int
+				label string
+			}{
+				{skipped.Directories, "folder(s) or non-regular file(s)"},
+				{skipped.TooLarge, "file(s) over 32 MiB"},
+				{skipped.TooMany, "file(s) beyond the 10-file limit"},
+				{skipped.Unreadable, "unreadable file(s)"},
+			} {
+				if reason.count != 0 {
+					reasons = append(reasons, fmt.Sprintf("%d %s", reason.count, reason.label))
+				}
+			}
+			notice = &protocol.DropNotice{
+				Code: "drop_skipped", Message: "skipped " + strings.Join(reasons, ", "),
+				SkippedCount: total, TS: time.Now().UnixMilli(),
 			}
 		}
+		c.mu.Lock()
+		c.lastDropNotice = notice
+		c.mu.Unlock()
 	}()
 }
 
-func readDroppedFile(path string) (protocol.DroppedFile, error) {
-	const maxFileBytes = 32 << 20
-	info, err := os.Stat(path)
-	if err != nil {
-		return protocol.DroppedFile{}, err
-	}
-	if !info.Mode().IsRegular() {
-		return protocol.DroppedFile{}, fmt.Errorf("dropped path %q is not a regular file", path)
-	}
-	if info.Size() > maxFileBytes {
-		return protocol.DroppedFile{}, fmt.Errorf("dropped file %q exceeds 32 MiB", path)
-	}
+func readDroppedFile(path string) ([]byte, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return protocol.DroppedFile{}, err
+		return nil, err
 	}
-	data, readErr := io.ReadAll(io.LimitReader(file, maxFileBytes+1))
+	data, readErr := io.ReadAll(io.LimitReader(file, bridge.MaxDropFileBytes+1))
 	if err := errors.Join(readErr, file.Close()); err != nil {
-		return protocol.DroppedFile{}, fmt.Errorf("read dropped file %q: %w", path, err)
+		return nil, fmt.Errorf("read dropped file %q: %w", path, err)
 	}
-	if len(data) > maxFileBytes {
-		return protocol.DroppedFile{}, fmt.Errorf("dropped file %q exceeds 32 MiB", path)
-	}
-	return protocol.DroppedFile{Name: filepath.Base(path), DataBase64: base64.StdEncoding.EncodeToString(data)}, nil
+	return data, nil
 }
 
 func (c *Controller) withOpenWindow(id uint32, pid int32, keyboard bool, forward func(*bridge.Session) error) {

@@ -46,6 +46,14 @@
       permissionsRequested: '已向 macOS 助手发送权限请求，请在 macOS 弹窗或系统设置中授予权限。',
       stageManagerTitle: '检测到 macOS 已开启「台前调度」（Stage Manager）',
       stageManagerDesc: '台前调度会把切换后的后台应用缩成侧边栏 3D 缩略图，导致未聚焦窗口暂停刷新。建议在 macOS「控制中心 / 系统设置 → 桌面与程序坞」中关闭台前调度，或按住 Shift 将常用应用合并到同一窗口组（已开启防缩小保护，窗口不会再缩成小窗）。',
+      agentUpdateTitle: 'macOS 助手可升级',
+      agentUpdateDesc: '当前虚拟机助手为 v{cur}，插件内置最新版本为 v{exp}。建议立即同步升级以获得最新修复（已启用持久化签名，升级不掉权限）。',
+      agentUpdateUpgradeBtn: '一键在虚拟机升级',
+      agentUpdateCopyBtn: '复制升级命令',
+      agentUpdateLaterBtn: '稍后',
+      dropNoticeSkippedTitle: '文件拖放提示',
+      dropNoticeFailedTitle: '文件拖放失败',
+      dropNoticeSkippedSuffix: '（已跳过 {n} 项）',
       installGuideTitle: '在 macOS 虚拟机中安装助手',
       installGuideTitleConnected: '查看 macOS 助手安装命令',
       installGuideDesc: '在 macOS 终端中执行下方一键安装命令，安装并启动本地 Coherence 助手后将自动建立连接。',
@@ -156,11 +164,17 @@
       settingDesktopShortcuts: '启用 Windows 桌面快捷方式',
       settingDesktopShortcutsDesc: '开启后可在「应用库」为任意 macOS 应用一键创建带真实图标的 Windows 桌面快捷方式，双击即可直接启动并弹出窗口。',
       settingFileDrop: '支持拖放 Windows 文件到融合窗口',
-      settingFileDropDesc: '将 Windows 文件或图片直接拖进微信、Telegram 等融合窗口时，自动传入 macOS 并粘贴到当前窗口（单文件上限 32 MB）。',
+      settingFileDropDesc: '从 Windows 拖入普通文件到融合窗口并自动粘贴（单批最多 10 个，单文件 ≤ 32 MiB，暂不支持文件夹）。',
       settingsSaving: '正在保存…',
       settingsSaved: '已保存',
       settingsStageManagerTitle: '多窗口与 macOS 台前调度说明',
       settingsStageManagerDesc: '若同时弹出微信、Telegram 等多个窗口，建议关闭 macOS 的「台前调度」（控制中心 → 台前调度），或在台前调度中按住 Shift 将这些应用合并到同一窗口组，避免后台窗口被 macOS 缩成侧边栏缩略图而暂停刷新。',
+      settingsTipWindowResizeLabel: '窗口缩放建议',
+      settingsTipWindowResizeDesc: '请使用 Windows 最大化/最小化（或双击无边框标题栏），避免点击 macOS 原生绿色全屏或黄色最小化到 Dock。',
+      settingsTipImeLabel: '中文输入法',
+      settingsTipImeDesc: '宿主机输入法（host_ime）下候选框位于融合窗角落，如需候选框跟随光标可切换为「纯键位透传」模式。',
+      settingsTipWinKeyLabel: 'Win → Cmd',
+      settingsTipWinKeyDesc: 'Win+L（锁屏）等系统保留快捷键仍由 Windows 接管，无法映射。',
     },
     'en-US': {
       title: 'macOS Coherence',
@@ -186,6 +200,14 @@
       permissionsRequested: 'Permission prompt requested on macOS. Approve it in macOS System Settings.',
       stageManagerTitle: 'macOS Stage Manager is enabled',
       stageManagerDesc: 'Stage Manager shrinks background apps into 3D sidebar thumbnails, pausing live updates for unfocused windows. Turn off Stage Manager in macOS Control Center (or System Settings → Desktop & Dock), or Shift-click apps in macOS to group them on one stage (shrink protection is active).',
+      agentUpdateTitle: 'macOS Agent Update Available',
+      agentUpdateDesc: 'VM agent is v{cur}, while this plugin ships v{exp}. Update now for the latest fixes (persistent signing preserves permissions).',
+      agentUpdateUpgradeBtn: 'Upgrade in VM',
+      agentUpdateCopyBtn: 'Copy Command',
+      agentUpdateLaterBtn: 'Later',
+      dropNoticeSkippedTitle: 'File Drop Notice',
+      dropNoticeFailedTitle: 'File Drop Failed',
+      dropNoticeSkippedSuffix: ' ({n} skipped)',
       installGuideTitle: 'Install Agent in macOS VM',
       installGuideTitleConnected: 'View macOS Agent Install Command',
       installGuideDesc: 'Run this one-line command in macOS Terminal to install and start the local Coherence agent.',
@@ -296,11 +318,17 @@
       settingDesktopShortcuts: 'Enable Windows desktop shortcuts',
       settingDesktopShortcutsDesc: 'Show a one-click button on Apps cards to create Windows Desktop shortcuts (.lnk) with native macOS app icons.',
       settingFileDrop: 'Drop Windows files into Coherence windows',
-      settingFileDropDesc: 'Drag files or images from Windows onto a popped-out window to copy them into macOS and paste into the active app (up to 32 MB per file).',
+      settingFileDropDesc: 'Drop regular Windows files into Coherence windows to save and paste (up to 10 files, 32 MiB each; folders not supported).',
       settingsSaving: 'Saving…',
       settingsSaved: 'Saved',
       settingsStageManagerTitle: 'Multi-window & macOS Stage Manager',
       settingsStageManagerDesc: 'When popping out multiple apps at once, turn off macOS Stage Manager (Control Center → Stage Manager) or Shift-click apps in macOS to group them on the same stage so background windows keep updating live.',
+      settingsTipWindowResizeLabel: 'Window Resize',
+      settingsTipWindowResizeDesc: 'Use Windows maximize/minimize (or double-click the borderless title bar) instead of macOS green fullscreen or yellow Dock minimize.',
+      settingsTipImeLabel: 'Chinese / CJK IME',
+      settingsTipImeDesc: 'In Windows Local IME (host_ime) mode the candidate box appears near the window corner; switch to Raw Key Passthrough for cursor-following candidates.',
+      settingsTipWinKeyLabel: 'Win → Cmd',
+      settingsTipWinKeyDesc: 'System-reserved shortcuts such as Win+L (Lock) remain handled by Windows and cannot be remapped.',
     },
   };
 
@@ -405,6 +433,33 @@
       missing.push('accessibility');
     }
     return missing;
+  }
+
+  function parseVersionSegments(raw) {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim().replace(/^v/i, '');
+    if (!trimmed) return null;
+    const parts = trimmed.split('.');
+    const nums = [];
+    for (const part of parts) {
+      if (!/^\d+$/.test(part)) return null;
+      nums.push(Number.parseInt(part, 10));
+    }
+    return nums.length > 0 ? nums : null;
+  }
+
+  function isVersionOlder(current, expected) {
+    const cur = parseVersionSegments(current);
+    const exp = parseVersionSegments(expected);
+    if (!cur || !exp) return false;
+    const maxLen = Math.max(cur.length, exp.length);
+    for (let i = 0; i < maxLen; i += 1) {
+      const a = i < cur.length ? cur[i] : 0;
+      const b = i < exp.length ? exp[i] : 0;
+      if (a < b) return true;
+      if (a > b) return false;
+    }
+    return false;
   }
 
   function matchesAppQuery(item, query) {
@@ -752,6 +807,10 @@
 
       connected: false,
       agent: null,
+      expectedAgentVersion: '',
+      dismissedAgentUpdateVersion: '',
+      lastDropNotice: null,
+      dismissedDropNoticeTs: 0,
       gateway: {
         port: 0,
         hostForGuest: '10.0.2.2',
@@ -932,6 +991,20 @@
       notify();
     }
 
+    function dismissAgentUpdate() {
+      if (state.expectedAgentVersion) {
+        state.dismissedAgentUpdateVersion = state.expectedAgentVersion;
+      }
+      notify();
+    }
+
+    function dismissDropNotice() {
+      if (state.lastDropNotice && state.lastDropNotice.ts > 0) {
+        state.dismissedDropNoticeTs = state.lastDropNotice.ts;
+      }
+      notify();
+    }
+
     function invokeCommand(command, args) {
       return bridge.call('command.invoke', {
         command,
@@ -951,9 +1024,35 @@
 
     function applyStatusSnapshot(res, gens) {
       const prevConnected = state.connected;
+      const prevExpected = state.expectedAgentVersion;
       const nextConnected = Boolean(res && res.connected);
+      const nextExpected = (res && typeof res.expectedAgentVersion === 'string')
+        ? res.expectedAgentVersion.trim()
+        : '';
       state.connected = nextConnected;
       state.agent = (res && res.agent && typeof res.agent === 'object') ? res.agent : null;
+      state.expectedAgentVersion = nextExpected;
+      const agentVer = (state.agent && typeof state.agent.agentVersion === 'string')
+        ? state.agent.agentVersion.trim()
+        : '';
+      if (
+        nextExpected !== prevExpected
+        || !nextConnected
+        || !agentVer
+        || !nextExpected
+        || !isVersionOlder(agentVer, nextExpected)
+      ) {
+        state.dismissedAgentUpdateVersion = '';
+      }
+      if (res && res.lastDropNotice && typeof res.lastDropNotice === 'object') {
+        const ts = Number(res.lastDropNotice.ts) || 0;
+        const code = typeof res.lastDropNotice.code === 'string' ? res.lastDropNotice.code.trim() : '';
+        const message = typeof res.lastDropNotice.message === 'string' ? res.lastDropNotice.message.trim() : '';
+        const skippedCount = Number(res.lastDropNotice.skippedCount) || 0;
+        state.lastDropNotice = ts > 0 ? { code, message, skippedCount, ts } : null;
+      } else {
+        state.lastDropNotice = null;
+      }
       if (!nextConnected || !(state.agent && state.agent.stageManagerEnabled)) {
         state.stageManagerDismissed = false;
       }
@@ -2148,6 +2247,36 @@
       setText(el('stage-manager-title'), t('stageManagerTitle'));
       setText(el('stage-manager-desc'), t('stageManagerDesc'));
 
+      // File drop skipped/failed notice banner
+      const dropNotice = state.lastDropNotice;
+      const showDropNotice = Boolean(
+        dropNotice
+        && dropNotice.ts > 0
+        && dropNotice.ts !== state.dismissedDropNoticeTs,
+      );
+      const dropBanner = el('drop-notice-banner');
+      setHidden(dropBanner, !showDropNotice);
+      if (dropBanner && dropBanner.classList) {
+        const isDropFailed = Boolean(dropNotice && dropNotice.code === 'drop_failed');
+        dropBanner.classList.toggle('coh-notice-error', isDropFailed);
+        dropBanner.classList.toggle('coh-notice-warn', !isDropFailed);
+      }
+      if (showDropNotice) {
+        const isDropFailed = dropNotice.code === 'drop_failed';
+        setText(
+          el('drop-notice-title'),
+          t(isDropFailed ? 'dropNoticeFailedTitle' : 'dropNoticeSkippedTitle'),
+        );
+        let dropDesc = dropNotice.message || '';
+        if (dropNotice.skippedCount > 0 && !dropDesc.includes(String(dropNotice.skippedCount))) {
+          const suffix = t('dropNoticeSkippedSuffix', { n: dropNotice.skippedCount });
+          dropDesc = dropDesc ? `${dropDesc}${suffix}` : suffix.trim();
+        }
+        setText(el('drop-notice-desc'), dropDesc);
+      } else {
+        setText(el('drop-notice-desc'), '');
+      }
+
       // Install guide card
       const installDetails = el('install-details');
       if (installDetails) {
@@ -2177,17 +2306,17 @@
 
       const runningVms = getRunningVms(state.vms);
       const activeVm = runningVms.find((v) => v.vm === state.selectedVm) || runningVms[0] || null;
+      let typeLabel;
+      if (state.typingInstall) {
+        typeLabel = t('typeInstallBusy');
+      } else if (!activeVm) {
+        typeLabel = t('typeInstallNoVmTitle');
+      } else {
+        typeLabel = t('typeInstallCmdTarget', { name: activeVm.name || activeVm.vm });
+      }
       const typeBtn = el('btn-type-install');
       if (typeBtn) {
         typeBtn.disabled = !hasInstallCmd || !activeVm || state.typingInstall;
-        let typeLabel;
-        if (state.typingInstall) {
-          typeLabel = t('typeInstallBusy');
-        } else if (!activeVm) {
-          typeLabel = t('typeInstallNoVmTitle');
-        } else {
-          typeLabel = t('typeInstallCmdTarget', { name: activeVm.name || activeVm.vm });
-        }
         typeBtn.title = typeLabel;
         if (typeof typeBtn.setAttribute === 'function') {
           typeBtn.setAttribute('aria-label', typeLabel);
@@ -2195,6 +2324,39 @@
         if (typeBtn.classList) {
           typeBtn.classList.toggle('is-busy', Boolean(state.typingInstall));
         }
+      }
+
+      // Agent update available banner
+      const agentVer = (state.agent && typeof state.agent.agentVersion === 'string')
+        ? state.agent.agentVersion.trim()
+        : '';
+      const expectedVer = state.expectedAgentVersion || '';
+      const showAgentUpdate = Boolean(
+        state.connected
+        && agentVer
+        && expectedVer
+        && isVersionOlder(agentVer, expectedVer)
+        && state.dismissedAgentUpdateVersion !== expectedVer,
+      );
+      setHidden(el('agent-update-banner'), !showAgentUpdate);
+      setText(el('agent-update-title'), t('agentUpdateTitle'));
+      setText(
+        el('agent-update-desc'),
+        showAgentUpdate ? t('agentUpdateDesc', { cur: agentVer, exp: expectedVer }) : '',
+      );
+      const upgradeAgentBtn = el('btn-upgrade-agent');
+      if (upgradeAgentBtn) {
+        upgradeAgentBtn.disabled = !hasInstallCmd || !activeVm || state.typingInstall;
+        upgradeAgentBtn.textContent = state.typingInstall ? t('typeInstallBusy') : t('agentUpdateUpgradeBtn');
+        upgradeAgentBtn.title = typeLabel;
+        if (typeof upgradeAgentBtn.setAttribute === 'function') {
+          upgradeAgentBtn.setAttribute('aria-label', typeLabel);
+        }
+      }
+      const copyUpgradeBtn = el('btn-copy-upgrade-cmd');
+      if (copyUpgradeBtn) {
+        copyUpgradeBtn.disabled = !hasInstallCmd;
+        copyUpgradeBtn.textContent = state.copiedInstall ? t('copiedInstallCmd') : t('agentUpdateCopyBtn');
       }
 
       const vmPicker = el('install-vm-picker');
@@ -2501,6 +2663,10 @@
       on('btn-feedback-dismiss', 'click', () => { clearFeedback(); });
       on('btn-request-permissions', 'click', () => { void requestPermissions(); });
       on('btn-dismiss-stage-manager', 'click', () => { dismissStageManager(); });
+      on('btn-upgrade-agent', 'click', () => { void typeInstallCommand(); });
+      on('btn-copy-upgrade-cmd', 'click', () => { void copyInstallCommand(); });
+      on('btn-dismiss-agent-update', 'click', () => { dismissAgentUpdate(); });
+      on('btn-dismiss-drop-notice', 'click', () => { dismissDropNotice(); });
       on('btn-copy-install', 'click', () => { void copyInstallCommand(); });
       on('btn-type-install', 'click', () => { void typeInstallCommand(); });
       on('select-install-vm', 'change', (e) => {
@@ -2612,6 +2778,8 @@
       clearError,
       clearFeedback,
       dismissStageManager,
+      dismissAgentUpdate,
+      dismissDropNotice,
       requestPermissions,
       copyInstallCommand,
       refreshVms,
@@ -2678,6 +2846,7 @@
     sanitizeIconDataUrl,
     getAppInitial,
     getMissingPermissions,
+    isVersionOlder,
     partitionApps,
     filterNormalWindows,
     normalizeVms,

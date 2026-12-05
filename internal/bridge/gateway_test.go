@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -37,16 +38,20 @@ func TestDropDownload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := errors.Join(file.Truncate(maxDropBytes+1), file.Close()); err != nil {
+	if err := errors.Join(file.Truncate(MaxDropFileBytes+1), file.Close()); err != nil {
 		t.Fatal(err)
 	}
 	invalid := []string{dir, oversized, filepath.Join(dir, "missing")}
 	if id, files, cleanup, err := g.RegisterDrop(invalid); err != nil || id != "" || len(files) != 0 || cleanup != nil {
 		t.Fatalf("invalid-only registration: id=%q files=%v cleanup=%t err=%v", id, files, cleanup != nil, err)
 	}
-	id, files, cleanup, err := g.RegisterDrop(append(invalid, path))
-	if err != nil || id == "" || !reflect.DeepEqual(files, []protocol.DroppedFile{{Name: "binary.dat", Size: int64(len(data))}}) {
+	id, files, skipped, cleanup, err := g.RegisterDropWithReport(append(invalid, slices.Repeat([]string{path}, 9)...))
+	wantFiles := slices.Repeat([]protocol.DroppedFile{{Name: "binary.dat", Size: int64(len(data))}}, 7)
+	if err != nil || id == "" || !reflect.DeepEqual(files, wantFiles) {
 		t.Fatalf("register drop: id=%q files=%v err=%v", id, files, err)
+	}
+	if want := (DropSkipReport{TooMany: 2, Directories: 1, TooLarge: 1, Unreadable: 1}); skipped != want {
+		t.Fatalf("drop skip report = %+v, want %+v", skipped, want)
 	}
 	defer cleanup()
 	get := func(path, token string, wantStatus int) (*http.Response, []byte) {
@@ -75,7 +80,7 @@ func TestDropDownload(t *testing.T) {
 	if res.Header.Get("Content-Type") != "application/octet-stream" || res.ContentLength != int64(len(data)) || !bytes.Equal(body, data) {
 		t.Fatalf("unexpected download: headers=%v data=%x", res.Header, body)
 	}
-	for _, path := range []string{"unknown/0", id + "/1", id + "/-1", id + "/abc"} {
+	for _, path := range []string{"unknown/0", id + "/7", id + "/-1", id + "/abc"} {
 		get(path, testToken, http.StatusNotFound)
 	}
 	cleanup()
@@ -87,7 +92,7 @@ func TestDropDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer changedCleanup()
-	if err := os.Truncate(path, maxDropBytes+1); err != nil {
+	if err := os.Truncate(path, MaxDropFileBytes+1); err != nil {
 		t.Fatal(err)
 	}
 	get(changedID+"/0", testToken, http.StatusNotFound)

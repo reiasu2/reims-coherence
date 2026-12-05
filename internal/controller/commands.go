@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/reiasu2/reims-coherence/internal/agentembed"
 	"github.com/reiasu2/reims-coherence/internal/bridge"
 	"github.com/reiasu2/reims-coherence/internal/protocol"
 	"github.com/reiasu2/reims-coherence/internal/store"
@@ -252,8 +253,9 @@ func (c *Controller) status(ctx context.Context) (fields, error) {
 	if c.session != nil {
 		since = c.session.ConnectedSince().Format(time.RFC3339Nano)
 	}
-	return fields{
+	result := fields{
 		"connected": c.session != nil, "agent": c.agent,
+		"expectedAgentVersion": agentembed.AgentVersion,
 		"gateway": fields{
 			"port": port, "hostForGuest": bridge.HostForGuest,
 			"tokenMasked":    token[:4] + "…" + token[len(token)-4:],
@@ -263,7 +265,11 @@ func (c *Controller) status(ctx context.Context) (fields, error) {
 		"pinnedBundleIds": state.PinnedBundleIDs, "customApps": state.CustomApps,
 		"openWindowIds": c.openIDs(), "preferences": state.Preferences,
 		"vms": vms,
-	}, nil
+	}
+	if notice := c.lastDropNotice; notice != nil && time.Now().UnixMilli()-notice.TS < 20_000 {
+		result["lastDropNotice"] = *notice
+	}
+	return result, nil
 }
 
 func (c *Controller) list(ctx context.Context, command string, refresh bool) (fields, error) {

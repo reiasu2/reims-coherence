@@ -44,6 +44,18 @@ private final class CommandQueue: @unchecked Sendable {
                 pending[pending.count - 1] = (merged, entry.enqueuedAt)
                 return true
             }
+            if command.type == "input_mouse", command.kind == "scroll", tail.kind == "move",
+               pending.count >= 2 {
+                let previous = pending[pending.count - 2].command
+                if previous.type == "input_mouse", previous.kind == "scroll",
+                   previous.windowId == command.windowId, previous.pid == command.pid,
+                   (previous.modifiers ?? []) == (command.modifiers ?? []),
+                   let merged = command.mergingScroll(after: previous) {
+                    pending.removeLast()
+                    pending[pending.count - 1] = (merged, entry.enqueuedAt)
+                    return true
+                }
+            }
         }
         guard pending.count < 256 else { return false }
         pending.append(entry)
@@ -339,8 +351,8 @@ final class AgentConnection {
             case "input_mouse":
                 if command.kind == "down" {
                     try? await input.focus(window, confirmKeyboardFocus: false)
-                } else if command.kind == "scroll", !input.isWindowReadyForScroll(window) {
-                    try? await input.focus(window, confirmKeyboardFocus: false)
+                } else if command.kind == "scroll" {
+                    await input.prepareForScroll(window)
                 }
                 try input.mouse(command, window: window)
             case "input_key":

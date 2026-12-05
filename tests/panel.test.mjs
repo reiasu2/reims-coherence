@@ -234,6 +234,16 @@ function createMockDocument() {
   make('stage-manager-title', 'div', 'stageManagerTitle');
   make('stage-manager-desc', 'div', 'stageManagerDesc');
   make('btn-dismiss-stage-manager', 'button', 'dismiss');
+  make('agent-update-banner', 'section');
+  make('agent-update-title', 'div', 'agentUpdateTitle');
+  make('agent-update-desc', 'div');
+  make('btn-upgrade-agent', 'button', 'agentUpdateUpgradeBtn');
+  make('btn-copy-upgrade-cmd', 'button', 'agentUpdateCopyBtn');
+  make('btn-dismiss-agent-update', 'button', 'agentUpdateLaterBtn');
+  make('drop-notice-banner', 'section');
+  make('drop-notice-title', 'div');
+  make('drop-notice-desc', 'div');
+  make('btn-dismiss-drop-notice', 'button', 'dismiss');
   make('install-details', 'details');
   make('install-card-title', 'span');
   make('install-gateway-badge', 'span');
@@ -308,8 +318,15 @@ function createMockDocument() {
   make('pref-auto-hide-vm', 'input');
   make('pref-desktop-shortcuts', 'input');
   make('pref-file-drop', 'input');
+  make('pref-file-drop-desc', 'div', 'settingFileDropDesc');
   make('settings-stage-manager-title', 'span', 'settingsStageManagerTitle');
   make('settings-stage-manager-desc', 'div', 'settingsStageManagerDesc');
+  make('settings-tip-resize-label', 'span', 'settingsTipWindowResizeLabel');
+  make('settings-tip-resize-desc', 'span', 'settingsTipWindowResizeDesc');
+  make('settings-tip-ime-label', 'span', 'settingsTipImeLabel');
+  make('settings-tip-ime-desc', 'span', 'settingsTipImeDesc');
+  make('settings-tip-win-label', 'span', 'settingsTipWinKeyLabel');
+  make('settings-tip-win-desc', 'span', 'settingsTipWinKeyDesc');
 
   return {
     documentElement: rootEl,
@@ -2421,6 +2438,230 @@ test('windows tab loads menu-bar-list on demand, expands dropdown, and triggers 
   await new Promise((r) => setImmediate(r));
   assert.equal(menuListCalls.length, 3);
   assert.deepEqual(menuListCalls[2], { pid: 2002 });
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('isVersionOlder compares dotted numeric versions safely', () => {
+  assert.equal(panel.isVersionOlder('0.1.13', '0.1.15'), true);
+  assert.equal(panel.isVersionOlder('0.1.9', '0.1.15'), true);
+  assert.equal(panel.isVersionOlder('v0.1.13', 'v0.1.15'), true);
+  assert.equal(panel.isVersionOlder('0.1', '0.1.1'), true);
+  assert.equal(panel.isVersionOlder('0.1.15', '0.1.15'), false);
+  assert.equal(panel.isVersionOlder('0.1.16', '0.1.15'), false);
+  assert.equal(panel.isVersionOlder('0.2.0', '0.1.99'), false);
+  assert.equal(panel.isVersionOlder('0.1.0', '0.1'), false);
+  assert.equal(panel.isVersionOlder('', '0.1.15'), false);
+  assert.equal(panel.isVersionOlder('0.1.13', ''), false);
+  assert.equal(panel.isVersionOlder(null, '0.1.15'), false);
+  assert.equal(panel.isVersionOlder('0.1.x', '0.1.15'), false);
+  assert.equal(panel.isVersionOlder('dev', '0.1.15'), false);
+});
+
+test('agent-update-banner displays when agent is older, triggers install-type/copy, dismisses, and hides when up to date', async () => {
+  const doc = createMockDocument();
+  const typeCalls = [];
+  const copiedTexts = [];
+  let connected = true;
+  let agentVersion = '0.1.13';
+  let expectedAgentVersion = '0.1.15';
+  let vms = [
+    { vm: 'vm-macos-1', name: 'macOS Sequoia', driverId: 'qemu', state: 'running', authorized: true },
+  ];
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN', dir: 'ltr' }),
+    'events.subscribe': () => ({ ok: true }),
+    'ui.copy': ({ text }) => {
+      copiedTexts.push(text);
+      return { ok: true };
+    },
+    'command.invoke': ({ command, args }) => {
+      if (command === 'status') {
+        if (!connected) {
+          return Object.assign(sampleDisconnectedStatus(), { expectedAgentVersion, vms });
+        }
+        return sampleConnectedStatus({
+          expectedAgentVersion,
+          vms,
+          agent: {
+            agentVersion,
+            hostName: 'Reims-Mac',
+            macOSVersion: '15.4',
+            arch: 'x86_64',
+            permissions: { screenRecording: true, accessibility: true },
+          },
+        });
+      }
+      if (command === 'apps-list') return { connected, apps: [], pinnedBundleIds: [], customApps: [] };
+      if (command === 'windows-list') return { connected, activePid: 0, windows: [], openWindowIds: [] };
+      if (command === 'install-type') {
+        typeCalls.push(args);
+        return { vm: args.vm, typed: true };
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+
+  const banner = doc.getElementById('agent-update-banner');
+  const titleEl = doc.getElementById('agent-update-title');
+  const descEl = doc.getElementById('agent-update-desc');
+  const upgradeBtn = doc.getElementById('btn-upgrade-agent');
+  const copyBtn = doc.getElementById('btn-copy-upgrade-cmd');
+  const dismissBtn = doc.getElementById('btn-dismiss-agent-update');
+
+  // Shown when agentVersion (0.1.13) < expectedAgentVersion (0.1.15)
+  assert.equal(banner.classList.contains('is-hidden'), false);
+  assert.equal(titleEl.textContent, 'macOS 助手可升级');
+  assert.match(descEl.textContent, /v0\.1\.13/);
+  assert.match(descEl.textContent, /v0\.1\.15/);
+  assert.equal(upgradeBtn.disabled, false);
+  assert.equal(upgradeBtn.textContent, '一键在虚拟机升级');
+  assert.equal(copyBtn.disabled, false);
+  assert.equal(dismissBtn.textContent, '稍后');
+
+  // Switch to en-US -> bilingual strings update
+  host.dispatchFromHost({
+    type: 'reims:event',
+    event: 'locale.changed',
+    data: { locale: 'en-US', dir: 'ltr' },
+  });
+  assert.equal(titleEl.textContent, 'macOS Agent Update Available');
+  assert.match(descEl.textContent, /VM agent is v0\.1\.13, while this plugin ships v0\.1\.15/);
+  assert.equal(upgradeBtn.textContent, 'Upgrade in VM');
+  assert.equal(copyBtn.textContent, 'Copy Command');
+  assert.equal(dismissBtn.textContent, 'Later');
+
+  // Click one-click upgrade -> invokes install-type for selected running VM
+  upgradeBtn.dispatchEvent('click');
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(typeCalls, [{ vm: 'vm-macos-1' }]);
+  assert.equal(doc.getElementById('feedback-banner').classList.contains('is-hidden'), false);
+
+  // Click copy upgrade command -> invokes ui.copy
+  copyBtn.dispatchEvent('click');
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(copiedTexts.length, 1);
+  assert.match(copiedTexts[0], /install\.sh/);
+
+  // Click "Later" -> hides banner and stays hidden across status refresh with same expectedAgentVersion
+  dismissBtn.dispatchEvent('click');
+  assert.equal(banner.classList.contains('is-hidden'), true);
+  assert.equal(ctrl.getState().dismissedAgentUpdateVersion, '0.1.15');
+  await ctrl.refreshAll({ silent: true });
+  assert.equal(banner.classList.contains('is-hidden'), true);
+
+  // Newer expectedAgentVersion (0.1.16) resets dismissal and shows banner again
+  expectedAgentVersion = '0.1.16';
+  await ctrl.refreshAll({ silent: true });
+  assert.equal(banner.classList.contains('is-hidden'), false);
+  assert.equal(ctrl.getState().dismissedAgentUpdateVersion, '');
+  assert.match(descEl.textContent, /v0\.1\.16/);
+
+  // No running VM disables upgrade button with clear tooltip
+  vms = [];
+  await ctrl.refreshAll({ silent: true });
+  assert.equal(upgradeBtn.disabled, true);
+  assert.match(upgradeBtn.title, /Start a macOS VM first/);
+
+  // Version matches (0.1.16 === 0.1.16) -> banner hides
+  agentVersion = '0.1.16';
+  await ctrl.refreshAll({ silent: true });
+  assert.equal(banner.classList.contains('is-hidden'), true);
+
+  // Disconnected -> banner stays hidden
+  agentVersion = '0.1.13';
+  connected = false;
+  await ctrl.refreshAll({ silent: true });
+  assert.equal(banner.classList.contains('is-hidden'), true);
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('drop-notice-banner shows skipped/failed notices, dismisses per ts, reappears on new ts, and settings tips support zh-CN/en-US', async () => {
+  const doc = createMockDocument();
+  let lastDropNotice = {
+    code: 'drop_skipped',
+    message: '已跳过不支持的文件夹',
+    skippedCount: 2,
+    ts: 1700000001000,
+  };
+
+  const host = createMockHost({
+    hello: () => ({ bridgeApi: '1.1.0', locale: 'zh-CN', dir: 'ltr' }),
+    'events.subscribe': () => ({ ok: true }),
+    'command.invoke': ({ command }) => {
+      if (command === 'status') {
+        return sampleConnectedStatus({ lastDropNotice });
+      }
+      if (command === 'apps-list') return { connected: true, apps: [], pinnedBundleIds: [], customApps: [] };
+      if (command === 'windows-list') return { connected: true, activePid: 0, windows: [], openWindowIds: [] };
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+
+  const dropBanner = doc.getElementById('drop-notice-banner');
+  const dropTitle = doc.getElementById('drop-notice-title');
+  const dropDesc = doc.getElementById('drop-notice-desc');
+  const dropDismiss = doc.getElementById('btn-dismiss-drop-notice');
+
+  // Visible with warn styling for drop_skipped
+  assert.equal(dropBanner.classList.contains('is-hidden'), false);
+  assert.equal(dropBanner.classList.contains('coh-notice-warn'), true);
+  assert.equal(dropBanner.classList.contains('coh-notice-error'), false);
+  assert.equal(dropTitle.textContent, '文件拖放提示');
+  assert.equal(dropDesc.textContent, '已跳过不支持的文件夹（已跳过 2 项）');
+
+  // Dismiss hides banner and stays hidden for same ts
+  dropDismiss.dispatchEvent('click');
+  assert.equal(dropBanner.classList.contains('is-hidden'), true);
+  assert.equal(ctrl.getState().dismissedDropNoticeTs, 1700000001000);
+  await ctrl.refreshAll({ silent: true });
+  assert.equal(dropBanner.classList.contains('is-hidden'), true);
+
+  // Newer ts with drop_failed re-displays banner with error styling
+  lastDropNotice = {
+    code: 'drop_failed',
+    message: '文件超过 32 MiB 上限',
+    ts: 1700000002000,
+  };
+  await ctrl.refreshAll({ silent: true });
+  assert.equal(dropBanner.classList.contains('is-hidden'), false);
+  assert.equal(dropBanner.classList.contains('coh-notice-error'), true);
+  assert.equal(dropBanner.classList.contains('coh-notice-warn'), false);
+  assert.equal(dropTitle.textContent, '文件拖放失败');
+  assert.equal(dropDesc.textContent, '文件超过 32 MiB 上限');
+
+  // Check updated file drop description and 3 usage tips in zh-CN
+  assert.match(doc.getElementById('pref-file-drop-desc').textContent, /单批最多 10 个.*32 MiB.*暂不支持文件夹/);
+  assert.equal(doc.getElementById('settings-tip-resize-label').textContent, '窗口缩放建议');
+  assert.match(doc.getElementById('settings-tip-resize-desc').textContent, /Windows 最大化\/最小化/);
+  assert.equal(doc.getElementById('settings-tip-ime-label').textContent, '中文输入法');
+  assert.match(doc.getElementById('settings-tip-ime-desc').textContent, /host_ime/);
+  assert.equal(doc.getElementById('settings-tip-win-label').textContent, 'Win → Cmd');
+  assert.match(doc.getElementById('settings-tip-win-desc').textContent, /Win\+L/);
+
+  // Switch to en-US and verify bilingual drop notice + file drop description + tips
+  host.dispatchFromHost({
+    type: 'reims:event',
+    event: 'locale.changed',
+    data: { locale: 'en-US', dir: 'ltr' },
+  });
+  assert.equal(dropTitle.textContent, 'File Drop Failed');
+  assert.match(doc.getElementById('pref-file-drop-desc').textContent, /up to 10 files, 32 MiB each; folders not supported/);
+  assert.equal(doc.getElementById('settings-tip-resize-label').textContent, 'Window Resize');
+  assert.equal(doc.getElementById('settings-tip-ime-label').textContent, 'Chinese / CJK IME');
+  assert.match(doc.getElementById('settings-tip-win-desc').textContent, /Win\+L/);
 
   ctrl.destroy();
   host.bridge.destroy();

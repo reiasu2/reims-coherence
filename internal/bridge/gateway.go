@@ -31,7 +31,7 @@ const defaultBindRetryTimeout = 7 * time.Second
 
 const (
 	maxDropFiles        = 10
-	maxDropBytes        = 32 << 20
+	MaxDropFileBytes    = 32 << 20
 	dropTransferTimeout = 60 * time.Second
 )
 
@@ -212,26 +212,51 @@ func listenGateway(ctx context.Context, address string) (net.Listener, error) {
 
 func (g *Gateway) Port() int { return g.port }
 
-func (g *Gateway) RegisterDrop(paths []string) (dropID string, files []protocol.DroppedFile, cleanup func(), err error) {
-	paths = paths[:min(len(paths), maxDropFiles)]
-	valid := make([]string, 0, len(paths))
+type DropSkipReport struct {
+	TooMany     int
+	Directories int
+	TooLarge    int
+	Unreadable  int
+}
+
+func InspectDrop(paths []string) (valid []string, files []protocol.DroppedFile, report DropSkipReport) {
+	limit := min(len(paths), maxDropFiles)
+	report.TooMany = len(paths) - limit
+	if report.TooMany != 0 {
+		log.Printf("skip %d Coherence dropped paths: exceeds the 10-file limit", report.TooMany)
+	}
+	paths = paths[:limit]
+	valid = make([]string, 0, len(paths))
 	files = make([]protocol.DroppedFile, 0, len(paths))
 	for _, path := range paths {
 		info, err := os.Stat(path)
 		switch {
 		case err != nil:
+			report.Unreadable++
 			log.Printf("skip Coherence dropped file: %v", err)
 		case !info.Mode().IsRegular():
+			report.Directories++
 			log.Printf("skip Coherence dropped path %q: not a regular file", path)
-		case info.Size() > maxDropBytes:
+		case info.Size() > MaxDropFileBytes:
+			report.TooLarge++
 			log.Printf("skip Coherence dropped file %q: exceeds 32 MiB", path)
 		default:
 			valid = append(valid, path)
 			files = append(files, protocol.DroppedFile{Name: filepath.Base(path), Size: info.Size()})
 		}
 	}
+	return valid, files, report
+}
+
+func (g *Gateway) RegisterDrop(paths []string) (dropID string, files []protocol.DroppedFile, cleanup func(), err error) {
+	dropID, files, _, cleanup, err = g.RegisterDropWithReport(paths)
+	return
+}
+
+func (g *Gateway) RegisterDropWithReport(paths []string) (dropID string, files []protocol.DroppedFile, report DropSkipReport, cleanup func(), err error) {
+	valid, files, report := InspectDrop(paths)
 	if len(files) == 0 {
-		return "", files, nil, nil
+		return "", files, report, nil, nil
 	}
 
 	dropID = rand.Text()
@@ -246,10 +271,10 @@ func (g *Gateway) RegisterDrop(paths []string) (dropID string, files []protocol.
 	g.lifecycle.Lock()
 	defer g.lifecycle.Unlock()
 	if g.closing {
-		return "", nil, nil, http.ErrServerClosed
+		return "", nil, report, nil, http.ErrServerClosed
 	}
 	g.drops[dropID] = registeredDrop{paths: valid, timer: time.AfterFunc(dropTransferTimeout, cleanup)}
-	return dropID, files, cleanup, nil
+	return dropID, files, report, cleanup, nil
 }
 
 func (g *Gateway) serveDrop(w http.ResponseWriter, r *http.Request) {
@@ -278,7 +303,7 @@ func (g *Gateway) serveDrop(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxDropBytes {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > MaxDropFileBytes {
 		http.NotFound(w, r)
 		return
 	}

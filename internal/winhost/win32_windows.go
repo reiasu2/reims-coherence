@@ -40,8 +40,6 @@ var (
 	getWindowRect    = user32.NewProc("GetWindowRect")
 	getClientRect    = user32.NewProc("GetClientRect")
 	windowFromPoint  = user32.NewProc("WindowFromPoint")
-	monitorFromRect  = user32.NewProc("MonitorFromRect")
-	getMonitorInfo   = user32.NewProc("GetMonitorInfoW")
 	isZoomed         = user32.NewProc("IsZoomed")
 	isIconic         = user32.NewProc("IsIconic")
 	setThreadDPI     = user32.NewProc("SetThreadDpiAwarenessContext")
@@ -72,12 +70,21 @@ var (
 	dragQueryFile    = shell32.NewProc("DragQueryFileW")
 	dragFinish       = shell32.NewProc("DragFinish")
 
+	monitorFromPoint  = user32.NewProc("MonitorFromPoint")
+	monitorFromRect   = user32.NewProc("MonitorFromRect")
+	monitorFromWindow = user32.NewProc("MonitorFromWindow")
+	getMonitorInfo    = user32.NewProc("GetMonitorInfoW")
+
+	setForegroundWindow = user32.NewProc("SetForegroundWindow")
+
 	createIconFromResourceEx = user32.NewProc("CreateIconFromResourceEx")
 	destroyIcon              = user32.NewProc("DestroyIcon")
 )
 
 const (
 	perMonitorAwareV2 = ^uintptr(3) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (-4)
+
+	monitorDefaultToNearest = 2
 
 	wsPopup            = 0x80000000
 	wsVisible          = 0x10000000
@@ -165,6 +172,28 @@ type winClass struct {
 
 type winPoint struct{ x, y int32 }
 type winRect struct{ left, top, right, bottom int32 }
+type winMonitorInfo struct {
+	cbSize  uint32
+	monitor winRect
+	work    winRect
+	flags   uint32
+}
+
+func monitorWorkAreaAt(x, y int, owner uintptr) winRect {
+	var monitor uintptr
+	switch {
+	case owner != 0:
+		monitor, _, _ = monitorFromWindow.Call(owner, monitorDefaultToNearest)
+	case unsafe.Sizeof(uintptr(0)) == 8:
+		pt := uint64(uint32(x)) | uint64(uint32(y))<<32
+		monitor, _, _ = monitorFromPoint.Call(uintptr(pt), monitorDefaultToNearest)
+	default:
+		monitor, _, _ = monitorFromPoint.Call(uintptr(x), uintptr(y), monitorDefaultToNearest)
+	}
+	info := winMonitorInfo{cbSize: uint32(unsafe.Sizeof(winMonitorInfo{}))}
+	getMonitorInfo.Call(monitor, uintptr(unsafe.Pointer(&info)))
+	return info.work
+}
 
 func windowAtPoint(pt winPoint) uintptr {
 	if unsafe.Sizeof(uintptr(0)) == 8 {

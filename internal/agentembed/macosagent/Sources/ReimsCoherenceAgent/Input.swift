@@ -11,6 +11,8 @@ final class GuestInput {
     private var buttonsDown: [UInt32: Set<String>] = [:]
     private var lastMouseLocation: CGPoint?
     private var lastFocusedWindowID: UInt32?
+    private var lastScrollFocusWindowID: UInt32?
+    private var lastScrollFocusAt: UInt64 = 0
     private static let shellOwnerNames: Set<String> = ["Window Server", "Dock", "Control Center", "Notification Center"]
     private static let shellBundleIDs: Set<String> = [
         "com.apple.dock", "com.apple.controlcenter", "com.apple.notificationcenterui",
@@ -20,6 +22,7 @@ final class GuestInput {
     func discardWindow(_ id: UInt32) {
         buttonsDown.removeValue(forKey: id)
         if lastFocusedWindowID == id { lastFocusedWindowID = nil }
+        if lastScrollFocusWindowID == id { lastScrollFocusWindowID = nil }
     }
 
     private func isFrontmostApp(pid: Int32) -> Bool {
@@ -33,28 +36,36 @@ final class GuestInput {
         let ownPID = ProcessInfo.processInfo.processIdentifier
         for entry in windows {
             if entry[kCGWindowNumber as String] as? UInt32 == window.id { return true }
-            guard entry[kCGWindowLayer as String] as? Int32 == 0,
-                  let alpha = entry[kCGWindowAlpha as String] as? Double, alpha > 0,
+            guard entry[kCGWindowIsOnscreen as String] as? Bool ?? true,
+                  entry[kCGWindowLayer as String] as? Int32 == 0,
+                  (entry[kCGWindowAlpha as String] as? Double ?? 1) > 0,
                   let pid = entry[kCGWindowOwnerPID as String] as? Int32, pid != ownPID,
                   let rect = entry[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: rect as CFDictionary),
                   bounds.width >= 120, bounds.height >= 80,
                   !bounds.intersection(window.bounds).isEmpty,
-                  !Self.shellOwnerNames.contains(entry[kCGWindowOwnerName as String] as? String ?? "")
+                  !Self.shellOwnerNames.contains(entry[kCGWindowOwnerName as String] as? String ?? ""),
+                  let ownerApp = NSRunningApplication(processIdentifier: pid), ownerApp.activationPolicy == .regular,
+                  !Self.shellBundleIDs.contains((ownerApp.bundleIdentifier ?? "").lowercased())
             else { continue }
-            if let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier?.lowercased(),
-               Self.shellBundleIDs.contains(bundleID) { continue }
+            if pid == window.pid, (entry[kCGWindowName as String] as? String ?? "").isEmpty { continue }
             return false
         }
         return false
     }
 
-    func isWindowReadyForScroll(_ window: GuestWindow) -> Bool {
-        lastFocusedWindowID == window.id && isFrontmostApp(pid: window.pid) && isWindowUnoccluded(window)
+    func prepareForScroll(_ window: GuestWindow) async {
+        // Never query CGWindowListCopyWindowInfo or sleep/poll on every wheel tick.
+        if lastFocusedWindowID == window.id && isFrontmostApp(pid: window.pid) { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if lastScrollFocusWindowID == window.id && now &- lastScrollFocusAt < 1_000_000_000 { return }
+        lastScrollFocusWindowID = window.id
+        lastScrollFocusAt = now
+        try? await focus(window, confirmKeyboardFocus: false)
     }
 
     func focus(_ window: GuestWindow, confirmKeyboardFocus: Bool = true) async throws {
-        if isWindowReadyForScroll(window) { return }
+        if lastFocusedWindowID == window.id && isFrontmostApp(pid: window.pid) && isWindowUnoccluded(window) { return }
         guard let app = NSRunningApplication(processIdentifier: window.pid) else {
             throw AgentFailure("focus_failed", "Could not activate the application for window \(window.id).")
         }
