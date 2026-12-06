@@ -2738,9 +2738,14 @@
       on('input-custom-path', 'input', (e) => { setCustomFormField('path', e && e.target ? e.target.value : ''); });
       on('input-custom-args', 'input', (e) => { setCustomFormField('argsText', e && e.target ? e.target.value : ''); });
 
-      on('custom-app-form', 'submit', (e) => {
-        if (e && typeof e.preventDefault === 'function') e.preventDefault();
+      on('btn-save-custom-app', 'click', () => {
         void saveCustomApp();
+      });
+      on('custom-app-form', 'keydown', (e) => {
+        if (e && e.key === 'Enter' && !e.isComposing && e.target && String(e.target.tagName || '').toUpperCase() === 'INPUT') {
+          if (typeof e.preventDefault === 'function') e.preventDefault();
+          void saveCustomApp();
+        }
       });
 
       on('btn-refresh-windows', 'click', () => { void refreshWindows({ refresh: true }); });

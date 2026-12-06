@@ -1650,7 +1650,7 @@ html, body {
         <div class="coh-card-head">
           <span data-i18n="customAppFormTitle">添加自定义应用</span>
         </div>
-        <form id="custom-app-form" class="coh-form-grid" novalidate>
+        <div id="custom-app-form" class="coh-form-grid">
           <div class="coh-field">
             <label class="coh-label" for="input-custom-name" data-i18n="customFieldName">应用名称</label>
             <input id="input-custom-name" class="coh-input" type="text" spellcheck="false" autocomplete="off">
@@ -1670,9 +1670,9 @@ html, body {
           <div class="coh-field-error is-hidden" id="custom-form-error" role="alert"></div>
           <div class="coh-form-actions">
             <button type="button" class="coh-btn coh-btn-ghost" id="btn-cancel-custom-app" data-i18n="cancel">取消</button>
-            <button type="submit" class="coh-btn coh-btn-primary" id="btn-save-custom-app" data-i18n="saveCustomApp">保存应用</button>
+            <button type="button" class="coh-btn coh-btn-primary" id="btn-save-custom-app" data-i18n="saveCustomApp">保存应用</button>
           </div>
-        </form>
+        </div>
       </section>
 
       <!-- Apps Empty / Disconnected State -->
@@ -4650,9 +4650,14 @@ html, body {
       on('input-custom-path', 'input', (e) => { setCustomFormField('path', e && e.target ? e.target.value : ''); });
       on('input-custom-args', 'input', (e) => { setCustomFormField('argsText', e && e.target ? e.target.value : ''); });
 
-      on('custom-app-form', 'submit', (e) => {
-        if (e && typeof e.preventDefault === 'function') e.preventDefault();
+      on('btn-save-custom-app', 'click', () => {
         void saveCustomApp();
+      });
+      on('custom-app-form', 'keydown', (e) => {
+        if (e && e.key === 'Enter' && !e.isComposing && e.target && String(e.target.tagName || '').toUpperCase() === 'INPUT') {
+          if (typeof e.preventDefault === 'function') e.preventDefault();
+          void saveCustomApp();
+        }
       });
 
       on('btn-refresh-windows', 'click', () => { void refreshWindows({ refresh: true }); });

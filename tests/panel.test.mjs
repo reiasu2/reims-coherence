@@ -268,7 +268,7 @@ function createMockDocument() {
   make('btn-refresh-apps', 'button');
   make('btn-toggle-custom-form', 'button');
   make('custom-app-card', 'section');
-  make('custom-app-form', 'form');
+  make('custom-app-form', 'div');
   make('input-custom-name', 'input');
   make('input-custom-bundle', 'input');
   make('input-custom-path', 'input');
@@ -507,6 +507,11 @@ test('static panel assets obey Reims-Go L4 sandbox security rules', () => {
 
   const htmlMarkupOnly = html.replace(styleBlockRe, '').replace(scriptBlockRe, '');
   assert.equal(/\son[a-z]+\s*=/i.test(htmlMarkupOnly), false, 'index.html must not contain inline event handlers');
+  assert.equal(/<form\b/i.test(htmlMarkupOnly), false, 'index.html must not use <form> (Reims-Go iframe sandbox omits allow-forms)');
+  assert.equal(/\btype\s*=\s*["']submit["']/i.test(htmlMarkupOnly), false, 'index.html must not use type="submit" inside sandboxed iframe');
+  for (const m of htmlMarkupOnly.matchAll(/<button\b([^>]*)>/gi)) {
+    assert.equal(/\btype\s*=\s*["']button["']/i.test(m[1]), true, `every <button> in index.html must declare type="button": ${m[0]}`);
+  }
 
   // No dynamic code execution or closing script tag in JS
   const closingScriptRe = new RegExp('</' + 'script', 'i');
@@ -2936,6 +2941,71 @@ test('autoPopOutNewWindows and rememberWindowLayout default to false, handle leg
     doc.getElementById('pref-remember-layout-desc').textContent,
     "Save each app's Windows position and restore previously open Coherence windows after reconnecting.",
   );
+
+  ctrl.destroy();
+  host.bridge.destroy();
+});
+
+test('custom app saves via button click and Enter on input without sandbox-blocked form submit', async () => {
+  const doc = createMockDocument();
+  const savedPayloads = [];
+  const host = createMockHost({
+    'command.invoke': ({ command, args }) => {
+      if (command === 'status') return sampleConnectedStatus();
+      if (command === 'apps-list') return { apps: sampleApps() };
+      if (command === 'windows-list') return { windows: [] };
+      if (command === 'apps-custom-save') {
+        savedPayloads.push(args);
+        return { customApps: [{ id: 'c-' + savedPayloads.length, ...args }] };
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  });
+
+  const ctrl = panel.createPanelController({ bridge: host.bridge, doc, pollIntervalMs: 0 });
+  await ctrl.init();
+
+  doc.getElementById('btn-toggle-custom-form').dispatchEvent('click');
+  const nameInput = doc.getElementById('input-custom-name');
+  const pathInput = doc.getElementById('input-custom-path');
+  nameInput.value = 'iTerm';
+  nameInput.dispatchEvent('input', { target: nameInput });
+  pathInput.value = '/Applications/iTerm.app';
+  pathInput.dispatchEvent('input', { target: pathInput });
+
+  // Direct button click saves without form submit
+  doc.getElementById('btn-save-custom-app').dispatchEvent('click');
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(savedPayloads.length, 1);
+  assert.equal(savedPayloads[0].name, 'iTerm');
+  assert.equal(savedPayloads[0].path, '/Applications/iTerm.app');
+
+  // Reopen form: IME composing Enter and button Enter must not save; input Enter saves
+  doc.getElementById('btn-toggle-custom-form').dispatchEvent('click');
+  nameInput.value = 'Ghostty';
+  nameInput.dispatchEvent('input', { target: nameInput });
+  pathInput.value = '/Applications/Ghostty.app';
+  pathInput.dispatchEvent('input', { target: pathInput });
+
+  const formEl = doc.getElementById('custom-app-form');
+  formEl.dispatchEvent('keydown', { key: 'Enter', isComposing: true, target: nameInput });
+  formEl.dispatchEvent('keydown', { key: 'Enter', isComposing: false, target: doc.getElementById('btn-cancel-custom-app') });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(savedPayloads.length, 1);
+
+  let prevented = false;
+  formEl.dispatchEvent('keydown', {
+    key: 'Enter',
+    isComposing: false,
+    target: pathInput,
+    preventDefault: () => { prevented = true; },
+  });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(prevented, true);
+  assert.equal(savedPayloads.length, 2);
+  assert.equal(savedPayloads[1].name, 'Ghostty');
 
   ctrl.destroy();
   host.bridge.destroy();
