@@ -43,6 +43,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Build panel
+        run: node scripts/build-panel.mjs
       - name: Run Go & panel tests
         shell: pwsh
         run: |

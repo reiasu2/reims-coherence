@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
@@ -478,6 +480,20 @@ function sampleWindows() {
     },
   ];
 }
+
+test('panel build supplies identical HTML at both Reims-Go view entry paths', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coherence-panel-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'plugin.json'), 'utf8'));
+  const entry = manifest.contributes.views[0].entry;
+  const html = fs.readFileSync(path.join(repoRoot, entry));
+  fs.mkdirSync(path.join(dir, manifest.entry.panelDir));
+  fs.writeFileSync(path.join(dir, entry), html);
+
+  execFileSync(process.execPath, [path.join(repoRoot, 'scripts', 'build-panel.mjs')], { cwd: dir });
+  assert.deepEqual(fs.readFileSync(path.join(dir, entry)), html);
+  assert.deepEqual(fs.readFileSync(path.join(dir, manifest.entry.panelDir, entry)), html);
+});
 
 test('static panel assets obey Reims-Go L4 sandbox security rules', () => {
   const html = fs.readFileSync(path.join(repoRoot, 'panel', 'index.html'), 'utf8');
