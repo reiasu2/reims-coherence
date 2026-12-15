@@ -122,7 +122,7 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var spec: CaptureSpec
     private var policy: CapturePolicy
     private var lastEncodeAt: UInt64 = 0
-    private var lastPacket: Data?
+    private var hasPublishedFrame = false
     private var lastFrame: Data?
     private var liveLayout: LiveLayout?
     private var needsFullFrame = true
@@ -152,7 +152,7 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         stateLock.withLock {
             finished = true
             cancelPendingPNG()
-            lastPacket = nil
+            hasPublishedFrame = false
             lastFrame = nil
         }
     }
@@ -166,6 +166,7 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.spec = spec
             frameGeneration &+= 1
             needsFullFrame = true
+            lastFrame = nil
             cancelPendingPNG()
         }
     }
@@ -194,23 +195,27 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
     }
 
-    func replayLatestPacket() {
+    // A delta invalidates the previous full image. A new connection cannot use
+    // that image as a base, even if the window has stopped producing samples.
+    func replayIfCurrent() -> Bool {
         stateLock.withLock {
             needsFullFrame = true
-            guard !finished, !policy.minimized else { return }
-            if let lastPacket { _ = submit(self, lastPacket, false) }
+            guard !finished, !policy.minimized, hasPublishedFrame else { return true }
+            guard let lastFrame else { return false }
+            _ = submit(self, lastFrame, false)
+            return true
         }
     }
 
     var hasFrame: Bool {
-        stateLock.withLock { lastPacket != nil }
+        stateLock.withLock { hasPublishedFrame }
     }
 
     func deliverStaticImage(_ cgImage: CGImage, spec: CaptureSpec) {
         pngQueue.async {
             let generation: UInt64? = self.stateLock.withLock {
                 guard !self.finished, !self.policy.minimized,
-                      self.lastPacket == nil, self.spec == spec else { return nil }
+                      !self.hasPublishedFrame, self.spec == spec else { return nil }
                 return self.frameGeneration
             }
             guard let generation else { return }
@@ -220,7 +225,7 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             }
             self.stateLock.withLock {
                 guard !self.finished, !self.policy.minimized, self.spec == spec,
-                      self.frameGeneration == generation, self.lastPacket == nil else { return }
+                      self.frameGeneration == generation, !self.hasPublishedFrame else { return }
                 self.publishFull(packet, layout: nil)
             }
         }
@@ -250,10 +255,11 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
         let frame: Frame? = stateLock.withLock {
             guard !finished, !policy.minimized,
-                  status == .complete || status == .started || (status == .idle && lastPacket == nil) else { return nil }
+                  status == .complete || status == .started || (status == .idle && !hasPublishedFrame) else { return nil }
             let now = DispatchTime.now().uptimeNanoseconds
             if !policy.active, policy.multiWindow, now - lastEncodeAt < policy.backgroundInterval {
                 needsFullFrame = true
+                lastFrame = nil
                 return nil
             }
             lastEncodeAt = now
@@ -279,7 +285,7 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     // Call with stateLock held.
     private func publishFull(_ packet: Data, layout: LiveLayout?) {
-        lastPacket = packet
+        hasPublishedFrame = true
         lastFrame = packet
         liveLayout = layout
         let continuous = submit(self, packet, false)
