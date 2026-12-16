@@ -865,8 +865,15 @@ final class AgentConnection {
 
     private func activateFrames(for id: UInt32, replay: Bool = false) {
         guard let capture = captures[id], tracked[id] == capture.spec.pid, !minimizedWindows.contains(id) else { return }
-        if frameScheduler.register(windowID: id, output: capture.output) || replay {
-            capture.output.replayLatestPacket()
+        guard frameScheduler.register(windowID: id, output: capture.output) || replay else { return }
+        guard !capture.output.replayIfCurrent() else { return }
+        // Drop queued deltas before retiring their source. The subscription stays
+        // tracked so reconcile starts a fresh stream even for a static window.
+        removeCapture(id)
+        let taskID = UUID()
+        backgroundTasks[taskID] = Task {
+            defer { backgroundTasks.removeValue(forKey: taskID) }
+            await stop(capture)
         }
     }
 
@@ -899,7 +906,10 @@ final class AgentConnection {
                 let openedAt = DispatchTime.now()
                 if hasOpened {
                     // Replay resets the delta chain before the new socket can drain the queue.
-                    for capture in captures.values { capture.output.replayLatestPacket() }
+                    if let awaitingSubscriptionAck { frameScheduler.remove(awaitingSubscriptionAck) }
+                    for id in Array(captures.keys) where awaitingSubscriptionAck != id {
+                        activateFrames(for: id, replay: true)
+                    }
                 }
                 hasOpened = true
                 frameSocketReady = true
