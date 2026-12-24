@@ -468,7 +468,7 @@ func TestDedicatedFrameWebSocket(t *testing.T) {
 	}
 	pingControl()
 	go func() {
-		_, err := s.SubscribeWindow(ctx, frame.WindowID, 123, 1000)
+		_, err := s.SubscribeWindow(ctx, frame.WindowID, 123, protocol.CaptureTarget{TargetScaleMilli: 1000})
 		result <- err
 	}()
 	subscribe := readMessage[*protocol.SubscribeWindow](t, control)

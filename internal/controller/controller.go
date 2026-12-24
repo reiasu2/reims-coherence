@@ -515,9 +515,9 @@ func (c *Controller) windowCallbacks() winhost.Callbacks {
 		OnFocus: func(id uint32, pid int32) {
 			c.focusWindow(id, pid, false)
 		},
-		OnResize: func(id uint32, pid int32, width, height int) {
+		OnResize: func(id uint32, pid int32, width, height int, target protocol.CaptureTarget) {
 			c.withOpenWindow("resize_window", id, pid, false, func(s *bridge.Session) error {
-				return s.ResizeWindow(context.Background(), id, pid, width, height, c.host.WindowScaleMilli(id))
+				return s.ResizeWindow(context.Background(), id, pid, width, height, target)
 			})
 		},
 		OnBoundsChanged: func(id uint32, pid int32, x, y, width, height int) {
@@ -1163,7 +1163,7 @@ func (c *Controller) subscribeWindow(ctx context.Context, s *bridge.Session, id 
 		}
 	}
 	start := time.Now()
-	_, err := s.SubscribeWindow(ctx, id, pid, c.host.WindowScaleMilli(id))
+	_, err := s.SubscribeWindow(ctx, id, pid, c.host.WindowCaptureTarget(id))
 	report(commandError("subscribe_window", id, pid, start, err))
 	// Preserve native visibility changes received while waiting for the subscription.
 	c.visibilityMu.Lock()

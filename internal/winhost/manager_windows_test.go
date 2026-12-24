@@ -437,7 +437,10 @@ func TestWindowsManagerLifecycle(t *testing.T) {
 		OnClose: func(id uint32, pid int32, byUser bool) {
 			closed <- closedWindow{id, pid, byUser, mgr.HasWindow(id)}
 		},
-		OnResize: func(id uint32, pid int32, width, height int) {
+		OnResize: func(id uint32, pid int32, width, height int, target protocol.CaptureTarget) {
+			if target != mgr.WindowCaptureTarget(id) {
+				t.Errorf("unexpected resize target %+v", target)
+			}
 			resized <- [4]int{int(id), int(pid), width, height}
 		},
 	})
@@ -499,6 +502,10 @@ func TestWindowsManagerLifecycle(t *testing.T) {
 			}
 			if w.client.width() != w.toPixels(290) || w.client.height() != w.toPixels(180) {
 				return fmt.Errorf("window %d client size %dx%d at %d DPI", id, w.client.width(), w.client.height(), w.dpi)
+			}
+			target := mgr.WindowCaptureTarget(id)
+			if target.TargetPixelWidth != w.client.width() || target.TargetPixelHeight != w.client.height() || target.TargetScaleMilli != (w.dpi*1000+48)/96 {
+				return fmt.Errorf("window %d stale capture target %+v after guest resize", id, target)
 			}
 			title := make([]uint16, 32)
 			length, _, err := readTitle.Call(w.hwnd, uintptr(unsafe.Pointer(&title[0])), uintptr(len(title)))
@@ -607,6 +614,94 @@ func TestWindowsManagerLifecycle(t *testing.T) {
 	if err := mgr.OpenWindow(WindowSpec{WindowID: 99, Width: 200, Height: 150}); !errors.Is(err, errClosed) {
 		t.Errorf("OpenWindow after Close = %v", err)
 	}
+}
+
+func TestWindowsCaptureTargetKeepsPhysicalResize(t *testing.T) {
+	type resize struct {
+		width, height int
+		target        protocol.CaptureTarget
+	}
+	changes := make(chan resize, 4)
+	clicks := make(chan protocol.MouseEvent, 1)
+	m := NewManager(Callbacks{
+		OnMouse: func(event protocol.MouseEvent) {
+			if event.Kind == "down" {
+				clicks <- event
+			}
+		},
+		OnResize: func(_ uint32, _ int32, width, height int, target protocol.CaptureTarget) {
+			changes <- resize{width, height, target}
+		},
+	}).(*windowsManager)
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	spec := WindowSpec{WindowID: 1, Width: 240, Height: 160, Borderless: true}
+	if err := m.OpenWindow(spec); err != nil {
+		t.Fatal(err)
+	}
+	checkResize := func(pixels int) {
+		t.Helper()
+		want := resize{241, 160, protocol.CaptureTarget{TargetScaleMilli: 2000, TargetPixelWidth: pixels, TargetPixelHeight: 320}}
+		select {
+		case got := <-changes:
+			if got != want || m.WindowCaptureTarget(1) != want.target {
+				t.Fatalf("resize = %+v, cached = %+v, want %+v", got, m.WindowCaptureTarget(1), want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("missing resize to %d pixels", pixels)
+		}
+	}
+	if err := m.submit(func() error {
+		w := m.open[1]
+		initial := m.WindowCaptureTarget(1)
+		if initial.TargetPixelWidth != w.client.width() || initial.TargetPixelHeight != w.client.height() || initial.TargetScaleMilli != (w.dpi*1000+48)/96 {
+			return fmt.Errorf("initial target = %+v", initial)
+		}
+		suggested := winRect{left: 20, top: 20, right: 501, bottom: 340}
+		sendMessage.Call(w.hwnd, wmDPIChanged, 192|192<<16, uintptr(unsafe.Pointer(&suggested)))
+		return nil
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	checkResize(481)
+	spec.Width = 241
+	if err := m.UpdateWindow(spec); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.WindowCaptureTarget(1); got.TargetPixelWidth != 481 {
+		t.Fatalf("guest echo changed the physical width to %d", got.TargetPixelWidth)
+	}
+	if err := m.PushFrame(protocol.FramePacket{WindowID: 1, Width: 481, Height: 320, ScaleMilli: 1996,
+		Format: protocol.FrameFormatBGRA32, Payload: make([]byte, 481*320*4)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.submit(func() error {
+		w := m.open[1]
+		if w.frame.width != 481 {
+			return fmt.Errorf("frame width = %d", w.frame.width)
+		}
+		w.emitMouse(winPoint{x: 240, y: 319}, "down", "left", 1, 0, 0)
+		return nil
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case click := <-clicks:
+		if math.Abs(click.X-240.0*241/481) > 1e-6 || click.Y != 159.5 {
+			t.Fatalf("odd-width click at (%g, %g)", click.X, click.Y)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing click")
+	}
+	if err := m.submit(func() error {
+		return m.open[1].placeClient(false, true, false, false, 482, 320, false)
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	checkResize(482)
 }
 
 func TestClampRectToWorkArea(t *testing.T) {

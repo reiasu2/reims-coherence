@@ -34,7 +34,7 @@ type memoryHost struct {
 	framesAtClose int
 	tray          winhost.TrayState
 	foreground    uint32
-	scaleMilli    int
+	target        protocol.CaptureTarget
 }
 
 func (m *memoryHost) OpenWindow(spec winhost.WindowSpec) error {
@@ -107,13 +107,13 @@ func (m *memoryHost) WindowBounds(id uint32) (x, y, width, height int, ok bool) 
 	return spec.X, spec.Y, spec.Width, spec.Height, open && !spec.IsPopup
 }
 
-func (m *memoryHost) WindowScaleMilli(id uint32) int {
+func (m *memoryHost) WindowCaptureTarget(id uint32) protocol.CaptureTarget {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.windows[id]; ok {
-		return m.scaleMilli
+		return m.target
 	}
-	return 0
+	return protocol.CaptureTarget{}
 }
 
 func (m *memoryHost) OpenWindowIDs() []uint32 {
@@ -491,19 +491,18 @@ func TestSidecarCommands(t *testing.T) {
 	f.send(protocol.WindowsSnapshot{RequestID: listWindows.RequestID, Windows: []protocol.GuestWindow{w}, ActivePID: 7})
 	equal(t, f.finish(refreshWindows)["windows"], []protocol.GuestWindow{w})
 
+	target := protocol.CaptureTarget{TargetScaleMilli: 1500, TargetPixelWidth: 750, TargetPixelHeight: 525}
 	f.host.mu.Lock()
-	f.host.scaleMilli = 1500
+	f.host.target = target
 	f.host.mu.Unlock()
 	opened := f.begin("windows-open", `{"windowId":40,"pid":7}`)
 	subscribe := f.acceptSubscribe()
-	equal(t, subscribe, &protocol.SubscribeWindow{RequestID: subscribe.RequestID, WindowID: 40, PID: 7, FollowPopups: true, MaxFPS: 60, Format: "png", TargetScaleMilli: 1500})
+	equal(t, subscribe, &protocol.SubscribeWindow{RequestID: subscribe.RequestID, WindowID: 40, PID: 7, FollowPopups: true, MaxFPS: 60, Format: "png", CaptureTarget: target})
 	equal(t, f.finish(opened)["openWindowIds"], []uint32{40})
-	f.host.mu.Lock()
-	f.host.scaleMilli = 2000
-	f.host.mu.Unlock()
-	f.host.callbacks.OnResize(w.ID, w.PID, 500, 350)
+	target = protocol.CaptureTarget{TargetScaleMilli: 2000, TargetPixelWidth: 999, TargetPixelHeight: 700}
+	f.host.callbacks.OnResize(w.ID, w.PID, 500, 350, target)
 	equal(t, expect[*protocol.ResizeWindow](f), &protocol.ResizeWindow{
-		WindowID: w.ID, PID: w.PID, Width: 500, Height: 350, TargetScaleMilli: 2000,
+		WindowID: w.ID, PID: w.PID, Width: 500, Height: 350, CaptureTarget: target,
 	})
 	f.send(protocol.CursorChanged{Cursor: "ibeam"})
 	select {
@@ -606,7 +605,7 @@ func TestWindowFollowingCallbacksAndDisconnect(t *testing.T) {
 		defer f.mu.Unlock()
 		return f.focusBlocked[main.ID] == 0
 	})
-	f.host.callbacks.OnResize(main.ID, main.PID, 800, 500)
+	f.host.callbacks.OnResize(main.ID, main.PID, 800, 500, protocol.CaptureTarget{})
 	equal(t, expect[*protocol.ResizeWindow](f).Width, 800)
 	mouse := protocol.MouseEvent{WindowID: main.ID, PID: main.PID, Kind: "down", Button: "left", X: 2}
 	f.host.callbacks.OnMouse(mouse)
@@ -1248,7 +1247,7 @@ func TestFocusRejectionBlocksKeyboardUntilConfirmed(t *testing.T) {
 	equal(t, focus.WindowID, w.ID)
 	f.host.callbacks.OnKey(key)
 	f.host.callbacks.OnText(in)
-	f.host.callbacks.OnResize(w.ID, w.PID, 100, 100)
+	f.host.callbacks.OnResize(w.ID, w.PID, 100, 100, protocol.CaptureTarget{})
 	equal(t, expect[*protocol.ResizeWindow](f).WindowID, w.ID)
 	f.send(protocol.Error{RequestID: id, Code: "focus_failed"})
 	waitForFocus(true)

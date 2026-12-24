@@ -8,6 +8,8 @@ import (
 	"math"
 	"syscall"
 	"unsafe"
+
+	"github.com/reiasu2/reims-coherence/internal/protocol"
 )
 
 const (
@@ -184,7 +186,6 @@ func (m *windowsManager) create(spec WindowSpec) error {
 		}
 	}
 	m.open[spec.WindowID] = w
-	w.cacheScale()
 	w.updateFileDrop()
 	if !spec.IsPopup {
 		showWindow.Call(hwnd, 5) // SW_SHOW
@@ -195,6 +196,7 @@ func (m *windowsManager) create(spec WindowSpec) error {
 		setWindowPos.Call(hwnd, 0, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow) // HWND_TOP
 		setForegroundWindow.Call(hwnd)
 	}
+	w.syncCaptureTarget()
 	w.updating = false
 	return nil
 }
@@ -249,7 +251,12 @@ func (w *nativeWindow) update(spec WindowSpec) error {
 		oldExStyle &^= wsExTopmost
 	}
 	w.updating = true
-	defer func() { w.updating = false }()
+	defer func() {
+		if !w.minimized {
+			w.syncCaptureTarget()
+		}
+		w.updating = false
+	}()
 	if exStyle != oldExStyle {
 		showWindow.Call(w.hwnd, 0) // SW_HIDE before changing taskbar presence.
 		defer func() {
@@ -310,11 +317,16 @@ func (w *nativeWindow) update(spec WindowSpec) error {
 		spec.X != old.X || spec.Y != old.Y || spec.OffsetX != old.OffsetX || spec.OffsetY != old.OffsetY)
 	reframe := style != oldStyle || exStyle != oldExStyle
 	var err error
-	if !resize && reframe {
-		// Keep the current client size when switching chrome after a local resize.
-		err = w.placeClient(move, true, true, false, w.client.width(), w.client.height(), false)
-	} else if move || resize || reframe {
-		err = w.placeClient(move, resize, reframe, false, w.toPixels(spec.Width), w.toPixels(spec.Height), false)
+	if move || resize || reframe {
+		// A guest echo of a rounded logical size must not move the edge by a pixel.
+		width, height := w.client.width(), w.client.height()
+		if resize && spec.Width != w.toLogical(width) {
+			width = w.toPixels(spec.Width)
+		}
+		if resize && spec.Height != w.toLogical(height) {
+			height = w.toPixels(spec.Height)
+		}
+		err = w.placeClient(move, resize || reframe, reframe, false, width, height, false)
 	}
 	if reframe {
 		zoomed, _, _ := isZoomed.Call(w.hwnd)
@@ -410,12 +422,6 @@ func (w *nativeWindow) toPixels(logical int) int {
 	return int((scaled + 48) / 96)
 }
 
-func (w *nativeWindow) cacheScale() {
-	w.manager.pendingMu.Lock()
-	w.manager.windowScales[w.spec.WindowID] = (w.dpi*1000 + 48) / 96
-	w.manager.pendingMu.Unlock()
-}
-
 func (w *nativeWindow) borderlessResizeEdge() int {
 	if zoomed, _, _ := isZoomed.Call(w.hwnd); zoomed != 0 {
 		return 0
@@ -476,7 +482,7 @@ func (w *nativeWindow) close(byUser bool) error {
 	id, pid := w.spec.WindowID, w.spec.PID
 	delete(w.manager.open, id)
 	w.manager.pendingMu.Lock()
-	delete(w.manager.windowScales, id)
+	delete(w.manager.windowTargets, id)
 	pending := w.manager.pendingFrames[id]
 	delete(w.manager.pendingFrames, id)
 	w.manager.pendingMu.Unlock()
@@ -819,20 +825,15 @@ func (w *nativeWindow) sizeChanged() error {
 	if ok, _, err := getClientRect.Call(w.hwnd, uintptr(unsafe.Pointer(&client))); ok == 0 {
 		return fmt.Errorf("get window %d client bounds: %w", w.spec.WindowID, err)
 	}
-	if client == w.client {
-		return nil
-	}
-	previous := w.client
-	w.client = client
-	w.cancelPendingDrag()
-	if ok, _, err := invalidateRect.Call(w.hwnd, 0, 0); ok == 0 {
-		return fmt.Errorf("invalidate resized window %d: %w", w.spec.WindowID, err)
+	if client != w.client {
+		w.client = client
+		w.cancelPendingDrag()
+		if ok, _, err := invalidateRect.Call(w.hwnd, 0, 0); ok == 0 {
+			return fmt.Errorf("invalidate resized window %d: %w", w.spec.WindowID, err)
+		}
 	}
 	if !w.updating {
-		width, height := w.toLogical(client.width()), w.toLogical(client.height())
-		if width != w.toLogical(previous.width()) || height != w.toLogical(previous.height()) {
-			w.notifyResize(width, height)
-		}
+		w.syncCaptureTarget()
 	}
 	return nil
 }
@@ -841,10 +842,24 @@ func (w *nativeWindow) toLogical(pixels int) int {
 	return (pixels*96 + w.dpi/2) / w.dpi
 }
 
-func (w *nativeWindow) notifyResize(width, height int) {
-	if cb := w.manager.cb.OnResize; cb != nil && width > 0 && height > 0 {
-		id, pid := w.spec.WindowID, w.spec.PID
-		w.manager.enqueueCallback(callbackEntry{run: func() { cb(id, pid, width, height) }, windowID: id, kind: callbackResize})
+func (w *nativeWindow) syncCaptureTarget() {
+	id, pid := w.spec.WindowID, w.spec.PID
+	target := protocol.CaptureTarget{
+		TargetScaleMilli:  (w.dpi*1000 + 48) / 96,
+		TargetPixelWidth:  w.client.width(),
+		TargetPixelHeight: w.client.height(),
+	}
+	w.manager.pendingMu.Lock()
+	previous := w.manager.windowTargets[id]
+	w.manager.windowTargets[id] = target
+	w.manager.pendingMu.Unlock()
+	cb := w.manager.cb.OnResize
+	if w.updating || previous == target || cb == nil {
+		return
+	}
+	width, height := w.toLogical(target.TargetPixelWidth), w.toLogical(target.TargetPixelHeight)
+	if width > 0 && height > 0 {
+		w.manager.enqueueCallback(callbackEntry{run: func() { cb(id, pid, width, height, target) }, windowID: id, kind: callbackResize})
 	}
 }
 
@@ -862,25 +877,22 @@ func (w *nativeWindow) dpiChanged(dpi int, rect uintptr) error {
 	if w.spec.IsPopup {
 		x, y = w.clampPosition(x, y, suggested.width(), suggested.height())
 	}
-	dpiChanged := w.dpi != dpi
 	w.dpi = dpi
-	if dpiChanged && w.manager.open[w.spec.WindowID] == w {
-		w.cacheScale()
-	}
 	updating := w.updating
 	w.updating = true
-	defer func() { w.updating = updating }()
-	if ok, _, err := setWindowPos.Call(w.hwnd, 0, uintptr(x), uintptr(y),
-		uintptr(suggested.width()), uintptr(suggested.height()), swpNoZOrder|swpNoActivate); ok == 0 {
+	ok, _, err := setWindowPos.Call(w.hwnd, 0, uintptr(x), uintptr(y),
+		uintptr(suggested.width()), uintptr(suggested.height()), swpNoZOrder|swpNoActivate)
+	w.updating = updating
+	if !updating && !w.minimized {
+		w.syncCaptureTarget()
+	}
+	if ok == 0 {
 		return fmt.Errorf("apply window %d DPI bounds: %w", w.spec.WindowID, err)
 	}
 	if !w.spec.IsPopup {
 		if iconic, _, _ := isIconic.Call(w.hwnd); iconic == 0 {
 			w.syncPopups(0)
 		}
-	}
-	if dpiChanged && !updating {
-		w.notifyResize(w.toLogical(w.client.width()), w.toLogical(w.client.height()))
 	}
 	return nil
 }

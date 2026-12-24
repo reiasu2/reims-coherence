@@ -1,3 +1,4 @@
+import Accelerate
 import AppKit
 import CoreImage
 import CoreMedia
@@ -9,25 +10,42 @@ import UniformTypeIdentifiers
 private let maxFrameDim = 8192
 private let maxFramePixels = 4096 * 2160
 
+struct CaptureTarget: Equatable, Sendable {
+    let scale: CGFloat
+    var pixels: CGSize?
+
+    func pixelSize(for size: CGSize, liveScale: CGFloat) -> CGSize {
+        // A guest-side resize can leave the last client size stale. Keep only axes
+        // that still round back to the corresponding window size in points.
+        func dimension(_ points: CGFloat, _ actual: CGFloat?) -> CGFloat {
+            if let actual, (actual / scale).rounded() == points {
+                return min(actual, (points * liveScale).rounded())
+            }
+            return (points * min(scale, liveScale)).rounded()
+        }
+        return CGSize(width: dimension(size.width, pixels?.width), height: dimension(size.height, pixels?.height))
+    }
+}
+
 struct CaptureSpec: Equatable, Sendable {
     let windowID: UInt32
     let pid: Int32
     let size: CGSize
-    let scale: CGFloat
+    let sourceSize: CGSize
+    let pixelSize: CGSize
     let popup: Bool
     let maxFPS: Int32
-    private let scalesToFit: Bool
 
     @MainActor
-    init(window: GuestWindow, maxFPS: Int32, targetScale: CGFloat? = nil) {
+    init(window: GuestWindow, maxFPS: Int32, target: CaptureTarget?) {
         windowID = window.id
         pid = window.pid
         size = window.bounds.size
         popup = window.isPopup
         self.maxFPS = maxFPS
         let liveScale = Self.liveDisplayScale(for: window.bounds)
-        scale = targetScale.map { min(liveScale, max(1.0, $0)) } ?? liveScale
-        scalesToFit = scale < liveScale
+        pixelSize = (target ?? CaptureTarget(scale: liveScale)).pixelSize(for: size, liveScale: liveScale)
+        sourceSize = CGSize(width: (size.width * liveScale).rounded(), height: (size.height * liveScale).rounded())
     }
 
     private static func liveDisplayScale(for bounds: CGRect) -> CGFloat {
@@ -49,11 +67,16 @@ struct CaptureSpec: Equatable, Sendable {
         return 2
     }
 
-    var configuration: SCStreamConfiguration { configuration(fps: maxFPS) }
+    var configuration: SCStreamConfiguration { configuration(fps: maxFPS, screenshot: true) }
 
-    func configuration(fps: Int32) -> SCStreamConfiguration {
-        let rawW = ceil(size.width * scale)
-        let rawH = ceil(size.height * scale)
+    func configuration(fps: Int32, screenshot: Bool = false) -> SCStreamConfiguration {
+        // Use native pixels for a single high-quality reduction. Screenshots bypass the
+        // stream encoder, and a native buffer must still fit within the frame budget.
+        let native = !screenshot && pixelSize.width > size.width &&
+            sourceSize.width <= CGFloat(maxFrameDim) && sourceSize.height <= CGFloat(maxFrameDim) &&
+            sourceSize.width * sourceSize.height <= CGFloat(maxFramePixels)
+        let rawW = native ? sourceSize.width : pixelSize.width
+        let rawH = native ? sourceSize.height : pixelSize.height
         let fit = min(1, CGFloat(maxFrameDim) / rawW, CGFloat(maxFrameDim) / rawH,
                       sqrt(CGFloat(maxFramePixels) / (rawW * rawH)))
         let settings = SCStreamConfiguration()
@@ -63,8 +86,9 @@ struct CaptureSpec: Equatable, Sendable {
         settings.queueDepth = 3
         settings.pixelFormat = kCVPixelFormatType_32BGRA
         settings.showsCursor = false
-        settings.scalesToFit = scalesToFit
+        settings.scalesToFit = rawW < sourceSize.width || rawH < sourceSize.height || fit < 1
         if #available(macOS 14.0, *) {
+            settings.preservesAspectRatio = false
             settings.captureResolution = .best
             settings.ignoreShadowsSingleWindow = true
             settings.ignoreGlobalClipSingleWindow = true
@@ -164,6 +188,8 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     func updateSpec(_ spec: CaptureSpec) {
         stateLock.withLock {
             self.spec = spec
+            lastPacket = nil
+            lastFrame = nil
             frameGeneration &+= 1
             needsFullFrame = true
             cancelPendingPNG()
@@ -339,6 +365,21 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         guard let baseAddress = CVPixelBufferGetBaseAddress(buffer) else { return false }
         let byteCount = bytesPerRow * height
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        let target = frame.spec.pixelSize
+        let source = CGSize(width: width, height: height)
+        if source == frame.spec.sourceSize, target != source {
+            guard let scaled = CGContext(data: nil, width: Int(target.width), height: Int(target.height),
+                                         bitsPerComponent: 8, bytesPerRow: 0, space: srgbColorSpace,
+                                         bitmapInfo: bitmapInfo.rawValue) else { return false }
+            var input = vImage_Buffer(data: baseAddress, height: vImagePixelCount(height),
+                                      width: vImagePixelCount(width), rowBytes: bytesPerRow)
+            var output = vImage_Buffer(data: scaled.data, height: vImagePixelCount(scaled.height),
+                                       width: vImagePixelCount(scaled.width), rowBytes: scaled.bytesPerRow)
+            guard vImageScale_ARGB8888(&input, &output, nil, vImage_Flags(kvImageHighQualityResampling)) == kvImageNoError,
+                  let image = scaled.makeImage() else { return false }
+            return encodeLiveImage(image, attachments: attachments, frame: frame, allowsDelta: allowsDelta,
+                                   sourceSize: source) { image }
+        }
         func makeImage(_ provider: CGDataProvider) -> CGImage? {
             CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
                     bytesPerRow: bytesPerRow, space: srgbColorSpace, bitmapInfo: bitmapInfo,
@@ -356,7 +397,8 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     }
 
     private func encodeLiveImage(_ bitmap: CGImage, attachments: [SCStreamFrameInfo: Any],
-                                 frame: Frame, allowsDelta: Bool, snapshot: () -> CGImage?) -> Bool {
+                                 frame: Frame, allowsDelta: Bool, sourceSize: CGSize? = nil,
+                                 snapshot: () -> CGImage?) -> Bool {
         let rect = (attachments[.contentRect] as? NSDictionary).flatMap {
             CGRect(dictionaryRepresentation: $0 as CFDictionary)
         }
@@ -365,10 +407,12 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             ?? frame.spec.size.width
 
         let bounds = CGRect(x: 0, y: 0, width: bitmap.width, height: bitmap.height)
+        let source = CGRect(origin: .zero, size: sourceSize ?? bounds.size)
+        let transform = CGAffineTransform(scaleX: bounds.width / source.width, y: bounds.height / source.height)
         let crop: CGRect
         if let rect, !rect.isEmpty, let surfaceScale = attachments[.scaleFactor] as? CGFloat {
-            // The frame metadata and CGImage crop both use a top-left origin.
-            crop = rect.applying(CGAffineTransform(scaleX: surfaceScale, y: surfaceScale)).integral.intersection(bounds)
+            // Content is in points, dirty rectangles in source pixels. Both use a top-left origin.
+            crop = rect.applying(transform.scaledBy(x: surfaceScale, y: surfaceScale)).integral.intersection(bounds)
         } else {
             crop = bounds
         }
@@ -381,7 +425,7 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
         if allowsDelta,
            stateLock.withLock({ !needsFullFrame && liveLayout == layout && frameGeneration == frame.generation }),
-           let dirty = dirtyRegion(attachments[.dirtyRects], in: bounds, crop: crop) {
+           let dirty = dirtyRegion(attachments[.dirtyRects], in: source, transform: transform, crop: crop) {
             let dirtyArea = dirty.width * dirty.height
             let fullArea = crop.width * crop.height
             if dirtyArea * 100 <= fullArea * 55,
@@ -419,7 +463,7 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         return true
     }
 
-    private func dirtyRegion(_ value: Any?, in bounds: CGRect, crop: CGRect) -> CGRect? {
+    private func dirtyRegion(_ value: Any?, in bounds: CGRect, transform: CGAffineTransform, crop: CGRect) -> CGRect? {
         guard let entries = value as? [Any], !entries.isEmpty else { return nil }
         var union = CGRect.null
         for entry in entries {
@@ -438,7 +482,7 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             union = union.union(rect)
         }
         guard !union.isNull else { return nil }
-        let clipped = union.intersection(crop)
+        let clipped = union.applying(transform).intersection(crop)
         guard !clipped.isEmpty else { return nil }
         let relative = clipped.offsetBy(dx: -crop.minX, dy: -crop.minY).insetBy(dx: -8, dy: -8)
         let x = floor(relative.minX / 8) * 8

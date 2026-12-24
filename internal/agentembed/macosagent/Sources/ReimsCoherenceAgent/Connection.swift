@@ -8,13 +8,17 @@ private struct Subscription: Equatable {
     let pid: Int32
     let maxFPS: Int32
     let followPopups: Bool
-    var targetScale: CGFloat?
+    var target: CaptureTarget?
 }
 
 private extension Command {
-    var targetScale: CGFloat? {
+    var captureTarget: CaptureTarget? {
         guard let targetScaleMilli, targetScaleMilli > 0 else { return nil }
-        return min(4.0, max(1.0, CGFloat(targetScaleMilli) / 1000.0))
+        let scale = min(4.0, max(1.0, CGFloat(targetScaleMilli) / 1000.0))
+        guard let targetPixelWidth, let targetPixelHeight, targetPixelWidth > 0, targetPixelHeight > 0 else {
+            return CaptureTarget(scale: scale)
+        }
+        return CaptureTarget(scale: scale, pixels: CGSize(width: Int(targetPixelWidth), height: Int(targetPixelHeight)))
     }
 }
 
@@ -64,7 +68,7 @@ private final class CommandQueue: @unchecked Sendable {
         defer { lock.unlock() }
         let entry = (command: command, enqueuedAt: DispatchTime.now())
         if let tail = pending.last?.command, tail.windowId == command.windowId, tail.type == command.type {
-            if (command.type == "resize_window" && (command.targetScale != nil || tail.targetScale == nil))
+            if (command.type == "resize_window" && (command.captureTarget != nil || tail.captureTarget == nil))
                 || (command.type == "input_mouse" && command.kind == "move" && tail.kind == "move") {
                 pending[pending.count - 1] = entry
                 return true
@@ -445,8 +449,8 @@ final class AgentConnection {
                 throw AgentFailure("invalid_request", "subscribe_window requires a positive maxFps and PNG format.")
             }
             let subscription = Subscription(pid: window.pid, maxFPS: fps, followPopups: command.followPopups == true,
-                                            targetScale: command.targetScale)
-            let spec = CaptureSpec(window: window, maxFPS: fps, targetScale: subscription.targetScale)
+                                            target: command.captureTarget)
+            let spec = CaptureSpec(window: window, maxFPS: fps, target: subscription.target)
             // The first caller already reports the result of an in-progress attempt.
             while let pending = starting[window.id] { _ = await pending.result }
             try Task.checkCancellation()
@@ -504,7 +508,23 @@ final class AgentConnection {
                 do { try await send(response) }
                 catch { logAgentError("Could not report file drop result: \(error.localizedDescription)") }
             }
-        case "focus_window", "resize_window", "close_window", "input_mouse", "input_key", "input_text":
+        case "resize_window":
+            let window = try requestedWindow(command, refresh: true)
+            let width = try command.require(command.width, "width")
+            let height = try command.require(command.height, "height")
+            if let target = command.captureTarget, let subscription = subscriptions[window.id],
+               subscription.pid == window.pid, subscription.target != target {
+                subscriptions[window.id]?.target = target
+                subscriptionRevision += 1
+                retries.removeValue(forKey: window.id)
+            }
+            // Crossing monitors or dragging one physical pixel can leave the point size unchanged.
+            if width == window.width && height == window.height { return nil }
+            guard permissions.accessibility else {
+                throw AgentFailure("permission_required", "Grant Accessibility permission to resize windows.")
+            }
+            try await input.resize(window, width: width, height: height)
+        case "focus_window", "close_window", "input_mouse", "input_key", "input_text":
             guard permissions.accessibility else {
                 throw AgentFailure("permission_required", "Grant Accessibility permission to control windows and send input.")
             }
@@ -516,14 +536,6 @@ final class AgentConnection {
                 try await input.focus(window)
                 if let requestID = command.requestId {
                     return CommandAckMessage(requestId: requestID, windowId: window.id)
-                }
-            case "resize_window":
-                try await input.resize(window, width: command.require(command.width, "width"), height: command.require(command.height, "height"))
-                if let targetScale = command.targetScale, let subscription = subscriptions[window.id],
-                   subscription.pid == window.pid, subscription.targetScale != targetScale {
-                    subscriptions[window.id]?.targetScale = targetScale
-                    subscriptionRevision += 1
-                    retries.removeValue(forKey: window.id)
                 }
             case "close_window":
                 let requestID = try command.require(command.requestId, "requestId")
@@ -640,8 +652,9 @@ final class AgentConnection {
 
     private func subscription(for window: GuestWindow) -> Subscription? {
         if let direct = subscriptions[window.id], direct.pid == window.pid { return direct }
-        guard window.isPopup, let owner = window.ownerWindowId, let parent = subscriptions[owner],
+        guard window.isPopup, let owner = window.ownerWindowId, var parent = subscriptions[owner],
               parent.pid == window.pid, parent.followPopups else { return nil }
+        parent.target?.pixels = nil
         return parent
     }
 
@@ -710,7 +723,7 @@ final class AgentConnection {
         let subscribed = windows.compactMap { window in subscription(for: window).map { (window, $0) } }
         tracked = Dictionary(uniqueKeysWithValues: subscribed.map { ($0.0.id, $0.0.pid) })
         let desired = permissions.screenRecording ? Dictionary(uniqueKeysWithValues: subscribed.map { window, rule in
-            (window.id, CaptureSpec(window: window, maxFPS: rule.maxFPS, targetScale: rule.targetScale))
+            (window.id, CaptureSpec(window: window, maxFPS: rule.maxFPS, target: rule.target))
         }) : [:]
         retries = retries.filter { tracked[$0.key] != nil }
 

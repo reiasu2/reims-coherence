@@ -77,7 +77,7 @@ type windowsManager struct {
 	hasPendingCursor bool
 	pendingTray      *TrayState
 	pendingFrames    map[uint32]pendingFrame
-	windowScales     map[uint32]int
+	windowTargets    map[uint32]protocol.CaptureTarget
 	wakePosted       atomic.Bool
 
 	// Only the UI thread accesses the windows and their state.
@@ -107,7 +107,7 @@ func NewManager(cb Callbacks) Manager {
 		cb:            cb,
 		done:          make(chan struct{}),
 		open:          make(map[uint32]*nativeWindow),
-		windowScales:  make(map[uint32]int),
+		windowTargets: make(map[uint32]protocol.CaptureTarget),
 		pendingFrames: make(map[uint32]pendingFrame),
 		drainedFrames: make(map[uint32]pendingFrame),
 		callbackCond:  sync.NewCond(&sync.Mutex{}),
@@ -197,7 +197,7 @@ func (m *windowsManager) run(ready chan<- struct{}) {
 		frame.recycle()
 	}
 	clear(m.pendingFrames)
-	clear(m.windowScales)
+	clear(m.windowTargets)
 	m.pendingTray = nil
 	m.pendingMu.Unlock()
 	m.removeTray()
@@ -454,7 +454,7 @@ func (m *windowsManager) PrepareFrame(frame protocol.FramePacket) (func(bool), e
 			return
 		}
 		m.pendingMu.Lock()
-		if _, open := m.windowScales[id]; !open {
+		if _, open := m.windowTargets[id]; !open {
 			m.pendingMu.Unlock()
 			recyclePixels(b.pixels)
 			return
@@ -492,7 +492,7 @@ func (m *windowsManager) CloseWindow(windowID uint32) error {
 func (m *windowsManager) HasWindow(windowID uint32) bool {
 	m.pendingMu.Lock()
 	defer m.pendingMu.Unlock()
-	_, open := m.windowScales[windowID]
+	_, open := m.windowTargets[windowID]
 	return open
 }
 
@@ -508,16 +508,16 @@ func (m *windowsManager) WindowBounds(windowID uint32) (x, y, width, height int,
 	return
 }
 
-func (m *windowsManager) WindowScaleMilli(windowID uint32) int {
+func (m *windowsManager) WindowCaptureTarget(windowID uint32) protocol.CaptureTarget {
 	m.pendingMu.Lock()
 	defer m.pendingMu.Unlock()
-	return m.windowScales[windowID]
+	return m.windowTargets[windowID]
 }
 
 func (m *windowsManager) OpenWindowIDs() []uint32 {
 	m.pendingMu.Lock()
-	ids := make([]uint32, 0, len(m.windowScales))
-	for id := range m.windowScales {
+	ids := make([]uint32, 0, len(m.windowTargets))
+	for id := range m.windowTargets {
 		ids = append(ids, id)
 	}
 	m.pendingMu.Unlock()

@@ -35,7 +35,7 @@ type WindowSpec struct {
 
 type Callbacks struct {
 	OnFocus                func(windowID uint32, pid int32)
-	OnResize               func(windowID uint32, pid int32, width, height int)
+	OnResize               func(windowID uint32, pid int32, width, height int, target protocol.CaptureTarget)
 	OnBoundsChanged        func(windowID uint32, pid int32, x, y, width, height int)
 	OnMinimized            func(windowID uint32, pid int32, minimized bool)
 	OnClose                func(windowID uint32, pid int32, byUser bool)
@@ -85,7 +85,7 @@ type Manager interface {
 	CloseWindow(windowID uint32) error
 	HasWindow(windowID uint32) bool
 	WindowBounds(windowID uint32) (x, y, width, height int, ok bool)
-	WindowScaleMilli(windowID uint32) int
+	WindowCaptureTarget(windowID uint32) protocol.CaptureTarget
 	OpenWindowIDs() []uint32
 	SetPreferences(prefs protocol.Preferences)
 	SetCursor(name string)

@@ -288,11 +288,11 @@ func (s *Session) LaunchApp(ctx context.Context, bundleID, path string, args []s
 	return s.command(ctx, id, protocol.LaunchApp{RequestID: id, BundleID: bundleID, Path: path, Args: args}, requestTimeout, writeTimeout)
 }
 
-func (s *Session) SubscribeWindow(ctx context.Context, windowID uint32, pid int32, targetScaleMilli int) (*protocol.CommandAckMessage, error) {
+func (s *Session) SubscribeWindow(ctx context.Context, windowID uint32, pid int32, target protocol.CaptureTarget) (*protocol.CommandAckMessage, error) {
 	id := s.requestID()
 	return s.command(ctx, id, protocol.SubscribeWindow{
 		RequestID: id, WindowID: windowID, PID: pid, FollowPopups: true, MaxFPS: 60, Format: "png",
-		TargetScaleMilli: max(0, targetScaleMilli),
+		CaptureTarget: target,
 	}, requestTimeout, writeTimeout)
 }
 
@@ -321,9 +321,9 @@ func (s *Session) FocusWindow(ctx context.Context, id uint32, pid int32) error {
 	return err
 }
 
-func (s *Session) ResizeWindow(ctx context.Context, id uint32, pid int32, width, height, targetScaleMilli int) error {
+func (s *Session) ResizeWindow(ctx context.Context, id uint32, pid int32, width, height int, target protocol.CaptureTarget) error {
 	return s.send(ctx, protocol.ResizeWindow{
-		WindowID: id, PID: pid, Width: width, Height: height, TargetScaleMilli: max(0, targetScaleMilli),
+		WindowID: id, PID: pid, Width: width, Height: height, CaptureTarget: target,
 	})
 }
 

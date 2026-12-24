@@ -59,7 +59,8 @@ struct Command: Decodable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case type, requestId, ts, includeIcons, bundleId, args, windowId, pid, followPopups, maxFps, format, minimized
-        case width, height, targetScaleMilli, kind, x, y, button, clickCount, deltaX, deltaY, modifiers, vkCode, scanCode, extended, text, files, dropId
+        case width, height, targetScaleMilli, targetPixelWidth, targetPixelHeight
+        case kind, x, y, button, clickCount, deltaX, deltaY, modifiers, vkCode, scanCode, extended, text, files, dropId
         case targetPath = "path"
     }
 
@@ -77,6 +78,8 @@ struct Command: Decodable, Sendable {
     let maxFps: Int32?
     let format: String?
     let targetScaleMilli: Int32?
+    let targetPixelWidth: Int32?
+    let targetPixelHeight: Int32?
     let width: Double?
     let height: Double?
     let kind: String?

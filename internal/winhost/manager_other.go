@@ -22,7 +22,9 @@ func (unsupportedManager) HasWindow(uint32) bool                { return false }
 func (unsupportedManager) WindowBounds(uint32) (int, int, int, int, bool) {
 	return 0, 0, 0, 0, false
 }
-func (unsupportedManager) WindowScaleMilli(uint32) int         { return 0 }
+func (unsupportedManager) WindowCaptureTarget(uint32) protocol.CaptureTarget {
+	return protocol.CaptureTarget{}
+}
 func (unsupportedManager) OpenWindowIDs() []uint32             { return []uint32{} }
 func (unsupportedManager) SetPreferences(protocol.Preferences) {}
 func (unsupportedManager) SetCursor(string)                    {}

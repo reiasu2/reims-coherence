@@ -174,7 +174,11 @@ func (w *nativeWindow) emitMouse(pt winPoint, kind, button string, clicks, delta
 		width, height := float64(w.spec.Width), float64(w.spec.Height)
 		dstX, dstY, dstW, dstH := 0, 0, w.client.width(), w.client.height()
 		if w.frame.scaleMilli != 0 {
-			width, height = w.frame.logicalSize()
+			// A pixel-matched frame rounds each axis independently. Its horizontal
+			// scale cannot recover the guest height, especially for narrow windows.
+			if w.frame.width != dstW || w.frame.height != dstH {
+				width, height = w.frame.logicalSize()
+			}
 			dstX, dstY, dstW, dstH = fitFrameRect(dstW, dstH, w.frame.width, w.frame.height)
 		}
 		x, y := clientToLogical(int(pt.x), int(pt.y), dstX, dstY, dstW, dstH, width, height)
