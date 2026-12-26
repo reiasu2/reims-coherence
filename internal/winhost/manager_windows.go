@@ -316,6 +316,17 @@ func (w *nativeWindow) presentFrames(pending pendingFrame) error {
 	previousDPI := w.contentDPI()
 	previousWidth, previousHeight := w.frame.width, w.frame.height
 	full := pending.full.pixels != nil
+	// ScreenCaptureKit can return the whole owner, with the menu already
+	// composited, for a popup ID. Leave both painting and hit testing to it.
+	if full && w.owner != nil && !pending.full.matchesWindowSize(w.spec) && pending.full.matchesWindowSize(w.owner.spec) {
+		pending.recycle()
+		if w.frame.pixels != nil {
+			recyclePixels(w.frame.pixels)
+			w.frame = bitmap{}
+			w.showInactive()
+		}
+		return nil
+	}
 	if full {
 		previous := w.frame
 		w.frame = pending.full
@@ -344,6 +355,9 @@ func (w *nativeWindow) presentFrames(pending pendingFrame) error {
 		if err != nil {
 			return err
 		}
+	}
+	if w.owner != nil && full && previousWidth == 0 {
+		w.showInactive()
 	}
 	if !w.spec.IsPopup && !w.minimized && (previousWidth != w.frame.width || previousHeight != w.frame.height) {
 		w.syncPopups(0)

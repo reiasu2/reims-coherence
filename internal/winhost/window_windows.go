@@ -169,11 +169,8 @@ func (m *windowsManager) create(spec WindowSpec) error {
 		w.updateIcons(spec.IconPNGBase64)
 	}
 	w.setAppUserModelID(windowAppUserModelID(spec.BundleID, spec.AppName))
-	showPopup := spec.IsPopup
-	if owner != nil {
-		iconic, _, _ := isIconic.Call(owner.hwnd)
-		showPopup = iconic == 0
-	}
+	// Wait for the first independent frame before covering the owner's menu.
+	showPopup := spec.IsPopup && owner == nil
 	if err := w.placeClient(spec.IsPopup || spec.HasPosition, true, true, showPopup, w.toPixels(spec.Width), w.toPixels(spec.Height), true); err != nil {
 		return errors.Join(err, w.destroy())
 	}
@@ -261,14 +258,7 @@ func (w *nativeWindow) update(spec WindowSpec) error {
 	}()
 	if exStyle != oldExStyle {
 		showWindow.Call(w.hwnd, 0) // SW_HIDE before changing taskbar presence.
-		defer func() {
-			if w.owner != nil {
-				if iconic, _, _ := isIconic.Call(w.owner.hwnd); iconic != 0 {
-					return
-				}
-			}
-			showWindow.Call(w.hwnd, 8) // SW_SHOWNA
-		}()
+		defer w.showInactive()
 		if err := w.setStyle(gwlExStyle, exStyle); err != nil {
 			return err
 		}
@@ -342,15 +332,18 @@ func (w *nativeWindow) update(spec WindowSpec) error {
 		zoomed, _, _ := isZoomed.Call(w.hwnd)
 		w.refreshDWM(zoomed != 0)
 	}
-	if err == nil && ownerChanged && owner != nil {
-		iconic, _, _ := isIconic.Call(owner.hwnd)
-		if iconic != 0 {
-			showWindow.Call(w.hwnd, 0)
-		} else {
-			showWindow.Call(w.hwnd, 8)
-		}
+	if err == nil && ownerChanged && exStyle == oldExStyle {
+		w.showInactive()
 	}
 	return err
+}
+
+func (w *nativeWindow) showInactive() {
+	if w.owner != nil && (w.owner.minimized || w.frame.pixels == nil) {
+		showWindow.Call(w.hwnd, 0) // SW_HIDE
+		return
+	}
+	showWindow.Call(w.hwnd, 8) // SW_SHOWNA
 }
 
 func (w *nativeWindow) setStyle(index, style uintptr) error {
@@ -431,6 +424,13 @@ func (w *nativeWindow) placeClient(move, resize, reframe, show bool, width, heig
 		return fmt.Errorf("place window %d: %w", w.spec.WindowID, err)
 	}
 	return nil
+}
+
+func (b bitmap) matchesWindowSize(spec WindowSpec) bool {
+	// The wire scale is rounded to thousandths and the crop to whole pixels.
+	scale := float64(b.scaleMilli) / 1000
+	return math.Abs(float64(b.width)-float64(spec.Width)*scale) <= 1+float64(spec.Width)/2000 &&
+		math.Abs(float64(b.height)-float64(spec.Height)*scale) <= 1+float64(spec.Height)/2000
 }
 
 func (w *nativeWindow) observeFrameDPI() {
@@ -515,7 +515,8 @@ func (w *nativeWindow) syncPopups(visibility uintptr) {
 			continue
 		}
 		if visibility != swpHideWindow {
-			w.manager.recordError(popup.placeClient(true, false, false, visibility == swpShowWindow, 0, 0, false))
+			show := visibility == swpShowWindow && popup.frame.pixels != nil
+			w.manager.recordError(popup.placeClient(true, false, false, show, 0, 0, false))
 			continue
 		}
 		flags := uintptr(swpNoActivate | swpNoZOrder | swpNoSize | swpNoMove | swpHideWindow)

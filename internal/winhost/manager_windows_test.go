@@ -1083,6 +1083,59 @@ func TestWindowsPaintFrameRect(t *testing.T) {
 	}
 }
 
+func TestWindowsPopupCapturedWithOwner(t *testing.T) {
+	m := NewManager(Callbacks{}).(*windowsManager)
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	owner := WindowSpec{WindowID: 1, PID: 42, Width: 1102, Height: 699}
+	popup := WindowSpec{WindowID: 2, PID: 42, Width: 140, Height: 211, IsPopup: true, OwnerWindowID: 1, OffsetX: 250, OffsetY: 120}
+	for _, spec := range []WindowSpec{owner, popup} {
+		if err := m.OpenWindow(spec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want bool) {
+		t.Helper()
+		if err := m.submit(func() error {
+			w := m.open[2]
+			if visible, _, _ := isWindowVisible.Call(w.hwnd); (visible != 0) != want {
+				return fmt.Errorf("popup visible = %v, want %v", visible != 0, want)
+			}
+			return nil
+		}, false); err != nil {
+			t.Error(err)
+		}
+	}
+	push := func(width, height, scale uint32) {
+		t.Helper()
+		if err := m.PushFrame(protocol.FramePacket{WindowID: 2, Width: width, Height: height, ScaleMilli: scale,
+			Format: protocol.FrameFormatBGRA32, Payload: make([]byte, width*height*4)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(false)
+	// Terminal on macOS 26 sends the entire owner including the menu at 0.223x.
+	push(245, 156, 223)
+	check(false)
+	if err := m.submit(func() error {
+		showWindow.Call(m.open[1].hwnd, 6) // SW_MINIMIZE
+		showWindow.Call(m.open[1].hwnd, 9) // SW_RESTORE
+		return nil
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	push(245, 369, 1750)
+	check(true)
+	push(245, 156, 223)
+	check(false)
+	push(70, 106, 500)
+	check(true)
+}
+
 func TestWindowsOwnedPopups(t *testing.T) {
 	m := NewManager(Callbacks{}).(*windowsManager)
 	t.Cleanup(func() {
@@ -1095,6 +1148,12 @@ func TestWindowsOwnedPopups(t *testing.T) {
 		spec.PID, spec.Width, spec.Height, spec.HasPosition = 42, 250, 180, true
 		if err := m.OpenWindow(spec); err != nil {
 			t.Fatal(err)
+		}
+		if spec.IsPopup {
+			if err := m.PushFrame(protocol.FramePacket{WindowID: spec.WindowID, Width: 250, Height: 180, ScaleMilli: 1000,
+				Format: protocol.FrameFormatBGRA32, Payload: make([]byte, 250*180*4)}); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	open(WindowSpec{WindowID: 1, X: 120, Y: 120})
@@ -1180,6 +1239,11 @@ func TestWindowsOwnedPopups(t *testing.T) {
 			return err
 		}
 		handles[6] = m.open[6].hwnd
+		if err := m.open[6].presentFrames(pendingFrame{full: bitmap{
+			width: 200, height: 150, scaleMilli: 1000, pixels: make([]byte, 200*150*4),
+		}}); err != nil {
+			return err
+		}
 		if err := check(6, first, false); err != nil {
 			return err
 		}
