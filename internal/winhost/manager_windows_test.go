@@ -616,6 +616,165 @@ func TestWindowsManagerLifecycle(t *testing.T) {
 	}
 }
 
+func TestWindowsNativeFrameScale(t *testing.T) {
+	clicks := make(chan protocol.MouseEvent, 1)
+	m := NewManager(Callbacks{OnMouse: func(event protocol.MouseEvent) {
+		if event.Kind == "down" {
+			clicks <- event
+		}
+	}}).(*windowsManager)
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	spec := WindowSpec{WindowID: 1, Width: 877, Height: 409, Borderless: true}
+	if err := m.OpenWindow(spec); err != nil {
+		t.Fatal(err)
+	}
+	onUI := func(run func(*nativeWindow) error) {
+		t.Helper()
+		if err := m.submit(func() error { return run(m.open[1]) }, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changeDPI := func(dpi, width, height int) {
+		t.Helper()
+		onUI(func(w *nativeWindow) error {
+			rect := winRect{right: int32(width), bottom: int32(height)}
+			sendMessage.Call(w.hwnd, wmDPIChanged, uintptr(dpi|dpi<<16), uintptr(unsafe.Pointer(&rect)))
+			return nil
+		})
+	}
+	push := func(width, height, scale uint32) {
+		t.Helper()
+		if err := m.PushFrame(protocol.FramePacket{WindowID: 1, Width: width, Height: height, ScaleMilli: scale,
+			Format: protocol.FrameFormatBGRA32, Payload: make([]byte, width*height*4)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(width, height, scale int) {
+		t.Helper()
+		onUI(func(w *nativeWindow) error {
+			want := protocol.CaptureTarget{TargetScaleMilli: scale, TargetPixelWidth: width, TargetPixelHeight: height}
+			if got := m.WindowCaptureTarget(1); got != want || w.client.width() != width || w.client.height() != height {
+				return fmt.Errorf("client %+v, capture target %+v, want %+v", w.client, got, want)
+			}
+			if w.toLogical(width) != spec.Width || w.toLogical(height) != spec.Height {
+				return fmt.Errorf("changed guest dimensions to %d × %d", w.toLogical(width), w.toLogical(height))
+			}
+			return nil
+		})
+	}
+	changeDPI(144, 1316, 614)
+	check(1316, 614, 1500)
+	push(877, 408, 1000)
+	check(1316, 614, 1500)
+	push(877, 409, 1000)
+	check(877, 409, 1500)
+	m.SetPreferences(protocol.Preferences{WindowStyle: "borderless", AllowUpscaling: true})
+	check(1316, 614, 1500)
+	m.SetPreferences(protocol.Preferences{WindowStyle: "borderless"})
+	check(877, 409, 1500)
+	onUI(func(w *nativeWindow) error {
+		if err := w.placeClient(false, true, false, false, 977, 449, false); err != nil {
+			return err
+		}
+		if x, y, width, height := w.frameRect(); x != 50 || y != 20 || width != 877 || height != 409 {
+			return fmt.Errorf("centered frame (%d, %d) %dx%d", x, y, width, height)
+		}
+		if w.inFrame(winPoint{x: 49, y: 20}) || !w.inFrame(winPoint{x: 50, y: 20}) {
+			return errors.New("incorrect hit testing at native frame edge")
+		}
+		popup := WindowSpec{OffsetX: 12, OffsetY: 27}
+		x, y, err := popup.screenPosition(w)
+		if err != nil {
+			return err
+		}
+		var origin winPoint
+		if ok, _, err := clientToScreen.Call(w.hwnd, uintptr(unsafe.Pointer(&origin))); ok == 0 {
+			return err
+		}
+		if x-int(origin.x) != 62 || y-int(origin.y) != 47 {
+			return fmt.Errorf("popup origin (%d, %d) relative to %+v", x, y, origin)
+		}
+		if err := w.placeClient(false, true, false, false, 877, 409, false); err != nil {
+			return err
+		}
+		w.emitMouse(winPoint{x: 876, y: 408}, "down", "left", 1, 0, 0)
+		return nil
+	})
+	select {
+	case click := <-clicks:
+		if click.X != 876 || click.Y != 408 {
+			t.Fatalf("native click at (%g, %g)", click.X, click.Y)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing click")
+	}
+	changeDPI(192, 1169, 545)
+	check(877, 409, 2000)
+	push(1754, 818, 2000)
+	check(1754, 818, 2000)
+	changeDPI(144, 1316, 614)
+	push(1316, 614, 1501)
+	check(1316, 614, 1500)
+	push(895, 425, 1000)
+	check(1316, 614, 1500)
+	spec.Width, spec.Height = 895, 425
+	if err := m.UpdateWindow(spec); err != nil {
+		t.Fatal(err)
+	}
+	check(895, 425, 1500)
+
+	// Terminal on macOS 26: the visible capture is smaller than the 175% client.
+	spec.Width, spec.Height = 877, 499
+	if err := m.UpdateWindow(spec); err != nil {
+		t.Fatal(err)
+	}
+	changeDPI(168, 1535, 873)
+	push(1521, 866, 1734)
+	check(1535, 873, 1750)
+	onUI(func(w *nativeWindow) error {
+		x, y, width, height := w.frameRect()
+		if x != 7 || y != 3 || width != 1521 || height != 866 {
+			return fmt.Errorf("fractional frame (%d, %d) %dx%d, want (7, 3) 1521x866", x, y, width, height)
+		}
+		if w.inFrame(winPoint{x: 6, y: 3}) || w.inFrame(winPoint{x: 7, y: 869}) || !w.inFrame(winPoint{x: 1527, y: 868}) {
+			return errors.New("fractional frame hit test does not match the displayed pixels")
+		}
+		var origin winPoint
+		if ok, _, err := clientToScreen.Call(w.hwnd, uintptr(unsafe.Pointer(&origin))); ok == 0 {
+			return err
+		}
+		popup := WindowSpec{OffsetX: 800, OffsetY: 450}
+		px, py, err := popup.screenPosition(w)
+		if err != nil {
+			return err
+		}
+		if px-int(origin.x) != 7+1387 || py-int(origin.y) != 3+781 {
+			return fmt.Errorf("fractional popup origin (%d, %d) relative to %+v", px, py, origin)
+		}
+		w.emitMouse(winPoint{x: 1527, y: 868}, "down", "left", 1, 0, 0)
+		return nil
+	})
+	select {
+	case click := <-clicks:
+		if math.Abs(click.X-1520.0*877/1521) > 1e-6 || math.Abs(click.Y-865.0*499/866) > 1e-6 {
+			t.Fatalf("fractional click at (%g, %g)", click.X, click.Y)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing fractional click")
+	}
+	m.SetPreferences(protocol.Preferences{WindowStyle: "borderless", AllowUpscaling: true})
+	onUI(func(w *nativeWindow) error {
+		if _, _, width, height := w.frameRect(); width != 1533 || height != 873 {
+			return fmt.Errorf("explicit enlargement = %dx%d", width, height)
+		}
+		return nil
+	})
+}
+
 func TestWindowsCaptureTargetKeepsPhysicalResize(t *testing.T) {
 	type resize struct {
 		width, height int
@@ -1420,7 +1579,12 @@ func TestWindowsInputMessages(t *testing.T) {
 	if err := m.OpenWindow(spec); err != nil {
 		t.Fatal(err)
 	}
-	frame := protocol.FramePacket{WindowID: 42, Width: 2, Height: 2, ScaleMilli: 2000, Format: protocol.FrameFormatBGRA32, Payload: make([]byte, 16)}
+	target := m.WindowCaptureTarget(42)
+	frame := protocol.FramePacket{
+		WindowID: 42, Width: uint32(target.TargetPixelWidth), Height: uint32(target.TargetPixelHeight),
+		ScaleMilli: uint32(target.TargetScaleMilli), Format: protocol.FrameFormatBGRA32,
+		Payload: make([]byte, target.TargetPixelWidth*target.TargetPixelHeight*4),
+	}
 	if err := m.PushFrame(frame); err != nil {
 		t.Fatal(err)
 	}

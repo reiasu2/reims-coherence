@@ -1044,6 +1044,7 @@ func (c *Controller) windowSpec(w, owner protocol.GuestWindow) winhost.WindowSpe
 		Width: int(w.Width), Height: int(w.Height), X: int(w.X), Y: int(w.Y), HasPosition: true,
 		IsPopup: w.IsPopup, Borderless: c.state.Preferences.WindowStyle == "borderless",
 		InputMode: c.state.Preferences.InputMode, CtrlToCmd: c.state.Preferences.CtrlToCmd, WinToCmd: c.state.Preferences.WinToCmd,
+		AllowUpscaling:  c.state.Preferences.AllowUpscaling,
 		FileDropEnabled: c.state.Preferences.FileDropEnabled,
 	}
 	for _, app := range c.apps {

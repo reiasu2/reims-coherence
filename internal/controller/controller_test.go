@@ -128,6 +128,7 @@ func (m *memoryHost) SetPreferences(prefs protocol.Preferences) {
 	m.preferences = prefs
 	for id, spec := range m.windows {
 		spec.Borderless, spec.InputMode, spec.CtrlToCmd = prefs.WindowStyle == "borderless", prefs.InputMode, prefs.CtrlToCmd
+		spec.AllowUpscaling = prefs.AllowUpscaling
 		spec.WinToCmd = prefs.WinToCmd
 		spec.FileDropEnabled = prefs.FileDropEnabled
 		m.windows[id] = spec
@@ -511,14 +512,14 @@ func TestSidecarCommands(t *testing.T) {
 	case <-f.ctx.Done():
 		t.Fatal(f.ctx.Err())
 	}
-	prefs := protocol.Preferences{WindowStyle: "borderless", InputMode: "passthrough", CtrlToCmd: false}
-	equal(t, f.invoke("settings-update", `{"windowStyle":"borderless","inputMode":"passthrough","ctrlToCmd":false}`)["preferences"], prefs)
+	prefs := protocol.Preferences{WindowStyle: "borderless", AllowUpscaling: true, InputMode: "passthrough", CtrlToCmd: false}
+	equal(t, f.invoke("settings-update", `{"windowStyle":"borderless","allowUpscaling":true,"inputMode":"passthrough","ctrlToCmd":false}`)["preferences"], prefs)
 	state, err := f.store.LoadState()
 	if err != nil {
 		t.Fatal(err)
 	}
 	equal(t, state.Preferences, prefs)
-	if spec := f.host.spec(40); !spec.Borderless || spec.InputMode != "passthrough" || spec.CtrlToCmd {
+	if spec := f.host.spec(40); !spec.Borderless || !spec.AllowUpscaling || spec.InputMode != "passthrough" || spec.CtrlToCmd {
 		t.Fatalf("preferences did not reach the window: %+v", spec)
 	}
 	for _, enabled := range []bool{true, false} {

@@ -315,6 +315,7 @@ function createMockDocument() {
     btn.dataset.inputMode = val;
     inputGroup.appendChild(btn);
   }
+  make('pref-allow-upscaling', 'input');
   make('toggle-ctrl-to-cmd', 'input');
   make('pref-win-to-cmd', 'input');
   make('pref-auto-hide-vm', 'input');
@@ -1980,7 +1981,9 @@ test('Stage Manager banner displays when enabled, dismisses, resets after turnin
   host.bridge.destroy();
 });
 
-test('autoHideVMWindow and desktopShortcutsEnabled default to false, toggle via switches, roll back on error, and retry', async () => {
+test('upscaling, auto-hide and desktop shortcuts default to off and update via switches', async () => {
+  assert.equal(panel.DEFAULT_PREFERENCES.allowUpscaling, false);
+  assert.equal(panel.normalizePreferences({}).allowUpscaling, false);
   assert.equal(panel.DEFAULT_PREFERENCES.autoHideVMWindow, false);
   assert.equal(panel.DEFAULT_PREFERENCES.desktopShortcutsEnabled, false);
 
@@ -2082,6 +2085,17 @@ test('autoHideVMWindow and desktopShortcutsEnabled default to false, toggle via 
   assert.equal(ctrl.getState().preferences.desktopShortcutsEnabled, true);
   assert.equal(shortcutsToggle.checked, true);
   assert.equal(doc.getElementById('error-banner').classList.contains('is-hidden'), false);
+
+  const upscaleToggle = doc.getElementById('pref-allow-upscaling');
+  assert.equal(upscaleToggle.checked, false);
+  for (const allowUpscaling of [true, false]) {
+    upscaleToggle.checked = allowUpscaling;
+    upscaleToggle.dispatchEvent('change', { target: upscaleToggle });
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(updateCalls.at(-1), { allowUpscaling });
+    assert.equal(ctrl.getState().preferences.allowUpscaling, allowUpscaling);
+    assert.equal(upscaleToggle.checked, allowUpscaling);
+  }
 
   ctrl.destroy();
   host.bridge.destroy();

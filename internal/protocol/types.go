@@ -74,6 +74,7 @@ type GuestWindow struct {
 type Preferences struct {
 	WindowStyle             string `json:"windowStyle"` // "native" | "borderless"
 	InputMode               string `json:"inputMode"`   // "host_ime" | "passthrough"
+	AllowUpscaling          bool   `json:"allowUpscaling"`
 	CtrlToCmd               bool   `json:"ctrlToCmd"`
 	WinToCmd                bool   `json:"winToCmd"`
 	AutoHideVMWindow        bool   `json:"autoHideVMWindow"`

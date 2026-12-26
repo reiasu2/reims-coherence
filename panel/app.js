@@ -11,6 +11,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   const DEFAULT_PREFERENCES = {
     windowStyle: 'native',
+    allowUpscaling: false,
     inputMode: 'host_ime',
     ctrlToCmd: true,
     winToCmd: false,
@@ -152,6 +153,8 @@
       windowStyleNativeDesc: '支持贴靠分屏、任务栏与标准标题栏',
       windowStyleBorderless: '无边框 macOS 样式',
       windowStyleBorderlessDesc: '保留 macOS 原生标题栏与极简外观；可直接拖动顶部栏或按住 Alt 拖动，四边可缩放',
+      settingAllowUpscaling: '允许放大低分辨率窗口',
+      settingAllowUpscalingDesc: '默认按原始像素显示，文字更清晰。开启后窗口会跟随 Windows 缩放，文字可能变糊。想兼顾大小和清晰度，可在虚拟机中启用 HiDPI。',
       settingInputMode: '输入模式',
       settingInputModeDesc: '控制中文/多语种输入法及键盘事件在融合窗口中的传递方式。',
       inputModeHostIme: 'Windows 本地输入法上屏',
@@ -314,6 +317,8 @@
       windowStyleNativeDesc: 'Supports Snap layouts, taskbar grouping, and native title bar',
       windowStyleBorderless: 'Borderless macOS Style',
       windowStyleBorderlessDesc: 'Minimal frameless look preserving the macOS title bar; drag the top bar directly or hold Alt to drag, and resize from any edge',
+      settingAllowUpscaling: 'Enlarge low-resolution windows',
+      settingAllowUpscalingDesc: 'Windows use native pixels by default to keep text sharp. Matching Windows scaling can blur text. Enable HiDPI in the VM for larger, sharper windows.',
       settingInputMode: 'Input Mode',
       settingInputModeDesc: 'Control how IME text composition and keyboard events are forwarded.',
       inputModeHostIme: 'Windows Local IME',
@@ -377,6 +382,7 @@
     const prefs = raw && typeof raw === 'object' ? raw : {};
     return {
       windowStyle: prefs.windowStyle === 'borderless' ? 'borderless' : 'native',
+      allowUpscaling: Boolean(prefs.allowUpscaling),
       inputMode: prefs.inputMode === 'passthrough' ? 'passthrough' : 'host_ime',
       ctrlToCmd: prefs.ctrlToCmd !== undefined ? Boolean(prefs.ctrlToCmd) : DEFAULT_PREFERENCES.ctrlToCmd,
       winToCmd: prefs.winToCmd !== undefined ? Boolean(prefs.winToCmd) : DEFAULT_PREFERENCES.winToCmd,
@@ -2638,6 +2644,12 @@
         }
       }
 
+      const upscaleToggle = el('pref-allow-upscaling');
+      if (upscaleToggle) {
+        upscaleToggle.checked = state.preferences.allowUpscaling;
+        upscaleToggle.disabled = state.savingSettings;
+      }
+
       const ctrlToggle = el('toggle-ctrl-to-cmd');
       if (ctrlToggle) {
         ctrlToggle.checked = Boolean(state.preferences.ctrlToCmd);
@@ -2774,6 +2786,10 @@
           });
         }
       }
+
+      on('pref-allow-upscaling', 'change', (e) => {
+        void updateSettings({ allowUpscaling: e.target.checked });
+      });
 
       on('toggle-ctrl-to-cmd', 'change', (e) => {
         const checked = Boolean(e && e.target && e.target.checked);

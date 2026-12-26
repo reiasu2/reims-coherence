@@ -25,6 +25,7 @@ type nativeWindow struct {
 	owner             *nativeWindow
 	hwnd              uintptr
 	dpi               int
+	frameDPI          int
 	client            winRect
 	frame             bitmap
 	bigIcon           uintptr
@@ -77,7 +78,8 @@ func (spec WindowSpec) screenPosition(owner *nativeWindow) (int, int, error) {
 	if ok, _, err := clientToScreen.Call(owner.hwnd, uintptr(unsafe.Pointer(&origin))); ok == 0 {
 		return 0, 0, fmt.Errorf("get popup %d owner client origin: %w", spec.WindowID, err)
 	}
-	return int(origin.x) + owner.toPixels(spec.OffsetX), int(origin.y) + owner.toPixels(spec.OffsetY), nil
+	x, y := owner.framePoint(spec.OffsetX, spec.OffsetY)
+	return int(origin.x) + x, int(origin.y) + y, nil
 }
 
 func clampRectToWorkArea(x, y, width, height int, work winRect) (int, int) {
@@ -301,7 +303,9 @@ func (w *nativeWindow) update(spec WindowSpec) error {
 			return err
 		}
 	}
+	previousDPI := w.contentDPI()
 	w.spec = spec
+	w.observeFrameDPI()
 	w.updateFileDrop()
 	if spec.IconPNGBase64 != old.IconPNGBase64 {
 		w.updateIcons(spec.IconPNGBase64)
@@ -312,7 +316,8 @@ func (w *nativeWindow) update(spec WindowSpec) error {
 	if !spec.Borderless || spec.IsPopup {
 		w.cancelPendingDrag()
 	}
-	resize := spec.Width != old.Width || spec.Height != old.Height
+	scaleChanged := previousDPI != w.contentDPI()
+	resize := spec.Width != old.Width || spec.Height != old.Height || scaleChanged
 	move := spec.IsPopup && (!old.IsPopup || ownerChanged || resize ||
 		spec.X != old.X || spec.Y != old.Y || spec.OffsetX != old.OffsetX || spec.OffsetY != old.OffsetY)
 	reframe := style != oldStyle || exStyle != oldExStyle
@@ -327,6 +332,11 @@ func (w *nativeWindow) update(spec WindowSpec) error {
 			height = w.toPixels(spec.Height)
 		}
 		err = w.placeClient(move, resize || reframe, reframe, false, width, height, false)
+	}
+	if scaleChanged && err == nil {
+		if ok, _, callErr := invalidateRect.Call(w.hwnd, 0, 0); ok == 0 {
+			return fmt.Errorf("invalidate rescaled window %d: %w", w.spec.WindowID, callErr)
+		}
 	}
 	if reframe {
 		zoomed, _, _ := isZoomed.Call(w.hwnd)
@@ -362,6 +372,17 @@ func (w *nativeWindow) setIME(enabled bool) error {
 	return nil
 }
 
+func (w *nativeWindow) outerSize(width, height int) (winRect, error) {
+	outer := winRect{right: int32(width), bottom: int32(height)}
+	if !w.spec.IsPopup && !w.spec.Borderless {
+		style, exStyle := w.spec.styles()
+		if ok, _, err := adjustWindowRect.Call(uintptr(unsafe.Pointer(&outer)), style, 0, exStyle, uintptr(w.dpi)); ok == 0 {
+			return winRect{}, fmt.Errorf("adjust window %d bounds: %w", w.spec.WindowID, err)
+		}
+	}
+	return outer, nil
+}
+
 func (w *nativeWindow) placeClient(move, resize, reframe, show bool, width, height int, initial bool) error {
 	flags := uintptr(swpNoActivate | swpNoZOrder)
 	var x, y int
@@ -380,12 +401,10 @@ func (w *nativeWindow) placeClient(move, resize, reframe, show bool, width, heig
 	if !resize || iconic != 0 || zoomed != 0 {
 		flags |= swpNoSize
 	} else {
-		outer.right, outer.bottom = int32(width), int32(height)
-		if !w.spec.IsPopup && !w.spec.Borderless {
-			style, exStyle := w.spec.styles()
-			if ok, _, err := adjustWindowRect.Call(uintptr(unsafe.Pointer(&outer)), style, 0, exStyle, uintptr(w.dpi)); ok == 0 {
-				return fmt.Errorf("adjust window %d bounds: %w", w.spec.WindowID, err)
-			}
+		var err error
+		outer, err = w.outerSize(width, height)
+		if err != nil {
+			return err
 		}
 	}
 	if move && (initial || w.spec.IsPopup) {
@@ -414,8 +433,62 @@ func (w *nativeWindow) placeClient(move, resize, reframe, show bool, width, heig
 	return nil
 }
 
+func (w *nativeWindow) observeFrameDPI() {
+	// The window list and its frame can arrive in either order during a resize.
+	// Keep the last matching scale until both dimensions agree.
+	if w.frame.scaleMilli != 1000 && w.frame.scaleMilli != 2000 {
+		w.frameDPI = 0
+		return
+	}
+	scale := int(w.frame.scaleMilli / 1000)
+	if w.frame.width == w.spec.Width*scale && w.frame.height == w.spec.Height*scale {
+		w.frameDPI = scale * 96
+	}
+}
+
+func (w *nativeWindow) contentDPI() int {
+	if !w.spec.AllowUpscaling && w.frameDPI != 0 {
+		return min(w.dpi, w.frameDPI)
+	}
+	return w.dpi
+}
+
+func (w *nativeWindow) frameRect() (x, y, width, height int) {
+	cw, ch := w.client.width(), w.client.height()
+	fw, fh := w.frame.width, w.frame.height
+	// ScreenCaptureKit can crop an already downsampled frame at fractional DPI.
+	// Keep its pixels intact without feeding the crop back into the capture target.
+	if !w.spec.AllowUpscaling && fw <= cw && fh <= ch && fw > 0 && fh > 0 {
+		return (cw - fw) / 2, (ch - fh) / 2, fw, fh
+	}
+	return fitFrameRect(cw, ch, fw, fh)
+}
+
+func (w *nativeWindow) framePoints() (float64, float64) {
+	width, height := float64(w.spec.Width), float64(w.spec.Height)
+	if w.frame.width != w.client.width() || w.frame.height != w.client.height() {
+		// The reported scale is rounded horizontally. Prefer the exact point
+		// dimensions unless the window list and frame are out of sync.
+		fw, fh := w.frame.logicalSize()
+		if math.Round(fw) != width || math.Round(fh) != height {
+			return fw, fh
+		}
+	}
+	return width, height
+}
+
+func (w *nativeWindow) framePoint(x, y int) (int, int) {
+	if w.frame.scaleMilli == 0 {
+		return w.toPixels(x), w.toPixels(y)
+	}
+	left, top, width, height := w.frameRect()
+	pw, ph := w.framePoints()
+	return left + int(math.Round(float64(x)*float64(width)/pw)),
+		top + int(math.Round(float64(y)*float64(height)/ph))
+}
+
 func (w *nativeWindow) toPixels(logical int) int {
-	scaled := int64(logical) * int64(w.dpi)
+	scaled := int64(logical) * int64(w.contentDPI())
 	if scaled < 0 {
 		return int((scaled - 48) / 96)
 	}
@@ -663,8 +736,9 @@ func (w *nativeWindow) message(message uint32, wParam, lParam uintptr) uintptr {
 					sendMessage.Call(w.hwnd, wmNCLeftDown, htCaption, 0)
 					return 0
 				}
-				if inBorderlessDragStrip(int(pt.x), int(pt.y), w.client.width(), w.client.height(),
-					w.borderlessResizeEdge(), w.toPixels(76), w.toPixels(36)) {
+				leftInset, stripHeight := w.framePoint(76, 36)
+				if w.inFrame(pt) && inBorderlessDragStrip(int(pt.x), int(pt.y), w.client.width(), w.client.height(),
+					w.borderlessResizeEdge(), leftInset, stripHeight) {
 					if message == wmLeftDouble {
 						w.pendingDrag = false
 						w.releaseMouseCapture()
@@ -728,7 +802,7 @@ func (w *nativeWindow) paint() error {
 	if ps.rect.width() == 0 || ps.rect.height() == 0 {
 		return nil
 	}
-	dstX, dstY, dstW, dstH := fitFrameRect(w.client.width(), w.client.height(), w.frame.width, w.frame.height)
+	dstX, dstY, dstW, dstH := w.frameRect()
 	if dstW == 0 || dstH == 0 {
 		return nil
 	}
@@ -839,11 +913,13 @@ func (w *nativeWindow) sizeChanged() error {
 }
 
 func (w *nativeWindow) toLogical(pixels int) int {
-	return (pixels*96 + w.dpi/2) / w.dpi
+	dpi := w.contentDPI()
+	return (pixels*96 + dpi/2) / dpi
 }
 
 func (w *nativeWindow) syncCaptureTarget() {
 	id, pid := w.spec.WindowID, w.spec.PID
+	// Keep requesting monitor DPI so a guest that switches to HiDPI can send a larger frame.
 	target := protocol.CaptureTarget{
 		TargetScaleMilli:  (w.dpi*1000 + 48) / 96,
 		TargetPixelWidth:  w.client.width(),
@@ -874,10 +950,20 @@ func (w *nativeWindow) dpiChanged(dpi int, rect uintptr) error {
 			return err
 		}
 	}
+	wasCapped := w.contentDPI() < w.dpi
+	w.dpi = dpi
+	if (wasCapped || w.contentDPI() < dpi) && !w.minimized {
+		if zoomed, _, _ := isZoomed.Call(w.hwnd); zoomed == 0 {
+			outer, err := w.outerSize(w.toPixels(w.spec.Width), w.toPixels(w.spec.Height))
+			if err != nil {
+				return err
+			}
+			suggested = outer
+		}
+	}
 	if w.spec.IsPopup {
 		x, y = w.clampPosition(x, y, suggested.width(), suggested.height())
 	}
-	w.dpi = dpi
 	updating := w.updating
 	w.updating = true
 	ok, _, err := setWindowPos.Call(w.hwnd, 0, uintptr(x), uintptr(y),

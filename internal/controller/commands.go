@@ -482,6 +482,7 @@ func (c *Controller) closeWindowInGuest(ctx context.Context, s *bridge.Session, 
 func (c *Controller) updateSettings(raw json.RawMessage) (fields, error) {
 	args, err := decodeArgs[struct {
 		WindowStyle             *string
+		AllowUpscaling          *bool `json:"allowUpscaling"`
 		InputMode               *string
 		CtrlToCmd               *bool
 		WinToCmd                *bool `json:"winToCmd"`
@@ -504,6 +505,9 @@ func (c *Controller) updateSettings(raw json.RawMessage) (fields, error) {
 	prefs, err := c.changePreferences(func(prefs *protocol.Preferences) error {
 		if args.WindowStyle != nil {
 			prefs.WindowStyle = *args.WindowStyle
+		}
+		if args.AllowUpscaling != nil {
+			prefs.AllowUpscaling = *args.AllowUpscaling
 		}
 		if args.InputMode != nil {
 			prefs.InputMode = *args.InputMode

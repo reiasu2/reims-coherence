@@ -313,10 +313,13 @@ func (m *windowsManager) dispatch() {
 }
 
 func (w *nativeWindow) presentFrames(pending pendingFrame) error {
+	previousDPI := w.contentDPI()
+	previousWidth, previousHeight := w.frame.width, w.frame.height
 	full := pending.full.pixels != nil
 	if full {
 		previous := w.frame
 		w.frame = pending.full
+		w.observeFrameDPI()
 		recyclePixels(previous.pixels)
 	}
 	dirty := winRect{left: int32(w.frame.width), top: int32(w.frame.height)}
@@ -330,12 +333,27 @@ func (w *nativeWindow) presentFrames(pending pendingFrame) error {
 			dirty.bottom = max(dirty.bottom, int32(patch.dirtyY+patch.dirtyH))
 		}
 	}
+	if previousDPI != w.contentDPI() {
+		// Keep the guest's point size unchanged when adjusting the host to a new backing scale.
+		w.updating = true
+		err := w.placeClient(w.spec.IsPopup, true, false, false, w.toPixels(w.spec.Width), w.toPixels(w.spec.Height), false)
+		if !w.minimized {
+			w.syncCaptureTarget()
+		}
+		w.updating = false
+		if err != nil {
+			return err
+		}
+	}
+	if !w.spec.IsPopup && !w.minimized && (previousWidth != w.frame.width || previousHeight != w.frame.height) {
+		w.syncPopups(0)
+	}
 	var update *winRect
 	if !full {
 		if dirty.width() <= 0 || dirty.height() <= 0 {
 			return nil
 		}
-		x, y, width, height := fitFrameRect(w.client.width(), w.client.height(), w.frame.width, w.frame.height)
+		x, y, width, height := w.frameRect()
 		if width == w.frame.width && height == w.frame.height {
 			dirty.left += int32(x)
 			dirty.right += int32(x)
@@ -532,6 +550,7 @@ func (m *windowsManager) SetPreferences(prefs protocol.Preferences) {
 		for _, w := range m.open {
 			spec := w.spec
 			spec.Borderless = prefs.WindowStyle == "borderless"
+			spec.AllowUpscaling = prefs.AllowUpscaling
 			spec.InputMode = prefs.InputMode
 			spec.CtrlToCmd = prefs.CtrlToCmd
 			spec.WinToCmd = prefs.WinToCmd

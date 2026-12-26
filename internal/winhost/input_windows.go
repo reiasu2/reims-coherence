@@ -115,6 +115,14 @@ func (w *nativeWindow) emitText(text string) {
 
 var mouseButtons = [3]string{"left", "right", "middle"}
 
+func (w *nativeWindow) inFrame(pt winPoint) bool {
+	if w.frame.scaleMilli == 0 {
+		return true
+	}
+	x, y, width, height := w.frameRect()
+	return int(pt.x) >= x && int(pt.x) < x+width && int(pt.y) >= y && int(pt.y) < y+height
+}
+
 func (w *nativeWindow) mouse(message uint32, wParam uintptr, pt winPoint) {
 	switch message {
 	case wmMouseWheel, wmMouseHWheel:
@@ -130,6 +138,9 @@ func (w *nativeWindow) mouse(message uint32, wParam uintptr, pt winPoint) {
 			w.manager.recordError(fmt.Errorf("convert window %d scroll position: %w", w.spec.WindowID, err))
 			return
 		}
+		if !w.inFrame(pt) {
+			return
+		}
 		delta := int(int16(wParam >> 16))
 		if message == wmMouseHWheel {
 			w.emitMouse(pt, "scroll", "", 0, delta, 0)
@@ -137,6 +148,9 @@ func (w *nativeWindow) mouse(message uint32, wParam uintptr, pt winPoint) {
 			w.emitMouse(pt, "scroll", "", 0, 0, delta)
 		}
 	case wmMouseMove:
+		if w.buttons == [3]int{} && !w.inFrame(pt) {
+			return
+		}
 		w.lastPoint = pt
 		w.emitMouse(pt, "move", "", 0, 0, 0)
 	default:
@@ -157,6 +171,9 @@ func (w *nativeWindow) mouse(message uint32, wParam uintptr, pt winPoint) {
 			}
 			return
 		}
+		if !w.inFrame(pt) {
+			return
+		}
 		if w.buttons == [3]int{} {
 			setCapture.Call(w.hwnd)
 		}
@@ -174,12 +191,8 @@ func (w *nativeWindow) emitMouse(pt winPoint, kind, button string, clicks, delta
 		width, height := float64(w.spec.Width), float64(w.spec.Height)
 		dstX, dstY, dstW, dstH := 0, 0, w.client.width(), w.client.height()
 		if w.frame.scaleMilli != 0 {
-			// A pixel-matched frame rounds each axis independently. Its horizontal
-			// scale cannot recover the guest height, especially for narrow windows.
-			if w.frame.width != dstW || w.frame.height != dstH {
-				width, height = w.frame.logicalSize()
-			}
-			dstX, dstY, dstW, dstH = fitFrameRect(dstW, dstH, w.frame.width, w.frame.height)
+			width, height = w.framePoints()
+			dstX, dstY, dstW, dstH = w.frameRect()
 		}
 		x, y := clientToLogical(int(pt.x), int(pt.y), dstX, dstY, dstW, dstH, width, height)
 		ev := protocol.MouseEvent{

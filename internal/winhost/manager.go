@@ -27,6 +27,7 @@ type WindowSpec struct {
 	HasPosition     bool
 	IsPopup         bool
 	Borderless      bool
+	AllowUpscaling  bool
 	InputMode       string
 	CtrlToCmd       bool
 	WinToCmd        bool
