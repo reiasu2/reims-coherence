@@ -666,6 +666,12 @@ func TestWindowsNativeFrameScale(t *testing.T) {
 			return nil
 		})
 	}
+	// Resizable windows are capped at the desktop's maximum tracking size.
+	// Keep the recorded pixel dimensions even on small CI desktops.
+	onUI(func(w *nativeWindow) error {
+		style, _, _ := getWindowLong.Call(w.hwnd, gwlStyle)
+		return w.setStyle(gwlStyle, style&^wsThickFrame)
+	})
 	changeDPI(144, 1316, 614)
 	check(1316, 614, 1500)
 	push(877, 408, 1000)
