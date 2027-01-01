@@ -12,6 +12,38 @@ if (!['quick', 'affected', 'full'].includes(mode) ||
   process.exit(2);
 }
 
+function expandConsumers(changed, packages) {
+  const format = '{{.Module.Path}}|{{.ImportPath}}|{{join .Imports " "}}|{{join .TestImports " "}} {{join .XTestImports " "}}';
+  const result = spawnSync('go', ['list', '-f', format, './...'], {
+    encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  if (result.status !== 0) return 'full';
+
+  const consumers = new Map();
+  for (const line of result.stdout.trimEnd().split(/\r?\n/)) {
+    const [module, name, imports, tests] = line.split('|');
+    const local = path => './' + path.slice(module.length + 1);
+    const pkg = local(name);
+    for (const [group, testOnly] of [[imports, false], [tests, true]]) {
+      for (const dep of group.split(' ')) {
+        if (!dep.startsWith(module + '/')) continue;
+        const key = local(dep);
+        if (!consumers.has(key)) consumers.set(key, []);
+        consumers.get(key).push({ pkg, testOnly });
+      }
+    }
+  }
+
+  // Set iteration visits new entries. A test-only import ends that dependency path.
+  for (const path of changed) {
+    for (const { pkg, testOnly } of consumers.get(path) ?? []) {
+      packages.add(pkg);
+      if (!testOnly) changed.add(pkg);
+    }
+  }
+  return [...packages].sort();
+}
+
 function affected() {
   const git = (...args) => execFileSync('git', args, { encoding: 'utf8', windowsHide: true });
   // Unknown inputs, deletions and renames can affect other packages.
@@ -19,6 +51,7 @@ function affected() {
   const changes = git('diff', '--name-status', '-z', '--no-renames', base, '--').split('\0');
   changes.pop();
   const packages = new Set();
+  const changed = new Set();
   let panel = false;
   for (let i = 0; i < changes.length; i += 2) {
     if (changes[i] !== 'M') return 'full';
@@ -26,13 +59,16 @@ function affected() {
     if (/^(panel\/(app\.js|styles\.css|index\.html)|tests\/panel\.test\.mjs)$/.test(path)) {
       panel = true;
     } else if (/^(cmd|internal)\/[a-z0-9_/-]+\.go$/.test(path) && !path.startsWith('internal/protocol/')) {
-      packages.add('./' + path.slice(0, path.lastIndexOf('/')));
+      const pkg = './' + path.slice(0, path.lastIndexOf('/'));
+      packages.add(pkg);
+      if (!path.endsWith('_test.go')) changed.add(pkg);
     } else {
       return 'full';
     }
   }
-  if (packages.size) return panel ? 'full' : [...packages].sort();
-  return panel ? 'panel' : 'quick';
+  if (panel) return packages.size ? 'full' : 'panel';
+  if (changed.size) return expandConsumers(changed, packages);
+  return packages.size ? [...packages].sort() : 'quick';
 }
 
 const scope = mode === 'affected' ? affected() : mode;
